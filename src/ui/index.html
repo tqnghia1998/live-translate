@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self';"
+    />
+    <title>Live Translator HUD</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="hud-shell">
+      <!-- Draggable Top Bar -->
+      <header class="hud-header">
+        <div class="brand">
+          <span id="status-dot" class="status-dot disconnected" title="Disconnected"></span>
+          <span class="brand-title">Live Translate</span>
+          <span
+            id="telemetry-chip"
+            class="telemetry-chip"
+            title="Direct WebSocket endpoint & DNS/TLS handshake telemetry (TCP_NODELAY, no compression)"
+          >
+            --
+          </span>
+          <span
+            id="latency-badge"
+            class="latency-badge hidden"
+            title="Speech onset to first translated audio byte (ms)"
+          >
+            --ms
+          </span>
+          <button
+            id="usage-btn"
+            class="usage-chip no-drag"
+            type="button"
+            title="Live estimated API usage & cost (click for breakdown)"
+          >
+            $0.00
+          </button>
+        </div>
+
+        <!-- Per-App Selector -->
+        <div class="app-picker-wrap no-drag">
+          <button
+            id="app-picker-btn"
+            class="app-picker-btn"
+            type="button"
+            title="Select application audio to translate (auto pre-warms WebSocket)"
+          >
+            <img id="selected-app-icon" class="app-icon hidden" alt="" />
+            <span id="selected-app-label" class="selected-app-label">Select App…</span>
+            <span class="chevron">▾</span>
+          </button>
+          <button id="refresh-apps-btn" class="icon-btn" type="button" title="Refresh running apps">
+            ↻
+          </button>
+
+          <div id="app-dropdown" class="app-dropdown hidden">
+            <div class="dropdown-header">
+              <span>Running Applications</span>
+              <span class="dropdown-hint">Live refresh 2s</span>
+            </div>
+            <div id="app-list" class="app-list"></div>
+          </div>
+        </div>
+
+        <!-- Primary Action + Window Controls -->
+        <div class="header-actions no-drag">
+          <button id="start-stop-btn" class="primary-btn" type="button">Start</button>
+          <button
+            id="mirror-btn"
+            class="secondary-btn active"
+            type="button"
+            title="Toggle Lip-Sync Delayed Video stage (full-screen Cinema vs compact HUD)"
+          >
+            📺 Sync
+          </button>
+          <button id="settings-btn" class="icon-btn" type="button" title="Soniox API & Voice Settings">
+            ⚙
+          </button>
+          <button id="pin-btn" class="icon-btn" type="button" title="Toggle Always On Top">
+            📌
+          </button>
+        </div>
+      </header>
+
+      <!-- Controls Strip -->
+      <section class="controls-bar no-drag">
+        <!-- Direction Pill -->
+        <div class="direction-pill" role="group" aria-label="Translation Direction">
+          <button class="dir-btn active" data-dir="zh-to-en" type="button">ZH → EN</button>
+          <button class="dir-btn" data-dir="en-to-zh" type="button">EN → ZH</button>
+          <button class="dir-btn" data-dir="bidirectional" type="button">Bidirectional</button>
+        </div>
+
+        <!-- Mute Original + Ducking Slider -->
+        <div class="audio-control-group">
+          <label
+            class="toggle-chip"
+            title="Mute original app sound in speakers (Cmd/Ctrl+Shift+M)"
+          >
+            <input id="mute-original-toggle" type="checkbox" checked />
+            <span class="toggle-track"></span>
+            <span class="toggle-text">Mute Original</span>
+          </label>
+
+          <div
+            class="volume-duck-wrap"
+            title="Original app volume (0% mute, 10–20% duck, 100% full)"
+          >
+            <input
+              id="original-volume-slider"
+              class="volume-slider"
+              type="range"
+              min="0"
+              max="100"
+              value="0"
+            />
+            <span id="original-volume-label" class="volume-label">0%</span>
+            <button
+              id="duck-preset-btn"
+              class="duck-pill"
+              type="button"
+              title="Duck original app audio to 15% (Cmd/Ctrl+Shift+D)"
+            >
+              15% Duck
+            </button>
+          </div>
+        </div>
+
+        <!-- Translated Voice Output Toggle -->
+        <label
+          class="toggle-chip"
+          title="Play synthesized 24kHz translated voice (turn off for captions-only)"
+        >
+          <input id="play-voice-toggle" type="checkbox" checked />
+          <span class="toggle-track"></span>
+          <span class="toggle-text">Voice</span>
+        </label>
+      </section>
+
+      <!-- Audio Meter -->
+      <div class="meter-track" title="Live captured app audio level">
+        <div id="audio-meter-fill" class="meter-fill"></div>
+      </div>
+
+      <!-- Inline Collapsible Lip-Sync Delayed Video Stage (auto-linked to selected App) -->
+      <section id="cinema-panel" class="cinema-panel no-drag">
+        <div class="cinema-toolbar">
+          <div class="cinema-left">
+            <span id="cinema-window-title" class="cinema-window-title">
+              Auto-syncing selected app window…
+            </span>
+            <span id="sync-status" class="sync-badge">Idle</span>
+          </div>
+
+          <div class="cinema-right">
+            <button
+              id="delay-minus-btn"
+              class="nudge-btn"
+              type="button"
+              title="Decrease delay by 0.1s"
+            >
+              −0.1s
+            </button>
+            <input
+              id="delay-slider"
+              class="delay-slider"
+              type="range"
+              min="0"
+              max="3500"
+              step="50"
+              value="1550"
+            />
+            <span id="delay-label" class="delay-label">1.55s</span>
+            <button
+              id="delay-plus-btn"
+              class="nudge-btn"
+              type="button"
+              title="Increase delay by 0.1s"
+            >
+              +0.1s
+            </button>
+            <button
+              id="auto-sync-btn"
+              class="nudge-btn accent active"
+              type="button"
+              title="Live Auto Lip-Sync: continuously computes (Audio Latency − Video Pipeline Overhead)"
+            >
+              Auto
+            </button>
+            <label class="toggle-chip" title="Overlay translated subtitles on video">
+              <input id="captions-toggle" type="checkbox" checked />
+              <span class="toggle-track"></span>
+              <span class="toggle-text">Captions</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="video-stage">
+          <canvas id="video-canvas" class="video-canvas"></canvas>
+
+          <div id="stage-overlay" class="stage-overlay">
+            <div id="overlay-message" class="overlay-message">
+              Select an app above and click Start to begin live translation &amp; cursor-free Lip-Sync video.
+            </div>
+            <div id="buffer-bar-wrap" class="buffer-bar-wrap hidden">
+              <div id="buffer-bar-fill" class="buffer-bar-fill"></div>
+            </div>
+          </div>
+
+          <div id="cinema-subtitle-overlay" class="cinema-subtitle-overlay">
+            <div id="cinema-source-caption" class="cinema-source"></div>
+            <div id="cinema-translated-caption" class="cinema-translated"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Dual-Line Live Subtitles (Compact Mode) -->
+      <main id="subtitles-panel" class="subtitles-panel hidden">
+        <div id="source-caption" class="caption-source">
+          Select Zoom, Chrome, or VLC to pre-warm the live connection, then click Start.
+        </div>
+        <div id="translated-caption" class="caption-translated">
+          Ready — native 24kHz voice output & automatic crash-safe audio restore active.
+        </div>
+      </main>
+
+      <!-- Usage & Estimated Cost Popover -->
+      <div id="usage-popover" class="usage-popover hidden no-drag">
+        <div class="usage-header">
+          <span class="settings-title">Soniox STT Usage &amp; Est. Cost</span>
+          <span id="usage-source-badge" class="usage-source-badge">STT Only ($0 TTS)</span>
+        </div>
+
+        <div class="usage-grid">
+          <div class="usage-card">
+            <div class="usage-card-label">This Session</div>
+            <div id="usage-session-cost" class="usage-card-cost">$0.000</div>
+            <div id="usage-session-meta" class="usage-card-meta">0s in · 0s out</div>
+          </div>
+
+          <div class="usage-card">
+            <div class="usage-card-label">Today</div>
+            <div id="usage-today-cost" class="usage-card-cost">$0.000</div>
+            <div id="usage-today-meta" class="usage-card-meta">0s in · 0s out</div>
+          </div>
+
+          <div class="usage-card">
+            <div class="usage-card-label">All-Time (App)</div>
+            <div id="usage-all-cost" class="usage-card-cost">$0.000</div>
+            <div id="usage-all-meta" class="usage-card-meta">0s in · 0s out</div>
+          </div>
+        </div>
+
+        <div class="usage-rate-note">
+          <code>stt-rt-v6</code> (~$0.18/hr · ~$0.003/min) · Matcha Local / Apple TTS = $0. Tracked locally in this app.
+        </div>
+
+        <div class="usage-footer">
+          <button id="usage-reset-btn" class="secondary-btn" type="button">Reset Counter</button>
+          <button id="usage-billing-btn" class="primary-btn small" type="button">
+            Soniox Console ↗
+          </button>
+        </div>
+      </div>
+
+      <!-- Inline Soniox STT + Local/Apple TTS Settings Popover -->
+      <div id="settings-popover" class="settings-popover hidden no-drag">
+        <div class="settings-header">
+          <span class="settings-title">Translation &amp; Voice Output</span>
+          <div class="provider-pill" role="group" aria-label="TTS Output Provider">
+            <button class="tts-provider-btn active" data-tts="local" type="button">
+              Matcha Local
+            </button>
+            <button class="tts-provider-btn" data-tts="apple" type="button">
+              Apple Built-In
+            </button>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-row">
+            <label for="api-key-input">Soniox Key</label>
+            <input
+              id="api-key-input"
+              type="password"
+              placeholder="SONIOX_API_KEY (Bearer token)"
+              autocomplete="off"
+            />
+          </div>
+
+          <div id="local-voice-row" class="apple-voice-box" style="margin-top: 8px">
+            <div class="apple-voice-line">
+              <span class="apple-voice-label">Matcha ONNX</span>
+              <span id="local-model-status-text" class="apple-voice-name">Checking local models…</span>
+              <button id="download-local-models-btn" class="secondary-btn" type="button" style="padding: 3px 8px; font-size: 11px;">
+                Download (~170 MB)
+              </button>
+            </div>
+            <div id="local-download-bar-wrap" class="buffer-bar-wrap hidden" style="width: 100%; margin-top: 4px;">
+              <div id="local-download-bar-fill" class="buffer-bar-fill" style="width: 0%"></div>
+            </div>
+            <div class="apple-compact-hint" style="color: #94a3b8;">
+              Runs 100% locally via <b>sherpa-onnx</b> (EN <code>ljspeech</code> + ZH <code>zh-en</code>, ~25–40ms, $0 TTS cost, Mac/Win/Linux).
+            </div>
+          </div>
+
+          <div id="apple-voice-row" class="apple-voice-box hidden" style="margin-top: 8px">
+            <div class="apple-voice-line">
+              <span class="apple-voice-label">Apple Voice</span>
+              <span id="apple-voice-name" class="apple-voice-name">Auto-selecting best voice…</span>
+              <span id="apple-voice-quality" class="usage-source-badge">default</span>
+            </div>
+            <div id="apple-compact-hint" class="apple-compact-hint hidden">
+              Only a compact voice is installed. Download an <b>Enhanced</b> or <b>Premium</b> voice in macOS <i>System Settings → Accessibility → Spoken Content → System Voice</i> for more natural speech.
+            </div>
+          </div>
+
+          <div class="settings-row" style="margin-top: 8px">
+            <label for="tts-speed-select">TTS Speed</label>
+            <select id="tts-speed-select" title="Speaking speed (prevents audio lag buildup)" style="flex: 1">
+              <option value="1">1.00x (Normal)</option>
+              <option value="1.1" selected>1.10x (Recommended — Natural)</option>
+              <option value="1.22">1.22x (Fast)</option>
+              <option value="1.25">1.25x (Fast Catch-Up)</option>
+              <option value="1.3">1.30x (Max Speed)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="settings-footer">
+          <div class="settings-shortcuts">
+            <code>⌘/Ctrl+Shift+T</code> Start · <code>M</code> Mute · <code>D</code> 15% Duck
+          </div>
+          <button id="save-credentials-btn" class="primary-btn small" type="button">
+            Save &amp; Apply
+          </button>
+        </div>
+      </div>
+
+      <!-- Toast Banner -->
+      <div id="toast" class="toast hidden"></div>
+    </div>
+
+    <script type="module" src="./renderer.js"></script>
+  </body>
+</html>

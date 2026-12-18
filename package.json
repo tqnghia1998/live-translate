@@ -1,0 +1,29 @@
+{
+  "name": "universal-live-translator",
+  "version": "1.0.0",
+  "description": "Universal Per-App Live Chinese <-> English Translator powered by Soniox Real-Time STT Translation + TTS",
+  "main": "dist/main.js",
+  "scripts": {
+    "build:native:mac": "node scripts/build-native.mjs",
+    "build:native:win": "cmake -S native/windows -B native/windows/build && cmake --build native/windows/build --config Release",
+    "build:ts": "tsc -p tsconfig.json && tsc -p tsconfig.renderer.json && node scripts/copy-ui.mjs",
+    "build": "npm run build:ts && node scripts/build-native.mjs",
+    "dev": "npm run build && electron .",
+    "start": "electron .",
+    "test": "vitest run",
+    "test:e2e": "node scripts/e2e-youtube.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.renderer.json --noEmit"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "sherpa-onnx-node": "1.13.8",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/ws": "^8.5.13",
+    "electron": "^35.1.5",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.9"
+  }
+}
