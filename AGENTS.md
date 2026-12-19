@@ -1,0 +1,28 @@
+# AGENTS.md
+
+Working rules and non-obvious invariants for `universal-live-translator` (Electron + TypeScript + Soniox `stt-rt-v6` + Soniox `tts-rt-v2` + AI Neural Vocal Separator `UVR-MDX-NET` + OS-native audio/video helpers).
+
+## Reference Pointers
+
+- **Native helper CLI flags, NDJSON / 21-byte H.264 / Soniox TTS / AI vocal-separator protocols, IPC surface, and lip-sync math:** read [docs/architecture.md](docs/architecture.md) before editing `native/`, `src/audio/processTap.ts`, `src/audio/vocalSeparator*.ts`, `src/video/windowCapture.ts`, `src/soniox/ttsClient.ts`, `src/preload.ts`, or `LiveLipSyncMath` in `src/ui/renderer.ts`.
+
+## Non-Obvious Invariants
+
+- **Crash-safe audio restore (hard guardrail):** Never leave the user's captured app muted on exit, error, or stop. Preserve `emergencyFailSafeCleanup()` in `src/main.ts`, `ProcessTap.emergencyRestoreSync()` in `src/audio/processTap.ts`, and signal + stdin-EOF unmute handlers in `native/macos/coreaudio_tap.swift` and `native/windows/wasapi_loopback.cpp`.
+- **Soniox STT token routing:** Forward only tokens where `is_final === true && translation_status === "translation"` to TTS immediately mid-sentence; keep `original` tokens for source captions only, strip control markers (`<end>`, `<fin>`, `<eos>`), and keep the 10 s `{"type":"ping"}` keepalive (Soniox closes idle sockets at 20 s with `408 request_timeout`, which must reconnect silently without an error toast).
+- **Soniox TTS pipelining & keepalive (`src/soniox/ttsClient.ts`):** Send a fresh `stream_id` + `text_end: true` per clause on one persistent `wss://tts-rt.soniox.com/tts-websocket` socket (leaving a stream open without `text_end: true` causes 4 s+ lookahead buffering), preserve strict FIFO `streamOrder` emission across concurrent streams, set `isFirstChunk: true` only on chunk 1 so continuation chunks never emit bogus latency samples, clamp `speed` to `[0.7, 1.3]`, and send `{"keep_alive":true}` (NOT `{"type":"ping"}`) every 10 s between clauses.
+- **AI Neural Vocal Separator (`src/audio/vocalSeparator.ts`, `src/audio/vocalSeparatorWorker.ts`):** Never load `onnxruntime-node` inside Electron's main process or `worker_threads` — `onnxruntime::BFCArena::Extend` traps Electron's PartitionAlloc (`SIGTRAP`). Run `vocalSeparatorWorker.js` in an isolated child process (`child_process.fork`), preferring standalone `node` (`VOCAL_USE_ARENA=1`) and falling back to `ELECTRON_RUN_AS_NODE=1` (`VOCAL_USE_ARENA=0`, `enableCpuMemArena: false`). Terminate the child on stop/quit and exit on `disconnect`.
+- **Audio framing & sample rates:** Maintain strict 16 kHz Int16LE mono 20 ms (`640`-byte) frames into Soniox STT and 24 kHz Int16LE mono PCM into `src/ui/pcm-worklet.js`. Keep `TCP_NODELAY` enabled and `perMessageDeflate: false` on both Soniox WebSockets.
+- **Dual-tsconfig renderer build:** `tsconfig.json` excludes `src/ui/renderer.ts`; `tsconfig.renderer.json` compiles it as ES2022 into `dist/.renderer-tmp/ui/`, and `scripts/copy-ui.mjs` copies `src/ui/*.{html,css,js}` + compiled renderer files into `dist/ui/`. Any new static file or worklet under `src/ui/` must be copied by `scripts/copy-ui.mjs` and comply with the CSP in `src/ui/index.html`.
+- **Lip-sync math parity:** `LiveLipSyncMath` in `src/ui/renderer.ts` is mirrored inside `scripts/e2e-youtube.mjs`. Update both when changing delay constants or formulas.
+- **Windows loopback mute constraint:** WASAPI Process Loopback captures post-session-volume audio; muting via `ISimpleAudioVolume` silences loopback too. Keep per-process endpoint rerouting (`TRANSLATOR_NULL_ENDPOINT_ID`) as the mute mechanism in `native/windows/wasapi_loopback.cpp`.
+- **Credentials & persistence:** Write persisted settings (`soniox-settings.json`) and usage (`soniox-usage-stats.json`) with mode `0o600`; non-empty `.env` `SONIOX_API_KEY` overrides the saved key on startup.
+
+## Verification Criteria
+
+Before finishing any code change, every applicable check below must be green:
+
+1. Run `npm run typecheck` (checks both `tsconfig.json` and `tsconfig.renderer.json`).
+2. Run `npm test` (Vitest suite in `tests/`; note `tests/appDiscovery.macos.test.ts` invokes the compiled `native/bin/coreaudio_tap` binary on macOS).
+3. Run `npm run build` whenever editing `native/`, `src/ui/`, `src/audio/vocalSeparatorWorker.ts`, or build scripts so compiled `dist/` and `native/bin/*` stay in sync with source.
+4. When changing A/V lip-sync or live pipeline orchestration on macOS with `SONIOX_API_KEY` configured, run `npm run test:e2e` and confirm `Verdict: ✅ SYNCED` (`|offset| <= 150ms`).
