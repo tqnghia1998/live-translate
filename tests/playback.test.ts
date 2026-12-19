@@ -30,5 +30,23 @@ describe('PlaybackController (Mute Original + 15% Ducking)', () => {
     ctrl.setOriginalVolume(1.0);
     expect(ctrl.shouldNativeTapMute()).toBe(false);
     expect(ctrl.getDuckingPassthroughGain()).toBe(0);
+
+    // Remove Voice Only (AI Neural Vocal Separator): native tap muted, renderer gets BGM volume (defaults to 1.0 from 0%)
+    ctrl.setOriginalMuted(true);
+    ctrl.setRemoveVoiceOnly(true);
+    expect(ctrl.getSettings().removeVoiceOnly).toBe(true);
+    expect(ctrl.getSettings().originalMuted).toBe(false);
+    expect(ctrl.shouldNativeTapMute()).toBe(true);
+    expect(ctrl.getDuckingPassthroughGain()).toBeCloseTo(1.0, 5);
+
+    // Even at 100% volume, Remove Voice Only keeps native tap muted and feeds 1.0 to AI vocal separator
+    ctrl.setOriginalVolume(1.0);
+    expect(ctrl.shouldNativeTapMute()).toBe(true);
+    expect(ctrl.getDuckingPassthroughGain()).toBeCloseTo(1.0, 5);
+
+    // Muting original turns off Remove Voice Only cleanly
+    ctrl.setOriginalMuted(true);
+    expect(ctrl.getSettings().removeVoiceOnly).toBe(false);
+    expect(ctrl.getDuckingPassthroughGain()).toBe(0);
   });
 });

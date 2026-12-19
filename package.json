@@ -1,7 +1,7 @@
 {
   "name": "universal-live-translator",
   "version": "1.0.0",
-  "description": "Universal Per-App Live Chinese <-> English Translator powered by Soniox Real-Time STT Translation + TTS",
+  "description": "Universal Per-App Live Chinese <-> English Translator powered by Soniox Real-Time STT Translation + Real-Time TTS",
   "main": "dist/main.js",
   "scripts": {
     "build:native:mac": "node scripts/build-native.mjs",
@@ -16,7 +16,7 @@
   },
   "dependencies": {
     "dotenv": "^16.4.7",
-    "sherpa-onnx-node": "1.13.8",
+    "onnxruntime-node": "^1.31.1",
     "ws": "^8.18.0"
   },
   "devDependencies": {
