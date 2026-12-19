@@ -2,7 +2,7 @@ import { AUDIO_CONFIG } from '../config/constants';
 import { AudioResampler } from './resampler';
 
 export interface VadResult {
-  /** Ordered 20ms (640-byte) PCM frames to forward to Gemini */
+  /** Ordered 20ms (640-byte) PCM frames to forward to Soniox STT */
   framesToSend: Buffer[];
   /** Whether voice activity is currently open */
   isSpeechActive: boolean;
@@ -28,7 +28,7 @@ export interface SilenceGateOptions {
   hangoverFrames?: number;
   /**
    * Continuous low-latency streaming mode: bypasses local energy threshold and streams
-   * immediately on any non-zero audio (letting Gemini's built-in neural VAD detect speech),
+   * immediately on any non-zero audio (letting Soniox's built-in endpoint detection handle speech),
    * while still suppressing pure digital silence after 1.5s when media is paused.
    */
   continuousMode?: boolean;

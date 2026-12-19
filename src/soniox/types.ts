@@ -1,16 +1,7 @@
-import { TranslationDirection, TtsProvider } from '../config/constants';
+import { TranslationDirection } from '../config/constants';
 
 export type SonioxLanguageCode = 'zh' | 'en';
 export type SingleDirection = 'zh-to-en' | 'en-to-zh';
-
-export interface AppleVoiceInfo {
-  language: string;
-  voiceName: string;
-  voiceIdentifier: string;
-  quality: 'premium' | 'enhanced' | 'default';
-  /** True when only a compact (.default) voice is installed for this language */
-  isCompactOnly: boolean;
-}
 
 export type ConnectionState =
   | 'disconnected'
@@ -22,25 +13,24 @@ export type ConnectionState =
 
 export interface SonioxEndpointConfig {
   apiKey: string;
-  /** On-device TTS output provider: `local` (Matcha ONNX) or `apple` (AVSpeechSynthesizer) */
-  ttsProvider?: TtsProvider;
-  /** Local TTS speaking speed (0.7..1.3, default 1.22) */
+  /** Soniox tts-rt-v2 speaking speed multiplier (0.7..1.3, default 1.0) */
   ttsSpeed?: number;
   sttModel?: string;
+  ttsModel?: string;
   sttWsUrl?: string;
+  ttsWsUrl?: string;
 }
 
 export interface HandshakeTelemetry {
   provider: 'soniox';
-  ttsProvider: TtsProvider;
   regionLabel: string;
   /** STT WebSocket DNS + TLS + Upgrade time (ms) */
   sttHandshakeMs: number;
-  /** Local TTS engine init/warmup time (ms) */
+  /** TTS WebSocket DNS + TLS + Upgrade time (ms) */
   ttsHandshakeMs: number;
   /** Max of STT / TTS handshake time (ms) */
   handshakeMs: number;
-  /** Total time from connect() until both sockets/engines are ready (ms) */
+  /** Total time from connect() until both sockets are ready (ms) */
   totalReadyMs: number;
   tcpNoDelayApplied: boolean;
   perMessageDeflate: false;
@@ -93,12 +83,16 @@ export interface TranslatedFinalChunkEvent {
   text: string;
   targetLanguage: SonioxLanguageCode;
   direction: SingleDirection;
+  /** Earliest source-audio stream timestamp (ms) of the original tokens finalized with this chunk */
+  sourceStartMs?: number;
 }
 
 export interface TranslatedAudioEvent {
   pcm24k: Buffer;
   direction: SingleDirection;
   streamId?: string;
+  /** True only for the first PCM chunk emitted for a TTS phrase/stream (false on continuation chunks) */
+  isFirstChunk?: boolean;
   latencyMs?: number;
 }
 

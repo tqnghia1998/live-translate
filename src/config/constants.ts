@@ -1,21 +1,25 @@
 export type TranslationDirection = 'zh-to-en' | 'en-to-zh' | 'bidirectional';
-export type TtsProvider = 'local' | 'apple';
 
 export const SONIOX_CONFIG = {
   /** Real-Time Speech-to-Text Translation WebSocket endpoint */
   STT_WS_URL: 'wss://stt-rt.soniox.com/transcribe-websocket',
-  /** Default TTS provider (`local` Matcha ONNX or `apple` on-device AVSpeechSynthesizer) */
-  DEFAULT_TTS_PROVIDER: 'local' as TtsProvider,
+  /** Real-Time Text-to-Speech WebSocket endpoint */
+  TTS_WS_URL: 'wss://tts-rt.soniox.com/tts-websocket',
   /** Real-Time STT translation model */
   STT_MODEL: 'stt-rt-v6',
+  /** Real-Time TTS synthesis model */
+  TTS_MODEL: 'tts-rt-v2',
+  /** Default conversational voices (verified in Soniox /v1/tts-models catalog) */
+  TTS_VOICE_EN: 'Brooke',
+  TTS_VOICE_ZH: 'Meilin',
   /** ISO 639-1 language codes */
   LANG_ZH: 'zh' as const,
   LANG_EN: 'en' as const,
   /** Endpoint detection tuning for continuous speech with minimal trailing latency */
   MAX_ENDPOINT_DELAY_MS: 300,
   ENDPOINT_LATENCY_ADJUSTMENT_LEVEL: 2,
-  /** Natural speaking rate (0.7..1.3, default 1.1x) */
-  DEFAULT_TTS_SPEED: 1.1,
+  /** Default speaking speed multiplier (Soniox tts-rt-v2 valid range: 0.7..1.3; presets: 1.0, 1.15, 1.3) */
+  DEFAULT_TTS_SPEED: 1.0,
   /**
    * Send {"type": "ping"} keepalive every 10s when audio pauses
    * (Soniox stt-rt-v6 closes idle sockets at 20s with 408 request_timeout).
@@ -36,7 +40,7 @@ export const AUDIO_CONFIG = {
   FRAME_SAMPLES: 320,
   FRAME_BYTES: 640,
 
-  /** Local TTS output format: 24kHz, 16-bit signed LE, mono (`pcm_s16le`) */
+  /** Soniox TTS output format: 24kHz, 16-bit signed LE, mono (`pcm_s16le`) */
   OUTPUT_SAMPLE_RATE: 24000,
   OUTPUT_CHANNELS: 1,
   OUTPUT_BYTES_PER_SAMPLE: 2,

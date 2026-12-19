@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
-import { SmartPhraseBuffer } from '../src/soniox/phraseBuffer';
+import { SmartPhraseBuffer, stripFillerWords } from '../src/soniox/phraseBuffer';
 
-describe('SmartPhraseBuffer (Low-Latency AVSpeechSynthesizer Buffering)', () => {
+describe('SmartPhraseBuffer (Low-Latency Phrase Buffering & Filler Filter)', () => {
   it('flushes immediately on sentence and clause punctuation without waiting for silence', () => {
     const flushed: Array<{ phrase: string; lang: string }> = [];
     const buf = new SmartPhraseBuffer({
@@ -73,5 +73,49 @@ describe('SmartPhraseBuffer (Low-Latency AVSpeechSynthesizer Buffering)', () => 
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('strips English and Chinese uh-like filler words while preserving real words', () => {
+    expect(stripFillerWords('Uh, hello there!')).toBe('Hello there!');
+    expect(stripFillerWords('So, um, we need to go, uhh, right now.')).toBe(
+      'So, we need to go, right now.'
+    );
+    expect(stripFillerWords('Hmm, er, ah, let me check.')).toBe('Let me check.');
+    expect(stripFillerWords('Uh...')).toBe('');
+    expect(stripFillerWords('Um, hmm.')).toBe('');
+    // Real words containing uh/um/er/ah/hm substrings must stay intact
+    expect(stripFillerWords('Her umbrella is ahead of the error on earth.')).toBe(
+      'Her umbrella is ahead of the error on earth.'
+    );
+    // Chinese fillers stripped cleanly while keeping real words
+    expect(stripFillerWords('呃，嗯，我们现在出发吧！')).toBe('我们现在出发吧！');
+    expect(stripFillerWords('嗯。')).toBe('');
+    expect(stripFillerWords('阿姨去了阿根廷。')).toBe('阿姨去了阿根廷。');
+
+    const flushed: string[] = [];
+    const buf = new SmartPhraseBuffer({
+      maxWords: 6,
+      debounceMs: 280,
+      onFlush: (phrase) => flushed.push(phrase),
+    });
+    buf.push('Uh, ', 'en');
+    buf.push('um... ', 'en');
+    buf.push('welcome back!', 'en');
+    expect(flushed).toEqual(['welcome back!']);
+    buf.destroy();
+  });
+
+  it('keeps short interjections like "Oh," joined with the clause instead of splitting into two TTS streams', () => {
+    const flushed: string[] = [];
+    const buf = new SmartPhraseBuffer({
+      maxWords: 7,
+      minClauseWords: 3,
+      debounceMs: 220,
+      onFlush: (phrase) => flushed.push(phrase),
+    });
+
+    buf.push("Oh, so you're an influencer?", 'en');
+    expect(flushed).toEqual(["Oh, so you're an influencer?"]);
+    buf.destroy();
   });
 });

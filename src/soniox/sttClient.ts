@@ -273,6 +273,7 @@ export class SonioxSttClient extends EventEmitter {
     let origFinal = '';
     let origInterim = '';
     let firstOrigStartMs: number | undefined;
+    let firstFinalOrigStartMs: number | undefined;
     let transFinalByLang: Record<SonioxLanguageCode, string> = { en: '', zh: '' };
     let transInterim = '';
     let detectedTargetLang: SonioxLanguageCode = this.defaultTargetLanguage();
@@ -301,10 +302,17 @@ export class SonioxSttClient extends EventEmitter {
         // Original source speech token (for live source captions only — NEVER sent to TTS)
         if (
           typeof tok.start_ms === 'number' &&
-          Number.isFinite(tok.start_ms) &&
-          (firstOrigStartMs === undefined || tok.start_ms < firstOrigStartMs)
+          Number.isFinite(tok.start_ms)
         ) {
-          firstOrigStartMs = tok.start_ms;
+          if (firstOrigStartMs === undefined || tok.start_ms < firstOrigStartMs) {
+            firstOrigStartMs = tok.start_ms;
+          }
+          if (
+            isFinal &&
+            (firstFinalOrigStartMs === undefined || tok.start_ms < firstFinalOrigStartMs)
+          ) {
+            firstFinalOrigStartMs = tok.start_ms;
+          }
         }
         if (isFinal) {
           origFinal += tok.text;
@@ -324,7 +332,7 @@ export class SonioxSttClient extends EventEmitter {
         text: origFinal || origInterim,
         direction: activeDir,
         isFinal: origFinal.length > 0 && origInterim.length === 0,
-        firstTokenStartMs: firstOrigStartMs,
+        firstTokenStartMs: firstFinalOrigStartMs ?? firstOrigStartMs,
       };
       this.emit('inputTranscript', evt);
     }
@@ -339,6 +347,7 @@ export class SonioxSttClient extends EventEmitter {
           text: chunk,
           targetLanguage: lang,
           direction: dir,
+          sourceStartMs: firstFinalOrigStartMs,
         };
         this.emit('translatedFinalChunk', ttsEvt);
       }

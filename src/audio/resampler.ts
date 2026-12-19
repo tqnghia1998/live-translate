@@ -7,7 +7,7 @@ export type InputSampleFormat = 'f32le' | 's16le';
  *
  * Converts arbitrary input PCM (e.g., 48kHz / 44.1kHz stereo Float32LE from CoreAudio/WASAPI)
  * into strict 16kHz, 16-bit signed integer, mono, little-endian 20ms frames (320 samples / 640 bytes)
- * required by `gemini-4-live-translate`.
+ * required by Soniox Real-Time STT (`stt-rt-v6`).
  */
 export class AudioResampler {
   private readonly inputSampleRate: number;

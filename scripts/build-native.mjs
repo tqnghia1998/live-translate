@@ -28,15 +28,6 @@ if (process.platform === 'darwin') {
     { stdio: 'inherit' }
   );
   console.log(`[build-native] Built ${videoOut}`);
-
-  const appleTtsSrc = path.join(root, 'native', 'macos', 'apple_tts.swift');
-  const appleTtsOut = path.join(outDir, 'apple_tts');
-  console.log('[build-native] Compiling macOS Apple AVSpeechSynthesizer TTS helper...');
-  execSync(
-    `swiftc -O -parse-as-library -framework AVFoundation -framework Foundation "${appleTtsSrc}" -o "${appleTtsOut}"`,
-    { stdio: 'inherit' }
-  );
-  console.log(`[build-native] Built ${appleTtsOut}`);
 } else if (process.platform === 'win32') {
   console.log('[build-native] Building Windows WASAPI Process Loopback helper via CMake...');
   execSync(

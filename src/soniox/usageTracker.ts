@@ -2,12 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 /**
- * Soniox Real-Time STT Translation pricing benchmark:
+ * Soniox Real-Time STT Translation + TTS pricing benchmark:
  * - STT Real-Time Translation (`stt-rt-v6`): ~$0.18 / audio hour ($0.003 / min)
- * - Local TTS (Matcha ONNX / Apple AVSpeechSynthesizer): $0.00 / audio hour
+ * - TTS Real-Time (`tts-rt-v2`): ~$0.60 / output audio hour (~$0.010 / min)
  */
 export const SONIOX_PRICING = {
   STT_TRANSLATION_USD_PER_HOUR: 0.18,
+  TTS_USD_PER_HOUR: 0.6,
 } as const;
 
 export interface UsageBucket {
@@ -28,6 +29,7 @@ export interface UsageSnapshot {
   todayKey: string;
   rates: {
     sttPerHourUsd: number;
+    ttsPerHourUsd: number;
     approxUsdPerMin: number;
   };
 }
@@ -62,15 +64,17 @@ export function getLocalDateKey(now = new Date()): string {
 }
 
 export function computeBucketView(bucket: UsageBucket): UsageBucketView {
+  const sttUsd = (bucket.inputAudioSec / 3600) * SONIOX_PRICING.STT_TRANSLATION_USD_PER_HOUR;
+  const ttsUsd = (bucket.outputAudioSec / 3600) * SONIOX_PRICING.TTS_USD_PER_HOUR;
   return {
     inputAudioSec: bucket.inputAudioSec,
     outputAudioSec: bucket.outputAudioSec,
-    estimatedCostUsd: (bucket.inputAudioSec / 3600) * SONIOX_PRICING.STT_TRANSLATION_USD_PER_HOUR,
+    estimatedCostUsd: sttUsd + ttsUsd,
   };
 }
 
 /**
- * Tracks live & persisted Soniox STT input audio duration, local TTS output duration,
+ * Tracks live & persisted Soniox STT input audio duration, Soniox TTS output duration,
  * and estimated USD cost across Session, Today, and All-Time buckets.
  */
 export class UsageTracker {
@@ -110,7 +114,7 @@ export class UsageTracker {
     this.scheduleSave();
   }
 
-  /** Record output 24kHz 16-bit mono PCM bytes synthesized locally. */
+  /** Record output 24kHz 16-bit mono PCM bytes streamed from Soniox TTS (`tts-rt-v2`). */
   recordOutputAudioBytes(bytes: number, now = new Date()): void {
     if (!Number.isFinite(bytes) || bytes <= 0) return;
     this.ensureTodayCurrent(now);
@@ -144,7 +148,9 @@ export class UsageTracker {
       todayKey: this.todayKey,
       rates: {
         sttPerHourUsd: SONIOX_PRICING.STT_TRANSLATION_USD_PER_HOUR,
-        approxUsdPerMin: SONIOX_PRICING.STT_TRANSLATION_USD_PER_HOUR / 60,
+        ttsPerHourUsd: SONIOX_PRICING.TTS_USD_PER_HOUR,
+        approxUsdPerMin:
+          (SONIOX_PRICING.STT_TRANSLATION_USD_PER_HOUR + SONIOX_PRICING.TTS_USD_PER_HOUR) / 60,
       },
     };
   }
