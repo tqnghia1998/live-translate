@@ -106,6 +106,15 @@
             <span class="toggle-text">Mute Original</span>
           </label>
 
+          <label
+            class="toggle-chip"
+            title="AI Neural Vocal Separator (UVR-MDX-NET): removes human voice cleanly while keeping full-quality music & SFX (synced to video in Cinema mode)"
+          >
+            <input id="remove-voice-toggle" type="checkbox" />
+            <span class="toggle-track"></span>
+            <span class="toggle-text">Remove Voice</span>
+          </label>
+
           <div
             class="volume-duck-wrap"
             title="Original app volume (0% mute, 10–20% duck, 100% full)"
@@ -154,6 +163,11 @@
               Auto-syncing selected app window…
             </span>
             <span id="sync-status" class="sync-badge">Idle</span>
+            <span
+              id="av-delay-badge"
+              class="av-delay-badge hidden"
+              title="Realtime delay between visual video and translated output audio"
+            ></span>
           </div>
 
           <div class="cinema-right">
@@ -170,7 +184,7 @@
               class="delay-slider"
               type="range"
               min="0"
-              max="3500"
+              max="4500"
               step="50"
               value="1550"
             />
@@ -231,8 +245,8 @@
       <!-- Usage & Estimated Cost Popover -->
       <div id="usage-popover" class="usage-popover hidden no-drag">
         <div class="usage-header">
-          <span class="settings-title">Soniox STT Usage &amp; Est. Cost</span>
-          <span id="usage-source-badge" class="usage-source-badge">STT Only ($0 TTS)</span>
+          <span class="settings-title">Soniox STT + TTS Usage &amp; Est. Cost</span>
+          <span id="usage-source-badge" class="usage-source-badge">STT + TTS</span>
         </div>
 
         <div class="usage-grid">
@@ -256,7 +270,7 @@
         </div>
 
         <div class="usage-rate-note">
-          <code>stt-rt-v6</code> (~$0.18/hr · ~$0.003/min) · Matcha Local / Apple TTS = $0. Tracked locally in this app.
+          <code>stt-rt-v6</code> (~$0.18/hr) + <code>tts-rt-v2</code> (~$0.60/hr). Tracked locally in this app.
         </div>
 
         <div class="usage-footer">
@@ -267,18 +281,11 @@
         </div>
       </div>
 
-      <!-- Inline Soniox STT + Local/Apple TTS Settings Popover -->
+      <!-- Inline Soniox Settings Popover -->
       <div id="settings-popover" class="settings-popover hidden no-drag">
         <div class="settings-header">
-          <span class="settings-title">Translation &amp; Voice Output</span>
-          <div class="provider-pill" role="group" aria-label="TTS Output Provider">
-            <button class="tts-provider-btn active" data-tts="local" type="button">
-              Matcha Local
-            </button>
-            <button class="tts-provider-btn" data-tts="apple" type="button">
-              Apple Built-In
-            </button>
-          </div>
+          <span class="settings-title">Soniox Settings</span>
+          <span class="usage-source-badge exact">stt-rt-v6 + tts-rt-v2</span>
         </div>
 
         <div class="settings-section">
@@ -292,41 +299,12 @@
             />
           </div>
 
-          <div id="local-voice-row" class="apple-voice-box" style="margin-top: 8px">
-            <div class="apple-voice-line">
-              <span class="apple-voice-label">Matcha ONNX</span>
-              <span id="local-model-status-text" class="apple-voice-name">Checking local models…</span>
-              <button id="download-local-models-btn" class="secondary-btn" type="button" style="padding: 3px 8px; font-size: 11px;">
-                Download (~170 MB)
-              </button>
-            </div>
-            <div id="local-download-bar-wrap" class="buffer-bar-wrap hidden" style="width: 100%; margin-top: 4px;">
-              <div id="local-download-bar-fill" class="buffer-bar-fill" style="width: 0%"></div>
-            </div>
-            <div class="apple-compact-hint" style="color: #94a3b8;">
-              Runs 100% locally via <b>sherpa-onnx</b> (EN <code>ljspeech</code> + ZH <code>zh-en</code>, ~25–40ms, $0 TTS cost, Mac/Win/Linux).
-            </div>
-          </div>
-
-          <div id="apple-voice-row" class="apple-voice-box hidden" style="margin-top: 8px">
-            <div class="apple-voice-line">
-              <span class="apple-voice-label">Apple Voice</span>
-              <span id="apple-voice-name" class="apple-voice-name">Auto-selecting best voice…</span>
-              <span id="apple-voice-quality" class="usage-source-badge">default</span>
-            </div>
-            <div id="apple-compact-hint" class="apple-compact-hint hidden">
-              Only a compact voice is installed. Download an <b>Enhanced</b> or <b>Premium</b> voice in macOS <i>System Settings → Accessibility → Spoken Content → System Voice</i> for more natural speech.
-            </div>
-          </div>
-
           <div class="settings-row" style="margin-top: 8px">
             <label for="tts-speed-select">TTS Speed</label>
-            <select id="tts-speed-select" title="Speaking speed (prevents audio lag buildup)" style="flex: 1">
-              <option value="1">1.00x (Normal)</option>
-              <option value="1.1" selected>1.10x (Recommended — Natural)</option>
-              <option value="1.22">1.22x (Fast)</option>
-              <option value="1.25">1.25x (Fast Catch-Up)</option>
-              <option value="1.3">1.30x (Max Speed)</option>
+            <select id="tts-speed-select" title="Speaking speed multiplier (Soniox 0.7–1.3)" style="flex: 1">
+              <option value="1" selected>1.0x (Default)</option>
+              <option value="1.15">1.15x</option>
+              <option value="1.3">1.3x</option>
             </select>
           </div>
         </div>

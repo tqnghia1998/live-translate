@@ -2,7 +2,7 @@
 /**
  * Silent, Off-Screen Real-YouTube A/V Lip-Sync E2E Test.
  *
- * Runs the REAL audio translation pipeline (CoreAudio ProcessTap + Soniox STT + Matcha Local TTS)
+ * Runs the REAL audio translation pipeline (CoreAudio ProcessTap + Soniox stt-rt-v6 + Soniox tts-rt-v2)
  * and the REAL video relay pipeline (ScreenCaptureKit H.264 + VideoDelayQueue +
  * LipSyncController + Electron WebCodecs hardware VideoDecoder + <canvas>) CONCURRENTLY,
  * then independently compares both real wall-clock end-to-end delays:
@@ -395,34 +395,47 @@ app.whenReady().then(async () => {
       const lipSync = {
         audioTapMs: 25,
         videoDisplayMs: 30,
-        deadbandMs: 45,
-        smoothSlew: 80,
-        fastSlew: 260,
+        deadbandMs: 35,
+        minSlew: 45,
+        maxSlew: 140,
+        largeDriftMaxSlew: 240,
         latWindow: [],
-        fallbackMs: 950,
-        playoutMs: 100,
+        smoothedAudioEma: null,
+        fallbackMs: 2450,
+        playoutMs: 80,
         hwOutMs: 15,
         decodeEma: 12,
+        visualBiasEma: 0,
         locked: false,
         recordLatency(ms) {
-          if (!Number.isFinite(ms) || ms < 350 || ms > 3800) return;
+          if (!Number.isFinite(ms) || ms < 800 || ms > 4500) return;
           this.latWindow.push(ms);
-          if (this.latWindow.length > 5) this.latWindow.shift();
+          if (this.latWindow.length > 9) this.latWindow.shift();
+          const s = [...this.latWindow].sort((a,b) => a - b);
+          const m = Math.floor(s.length / 2);
+          const med = s.length % 2 ? s[m] : (s[m-1] + s[m]) / 2;
+          const total = this.audioTapMs + med + this.playoutMs + this.hwOutMs;
+          this.smoothedAudioEma = this.smoothedAudioEma === null ? total : this.smoothedAudioEma * 0.35 + total * 0.65;
         },
         recordDecode(ms) {
           if (!Number.isFinite(ms) || ms < 0 || ms > 500) return;
           this.decodeEma = this.decodeEma * 0.8 + ms * 0.2;
         },
-        targetDelay() {
-          let med = this.fallbackMs;
-          if (this.latWindow.length) {
-            const s = [...this.latWindow].sort((a,b) => a - b);
-            const m = Math.floor(s.length / 2);
-            med = s.length % 2 ? s[m] : (s[m-1] + s[m]) / 2;
+        recordVisualDelay(ms, poppedDelayMs) {
+          if (!Number.isFinite(ms) || ms < 0 || ms > 6000) return;
+          if (Number.isFinite(poppedDelayMs)) {
+            const modeled = poppedDelayMs + this.videoDisplayMs + this.decodeEma;
+            const residual = Math.max(-100, Math.min(200, ms - modeled));
+            this.visualBiasEma = this.visualBiasEma * 0.88 + residual * 0.12;
           }
-          const totalAudio = this.audioTapMs + med + this.playoutMs + this.hwOutMs;
-          const totalVideo = this.videoDisplayMs + this.decodeEma;
-          return Math.max(0, Math.min(3500, Math.round(totalAudio - totalVideo)));
+        },
+        totalAudio() {
+          if (this.smoothedAudioEma !== null) return Math.round(this.smoothedAudioEma);
+          return this.audioTapMs + this.fallbackMs + this.playoutMs + this.hwOutMs;
+        },
+        targetDelay() {
+          const totalVideo = this.videoDisplayMs + this.decodeEma + this.visualBiasEma;
+          return Math.max(0, Math.min(4500, Math.round(this.totalAudio() - totalVideo)));
         },
         step(curr, dt) {
           const target = this.targetDelay();
@@ -430,7 +443,8 @@ app.whenReady().then(async () => {
           const err = target - curr;
           const abs = Math.abs(err);
           if (abs < this.deadbandMs) return curr;
-          const slew = abs > 200 ? this.fastSlew : this.smoothSlew;
+          const cap = abs > 350 ? this.largeDriftMaxSlew : this.maxSlew;
+          const slew = Math.min(cap, Math.max(this.minSlew, abs * 0.65));
           const step = Math.max(1, (slew * Math.max(0, dt)) / 1000);
           return abs <= step ? target : curr + Math.sign(err) * step;
         }
@@ -442,6 +456,7 @@ app.whenReady().then(async () => {
       let decoded = 0;
       let errors = 0;
       const capByTs = new Map();
+      const poppedDelayByTs = new Map();
       const decStartByTs = new Map();
       const realVideoDelaysMs = [];
       let firstSample = null;
@@ -482,7 +497,11 @@ app.whenReady().then(async () => {
           decoded++;
           if (capWall !== undefined) {
             capByTs.delete(vf.timestamp);
-            realVideoDelaysMs.push(drawWall - capWall);
+            const poppedDelay = poppedDelayByTs.get(vf.timestamp);
+            poppedDelayByTs.delete(vf.timestamp);
+            const frameDelay = drawWall - capWall;
+            realVideoDelaysMs.push(frameDelay);
+            lipSync.recordVisualDelay(frameDelay + 30, poppedDelay);
           }
           if (decoded === 1) firstSample = sampleLuma();
           if (decoded % 15 === 0) lastSample = sampleLuma();
@@ -499,7 +518,7 @@ app.whenReady().then(async () => {
         delayMs = lipSync.step(delayMs, dt);
 
         if (decoder.state === 'configured' && decoder.decodeQueueSize < 8) {
-          if (queue.length > 0 && now - queue[0].effCapPerf > delayMs + 250) {
+          if (queue.length > 0 && now - queue[0].effCapPerf > delayMs + 350) {
             let best = -1;
             for (let i = 1; i < queue.length; i++) {
               if (queue[i].isKey && now - queue[i].effCapPerf >= delayMs - 100) best = i;
@@ -511,6 +530,7 @@ app.whenReady().then(async () => {
             if (!hasKey) { if (!item.isKey) continue; hasKey = true; }
             try {
               decStartByTs.set(item.ts, now);
+              poppedDelayByTs.set(item.ts, delayMs);
               decoder.decode(item.chunk);
             } catch { hasKey = false; }
           }
@@ -699,7 +719,7 @@ async function main() {
       relay.sendFrame(frame);
     });
 
-    pipeline = new SonioxTranslationPipeline({ apiKey, direction, ttsProvider: 'local' });
+    pipeline = new SonioxTranslationPipeline({ apiKey, direction });
     let sourceText = '';
     let translatedText = '';
     let ttsBytes = 0;
@@ -756,9 +776,9 @@ async function main() {
     await tap.stopCapture();
 
     // Independent physical wall-clock delays:
-    // Audio: 25ms tap + median Soniox(spoken word start_ms -> TTS PCM byte) + 100ms worklet + 15ms hwOut
+    // Audio: 25ms tap + median Soniox(spoken word start_ms -> TTS PCM byte) + 80ms worklet wait + 15ms hwOut
     const realAudioDelayMs =
-      sonioxLatenciesMs.length > 0 ? Math.round(25 + median(sonioxLatenciesMs) + 100 + 15) : 0;
+      sonioxLatenciesMs.length > 0 ? Math.round(25 + median(sonioxLatenciesMs) + 80 + 15) : 0;
     // Video: actual wall-clock (canvas drawImage - ScreenCaptureKit capture) during steady state
     // + ~25ms macOS display compositor/vsync after canvas draw
     const realScreenDelayMs =
@@ -789,7 +809,7 @@ async function main() {
     const sign = syncOffsetMs > 0 ? '+' : '';
 
     console.log('');
-    console.log(`A/V Sync E2E — YouTube ${videoId} (${direction}, Matcha Local TTS, silent background)`);
+    console.log(`A/V Sync E2E — YouTube ${videoId} (${direction}, Soniox tts-rt-v2, silent background)`);
     console.log(`  Audio delay  : ${realAudioDelayMs}ms  (spoken word -> 24kHz translated voice)`);
     console.log(`  Screen delay : ${realScreenDelayMs}ms  (capture -> delay queue -> canvas draw)`);
     console.log(`  Sync offset  : ${sign}${syncOffsetMs}ms  (${directionWord}, limit ±${SYNC_TOLERANCE_MS}ms)`);

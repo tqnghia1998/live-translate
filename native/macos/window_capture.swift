@@ -20,14 +20,16 @@ func emitEvent(_ dict: [String: Any]) {
     }
 }
 
+// Shared serial stdout queue prevents packet interleaving across live encoder swaps on resize
+private let sharedVideoStdoutQueue = DispatchQueue(label: "com.universal.translator.video-stdout")
+
 // MARK: - Hardware VideoToolbox H.264 Annex-B Encoder
 
-final class AnnexBH264Encoder {
+final class AnnexBH264Encoder: @unchecked Sendable {
     private var session: VTCompressionSession?
-    private let width: Int32
-    private let height: Int32
+    let width: Int32
+    let height: Int32
     private let fps: Int32
-    private let writeQueue = DispatchQueue(label: "com.universal.translator.video-stdout")
     private let pendingLock = NSLock()
     private var pendingWrites = 0
     private var frameIndex: Int64 = 0
@@ -69,8 +71,16 @@ final class AnnexBH264Encoder {
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: max(15, fps / 2)))
+        let keyInterval = max(15, fps / 2)
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: keyInterval))
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 0.5))
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: 12_000_000))
+
+        // Explicit BT.709 colorimetry tags for accurate colors in WebCodecs VideoDecoder
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
+
         VTCompressionSessionPrepareToEncodeFrames(sess)
 
         self.session = sess
@@ -192,14 +202,14 @@ final class AnnexBH264Encoder {
         // Prevent unbounded pipe backlog if Electron IPC temporarily slows down
         pendingLock.lock()
         let queued = pendingWrites
-        if !isKeyFrame && queued >= 6 {
+        if !isKeyFrame && queued >= 16 {
             pendingLock.unlock()
             return
         }
         pendingWrites += 1
         pendingLock.unlock()
 
-        writeQueue.async {
+        sharedVideoStdoutQueue.async {
             defer {
                 self.pendingLock.lock()
                 self.pendingWrites = max(0, self.pendingWrites - 1)
@@ -242,12 +252,70 @@ final class WindowCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
     private var stream: SCStream?
     private var encoder: AnnexBH264Encoder?
     private let sampleQueue = DispatchQueue(label: "com.universal.translator.sck-frames", qos: .userInteractive)
+    private var activeWindowId: CGWindowID = 0
+    private var currentOutW: Int32 = 0
+    private var currentOutH: Int32 = 0
+    private var lastResizeCheckMs: Int64 = 0
+    private var isReconfiguring = false
     private var stopped = false
 
     init(targetPid: pid_t, targetWindowId: CGWindowID?, fps: Int32) {
         self.targetPid = targetPid
         self.targetWindowId = targetWindowId
         self.targetFps = fps
+    }
+
+    private static func displayScaleForRect(_ frame: CGRect) -> Double {
+        let center = CGPoint(x: frame.midX, y: frame.midY)
+        for screen in NSScreen.screens {
+            if screen.frame.contains(center) {
+                return max(1.0, min(2.0, Double(screen.backingScaleFactor)))
+            }
+        }
+        return max(1.0, min(2.0, Double(NSScreen.main?.backingScaleFactor ?? 2.0)))
+    }
+
+    private static func computeOutputSize(pointWidth: Double, pointHeight: Double, scaleFactor: Double) -> (Int32, Int32) {
+        let clampedScale = max(1.0, min(2.0, scaleFactor))
+        let srcW = max(160.0, pointWidth * clampedScale)
+        let srcH = max(90.0, pointHeight * clampedScale)
+        // Sweet spot for locked 60fps cursor-free relay over Electron IPC: <=1920x1080 High Profile @ 12 Mbps
+        let fit = min(1.0, min(1920.0 / srcW, 1080.0 / srcH))
+        let outW = Int32(max(160, Int(srcW * fit) & ~1))
+        let outH = Int32(max(90, Int(srcH * fit) & ~1))
+        return (outW, outH)
+    }
+
+    private static func queryWindowBounds(_ windowId: CGWindowID) -> CGRect? {
+        guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowId) as? [[String: Any]],
+              let info = list.first,
+              let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+              let rect = CGRect(dictionaryRepresentation: boundsDict),
+              rect.width >= 120, rect.height >= 80
+        else {
+            return nil
+        }
+        return rect
+    }
+
+    private func buildStreamConfig(width: Int32, height: Int32) -> SCStreamConfiguration {
+        let config = SCStreamConfiguration()
+        config.width = Int(width)
+        config.height = Int(height)
+        // Give slight vsync phase-jitter headroom (1/65s for 60fps) so 16.5ms intervals never drop frames
+        config.minimumFrameInterval = CMTime(value: 1, timescale: max(targetFps + 5, 65))
+        // Native VideoToolbox hardware NV12 + sRGB/BT.709 -> fastest zero-copy decode path in WebCodecs
+        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        config.colorSpaceName = CGColorSpace.sRGB
+        config.scalesToFit = true
+        // Deeper buffer absorbs H.264 keyframe spikes without dropping incoming frames
+        config.queueDepth = 6
+        if #available(macOS 14.0, *) {
+            config.captureResolution = .best
+        }
+        // CRITICAL: Strip hardware mouse cursor natively at macOS compositor level!
+        config.showsCursor = false
+        return config
     }
 
     func start() async throws {
@@ -283,25 +351,22 @@ final class WindowCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
             )
         }
 
-        // Sweet spot for smooth 60fps cursor-free relay: <=1920x1080 High Profile CABAC @ 12 Mbps
-        let srcW = max(160.0, Double(window.frame.width) * 2.0)
-        let srcH = max(90.0, Double(window.frame.height) * 2.0)
-        let scale = min(1.0, min(1920.0 / srcW, 1080.0 / srcH))
-        let outW = Int32(max(160, Int(srcW * scale) & ~1))
-        let outH = Int32(max(90, Int(srcH * scale) & ~1))
+        self.activeWindowId = window.windowID
+        let initialBounds = Self.queryWindowBounds(window.windowID) ?? window.frame
+        let displayScale = Self.displayScaleForRect(initialBounds)
+        let (outW, outH) = Self.computeOutputSize(
+            pointWidth: Double(initialBounds.width),
+            pointHeight: Double(initialBounds.height),
+            scaleFactor: displayScale
+        )
+        self.currentOutW = outW
+        self.currentOutH = outH
 
         let enc = try AnnexBH264Encoder(width: outW, height: outH, fps: targetFps)
         self.encoder = enc
 
         let filter = SCContentFilter(desktopIndependentWindow: window)
-        let config = SCStreamConfiguration()
-        config.width = Int(outW)
-        config.height = Int(outH)
-        config.minimumFrameInterval = CMTime(value: 1, timescale: targetFps)
-        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        config.queueDepth = 3
-        // CRITICAL: Strip hardware mouse cursor natively at macOS compositor level!
-        config.showsCursor = false
+        let config = buildStreamConfig(width: outW, height: outH)
 
         let scStream = SCStream(filter: filter, configuration: config, delegate: self)
         try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
@@ -324,7 +389,53 @@ final class WindowCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let capturedEpochMs = Int64(Date().timeIntervalSince1970 * 1000.0)
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        encoder?.encode(pixelBuffer: pixelBuffer, pts: pts, capturedEpochMs: capturedEpochMs)
+
+        // Check true CoreGraphics window bounds every 1.2s (zero false-positive resets!)
+        if !isReconfiguring, activeWindowId != 0, capturedEpochMs - lastResizeCheckMs >= 1200 {
+            lastResizeCheckMs = capturedEpochMs
+            if let rect = Self.queryWindowBounds(activeWindowId) {
+                let displayScale = Self.displayScaleForRect(rect)
+                let (wantW, wantH) = Self.computeOutputSize(
+                    pointWidth: Double(rect.width),
+                    pointHeight: Double(rect.height),
+                    scaleFactor: displayScale
+                )
+                if abs(wantW - currentOutW) >= 8 || abs(wantH - currentOutH) >= 8 {
+                    isReconfiguring = true
+                    let activeStream = stream
+                    let newConfig = buildStreamConfig(width: wantW, height: wantH)
+                    Task { [weak self] in
+                        guard let self, !self.stopped else { return }
+                        do {
+                            try await activeStream.updateConfiguration(newConfig)
+                            let freshEnc = try AnnexBH264Encoder(width: wantW, height: wantH, fps: self.targetFps)
+                            self.sampleQueue.async {
+                                if self.stopped {
+                                    freshEnc.stop()
+                                    return
+                                }
+                                self.encoder?.stop()
+                                self.encoder = freshEnc
+                                self.currentOutW = wantW
+                                self.currentOutH = wantH
+                                self.isReconfiguring = false
+                            }
+                        } catch {
+                            self.sampleQueue.async {
+                                self.isReconfiguring = false
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Only encode frames whose PixelBuffer matches the active encoder's dimensions
+        let pbW = Int32(CVPixelBufferGetWidth(pixelBuffer))
+        let pbH = Int32(CVPixelBufferGetHeight(pixelBuffer))
+        if let activeEnc = encoder, activeEnc.width == pbW, activeEnc.height == pbH {
+            activeEnc.encode(pixelBuffer: pixelBuffer, pts: pts, capturedEpochMs: capturedEpochMs)
+        }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {

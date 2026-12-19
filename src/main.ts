@@ -16,16 +16,14 @@ import { PlaybackController } from './audio/playback';
 import { ProcessAudioTap, ProcessTap, TapFormat } from './audio/processTap';
 import { AudioResampler } from './audio/resampler';
 import { SilenceGate } from './audio/vad';
-import { AUDIO_CONFIG, SONIOX_CONFIG, TranslationDirection, TtsProvider } from './config/constants';
-import { inspectAppleVoiceSync, resolveAppleTtsBinaryPath } from './soniox/appleTtsClient';
+import { AiVocalSeparator, SeparatedInstrumentalEvent } from './audio/vocalSeparator';
 import {
-  downloadMatchaModels,
-  getLocalModelStatus,
-  LocalTtsModelStatus,
-} from './soniox/localModelManager';
+  AUDIO_CONFIG,
+  SONIOX_CONFIG,
+  TranslationDirection,
+} from './config/constants';
 import { SonioxTranslationPipeline } from './soniox/pipeline';
 import {
-  AppleVoiceInfo,
   HandshakeTelemetry,
   PoolStatusEvent,
   SonioxEndpointConfig,
@@ -46,27 +44,18 @@ let syncModeEnabled = true;
 let compactBounds: { width: number; height: number } = { width: 720, height: 300 };
 let cinemaBounds: { x?: number; y?: number; width: number; height: number } | null = null;
 
-const envTtsProvider = (process.env.TTS_PROVIDER || '').trim().toLowerCase();
+function parseTtsSpeedEnv(raw: string | undefined): number {
+  const parsed = Number((raw || '').trim());
+  if (Number.isFinite(parsed) && parsed >= 0.7 && parsed <= 1.3) return parsed;
+  return SONIOX_CONFIG.DEFAULT_TTS_SPEED;
+}
+
 const sonioxConfig: SonioxEndpointConfig = {
   apiKey: (process.env.SONIOX_API_KEY || '').trim(),
-  ttsProvider:
-    envTtsProvider === 'apple' || envTtsProvider === 'local'
-      ? (envTtsProvider as TtsProvider)
-      : SONIOX_CONFIG.DEFAULT_TTS_PROVIDER,
-  ttsSpeed: Number(process.env.SONIOX_TTS_SPEED) || SONIOX_CONFIG.DEFAULT_TTS_SPEED,
+  ttsSpeed: parseTtsSpeedEnv(process.env.SONIOX_TTS_SPEED),
   sttModel: SONIOX_CONFIG.STT_MODEL,
+  ttsModel: SONIOX_CONFIG.TTS_MODEL,
 };
-
-let cachedAppleVoiceInfo: AppleVoiceInfo | null = null;
-
-function refreshAppleVoiceInfo(dir: TranslationDirection = direction): void {
-  if (process.platform !== 'darwin') {
-    cachedAppleVoiceInfo = null;
-    return;
-  }
-  const targetLang = dir === 'en-to-zh' ? 'zh-CN' : 'en-US';
-  cachedAppleVoiceInfo = inspectAppleVoiceSync(targetLang);
-}
 
 function getSettingsFilePath(): string {
   return path.join(app.getPath('userData'), 'soniox-settings.json');
@@ -80,14 +69,8 @@ function loadSavedSettings(): void {
     if (!sonioxConfig.apiKey && typeof saved.apiKey === 'string' && saved.apiKey.trim()) {
       sonioxConfig.apiKey = saved.apiKey.trim();
     }
-    if (saved.ttsProvider === 'local' || saved.ttsProvider === 'apple') {
-      sonioxConfig.ttsProvider = saved.ttsProvider;
-    } else if ((saved.ttsProvider as string | undefined) === 'soniox') {
-      // Automatically migrate legacy saved Soniox Cloud TTS setting to Matcha Local
-      sonioxConfig.ttsProvider = 'local';
-    }
-    if (typeof saved.ttsSpeed === 'number' && saved.ttsSpeed >= 0.7 && saved.ttsSpeed <= 1.3) {
-      sonioxConfig.ttsSpeed = saved.ttsSpeed;
+    if (typeof saved.ttsSpeed === 'number' && Number.isFinite(saved.ttsSpeed)) {
+      sonioxConfig.ttsSpeed = Math.max(0.7, Math.min(1.3, saved.ttsSpeed));
     }
   } catch {
     // Ignore corrupted settings file
@@ -103,7 +86,6 @@ function saveSettings(): void {
       JSON.stringify(
         {
           apiKey: sonioxConfig.apiKey || '',
-          ttsProvider: sonioxConfig.ttsProvider || SONIOX_CONFIG.DEFAULT_TTS_PROVIDER,
           ttsSpeed: sonioxConfig.ttsSpeed ?? SONIOX_CONFIG.DEFAULT_TTS_SPEED,
         },
         null,
@@ -125,6 +107,16 @@ let direction: TranslationDirection =
 const processTap: ProcessAudioTap = new ProcessTap();
 const nativeVideoCapture = new NativeWindowCapture();
 const playbackController = new PlaybackController();
+const vocalSeparator = new AiVocalSeparator();
+/** Rolling ~1.8s history of recent raw tapped stereo f32le PCM for instant AI vocal prefill on toggle ON */
+interface RecentTapChunk {
+  pcm: Buffer;
+  sampleRate: number;
+  channels: number;
+  capturedAtMs: number;
+}
+let recentTapChunks: RecentTapChunk[] = [];
+const RECENT_TAP_WINDOW_MS = 1800;
 let resampler: AudioResampler | null = null;
 let silenceGate: SilenceGate | null = null;
 let pipeline: SonioxTranslationPipeline | null = null;
@@ -143,8 +135,7 @@ function hasValidCredentials(): boolean {
 }
 
 function getProviderLabel(): string {
-  if (sonioxConfig.ttsProvider === 'apple') return 'soniox:stt-v6+apple-tts';
-  return 'soniox:stt-v6+matcha-local';
+  return 'soniox:stt-v6+tts-v2';
 }
 
 function sendToUI(channel: string, payload?: unknown): void {
@@ -162,10 +153,6 @@ function getStateSnapshot() {
     direction,
     hasCredentials: hasValidCredentials(),
     providerLabel: getProviderLabel(),
-    ttsProvider: sonioxConfig.ttsProvider || SONIOX_CONFIG.DEFAULT_TTS_PROVIDER,
-    appleTtsAvailable: resolveAppleTtsBinaryPath() !== null,
-    appleVoiceInfo: pipeline?.getAppleVoiceInfo() ?? cachedAppleVoiceInfo,
-    localModelStatus: getLocalModelStatus(),
     ttsSpeed: sonioxConfig.ttsSpeed ?? SONIOX_CONFIG.DEFAULT_TTS_SPEED,
     hasApiKey: hasValidCredentials(),
     playback: playbackController.getSettings(),
@@ -237,21 +224,20 @@ function createWindow(): void {
           height: 38,
         }
       : undefined,
-    transparent: isMac,
+    transparent: false,
     alwaysOnTop: isPinned,
     hasShadow: true,
     resizable: true,
     minimizable: true,
     maximizable: true,
     closable: true,
-    vibrancy: isMac ? 'under-window' : undefined,
-    visualEffectState: isMac ? 'active' : undefined,
-    backgroundColor: isMac ? '#00000000' : '#0f121a',
+    backgroundColor: '#0f121a',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      backgroundThrottling: false,
     },
   });
 
@@ -289,22 +275,10 @@ function ensurePipeline(): SonioxTranslationPipeline {
     broadcastState();
   });
 
-  next.on('appleVoiceInfo', (info: AppleVoiceInfo) => {
-    cachedAppleVoiceInfo = info;
-    broadcastState();
-  });
-
-  next.on('speechLatency', (evt: { latencyMs: number; provider: TtsProvider }) => {
-    console.log(
-      `[Telemetry] Apple on-device TTS speech start | latency=${evt.latencyMs}ms`
-    );
-    sendToUI('translator:speechLatency', evt);
-  });
-
   next.on('telemetry', (telemetry: HandshakeTelemetry) => {
     latestTelemetry = telemetry;
     console.log(
-      `[Telemetry] Soniox Handshake (${telemetry.ttsProvider}) | stt=${telemetry.sttHandshakeMs}ms | tts=${telemetry.ttsHandshakeMs}ms | total=${telemetry.totalReadyMs}ms | tcpNoDelay=${telemetry.tcpNoDelayApplied} | perMessageDeflate=${telemetry.perMessageDeflate}`
+      `[Telemetry] Handshake | stt=${telemetry.sttHandshakeMs}ms | tts=${telemetry.ttsHandshakeMs}ms | total=${telemetry.totalReadyMs}ms | tcpNoDelay=${telemetry.tcpNoDelayApplied}`
     );
     sendToUI('translator:telemetry', telemetry);
     broadcastState();
@@ -376,6 +350,9 @@ async function prewarmForApp(params: { pid: number; appName: string }): Promise<
   try {
     const active = ensurePipeline();
     await active.prewarm();
+    if (playbackController.getSettings().removeVoiceOnly) {
+      void ensureAiVocalSeparatorReady();
+    }
     broadcastState();
   } catch (err) {
     console.warn('[Prewarm] Deferred until start:', err instanceof Error ? err.message : err);
@@ -410,6 +387,9 @@ async function startPipeline(params: {
       await active.setDirection(direction);
     }
     await active.start();
+    if (playbackController.getSettings().removeVoiceOnly) {
+      void ensureAiVocalSeparatorReady();
+    }
 
     // 2. Start OS-native per-app audio tap (muting speaker output if Mute/Duck enabled)
     const shouldMuteNative = playbackController.shouldNativeTapMute();
@@ -417,6 +397,9 @@ async function startPipeline(params: {
       muted: shouldMuteNative,
     });
     currentTapFormat = tapFormat;
+    console.log(
+      `[AudioTap] Started | app=${params.appName} (pid=${params.pid}) | muted=${tapFormat.muted} | tappedPids=${JSON.stringify(tapFormat.tappedPids)} | out=${tapFormat.outputDeviceName ?? 'default'}`
+    );
     // Sync native tap mute only if UI toggled while startCapture was initializing
     if (tapFormat.muted !== playbackController.shouldNativeTapMute()) {
       syncNativeMuteFromPlayback();
@@ -452,16 +435,43 @@ async function startPipeline(params: {
     processTap.on('pcm', (rawChunk: Buffer) => {
       if (!isRunning || !resampler || !silenceGate || !pipeline) return;
 
-      // Ducking passthrough: when original volume is 1%..98% (e.g. 15% duck),
-      // native tap silences speakers while renderer plays attenuated copy smoothly.
-      const duckGain = playbackController.getDuckingPassthroughGain();
-      if (duckGain > 0 && currentTapFormat && currentTapFormat.format === 'f32le') {
-        sendToUI('audio:ducking', {
-          pcmFloat32: new Uint8Array(rawChunk),
+      const chunkNowMs = Date.now();
+      if (currentTapFormat && currentTapFormat.format === 'f32le') {
+        recentTapChunks.push({
+          pcm: Buffer.from(rawChunk),
           sampleRate: currentTapFormat.sampleRate,
           channels: currentTapFormat.channels,
-          gain: duckGain,
+          capturedAtMs: chunkNowMs,
         });
+        const cutoffMs = chunkNowMs - RECENT_TAP_WINDOW_MS;
+        while (recentTapChunks.length > 0 && recentTapChunks[0].capturedAtMs < cutoffMs) {
+          recentTapChunks.shift();
+        }
+      }
+
+      // AI Neural Vocal Separation / Ducking passthrough:
+      // native tap silences speakers while renderer plays either AI-cleaned BGM or attenuated copy.
+      const duckGain = playbackController.getDuckingPassthroughGain();
+      if (duckGain > 0 && currentTapFormat && currentTapFormat.format === 'f32le') {
+        if (playbackController.getSettings().removeVoiceOnly) {
+          if (vocalSeparator.isReady()) {
+            vocalSeparator.pushPcm(
+              rawChunk,
+              currentTapFormat.sampleRate,
+              currentTapFormat.channels,
+              chunkNowMs
+            );
+          }
+        } else {
+          sendToUI('audio:ducking', {
+            pcmFloat32: new Uint8Array(rawChunk),
+            sampleRate: currentTapFormat.sampleRate,
+            channels: currentTapFormat.channels,
+            gain: duckGain,
+            capturedAtMs: chunkNowMs,
+            isAiSeparated: false,
+          });
+        }
       }
 
       const frames = resampler.process(rawChunk);
@@ -542,6 +552,12 @@ async function stopPipeline(closeSockets = true): Promise<void> {
 
   resampler?.reset();
   silenceGate?.reset();
+  recentTapChunks = [];
+  if (closeSockets) {
+    vocalSeparator.stop();
+  } else {
+    vocalSeparator.reset();
+  }
 
   // Always unmute & tear down native process tap + video relay cleanly when stopping recording
   await processTap.stopCapture();
@@ -554,6 +570,65 @@ async function stopPipeline(closeSockets = true): Promise<void> {
 function syncNativeMuteFromPlayback(): void {
   if (processTap.isCapturing()) {
     processTap.setOriginalMuted(playbackController.shouldNativeTapMute());
+  }
+}
+
+function prefillVocalSeparatorFromRecentTap(): void {
+  if (!isRunning || !vocalSeparator.isReady() || recentTapChunks.length === 0) return;
+  vocalSeparator.reset();
+  for (const item of recentTapChunks) {
+    vocalSeparator.pushPcm(item.pcm, item.sampleRate, item.channels, item.capturedAtMs);
+  }
+}
+
+let vocalSeparatorWired = false;
+async function ensureAiVocalSeparatorReady(prefillHistory = false): Promise<void> {
+  if (!vocalSeparatorWired) {
+    vocalSeparatorWired = true;
+    vocalSeparator.on('instrumental', (evt: SeparatedInstrumentalEvent) => {
+      if (!isRunning || !playbackController.getSettings().removeVoiceOnly) return;
+      const gain = playbackController.getDuckingPassthroughGain();
+      if (gain <= 0.01) return;
+      sendToUI('audio:ducking', {
+        pcmFloat32: evt.pcmFloat32,
+        sampleRate: evt.sampleRate,
+        channels: evt.channels,
+        gain,
+        capturedAtMs: evt.capturedAtMs,
+        isAiSeparated: true,
+      });
+    });
+    vocalSeparator.on('error', (err: Error) => {
+      emitToast('error', `AI Vocal Separator error: ${err.message}`);
+    });
+  }
+
+  if (vocalSeparator.isReady()) {
+    if (prefillHistory) prefillVocalSeparatorFromRecentTap();
+    return;
+  }
+
+  let lastNotifiedPct = -10;
+  try {
+    const info = await vocalSeparator.ensureStarted((pct) => {
+      if (pct < 100 && pct - lastNotifiedPct >= 15) {
+        lastNotifiedPct = pct;
+        emitToast('info', `Downloading AI vocal model (UVR-MDX-NET)… ${pct}%`);
+      }
+    });
+    console.log(`[VocalAI] Ready | provider=${info.provider} | load=${info.loadMs}ms`);
+    if (info.loadMs > 0) {
+      emitToast('info', `AI Vocal Separator ready (${info.provider.toUpperCase()}).`);
+    }
+    if (playbackController.getSettings().removeVoiceOnly) {
+      prefillVocalSeparatorFromRecentTap();
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    emitToast('error', `AI Vocal Separator failed: ${msg}`);
+    playbackController.setRemoveVoiceOnly(false);
+    syncNativeMuteFromPlayback();
+    broadcastState();
   }
 }
 
@@ -706,7 +781,6 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('translator:setDirection', async (_e, nextDir: TranslationDirection) => {
     direction = nextDir;
-    refreshAppleVoiceInfo(nextDir);
     if (pipeline) {
       await pipeline.setDirection(nextDir);
     }
@@ -715,8 +789,30 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('audio:setOriginalMuted', (_e, muted: boolean) => {
     const settings = playbackController.setOriginalMuted(muted);
+    if (!settings.removeVoiceOnly) {
+      if (isRunning) {
+        vocalSeparator.reset();
+      } else {
+        vocalSeparator.stop();
+      }
+    }
     syncNativeMuteFromPlayback();
     broadcastState();
+    return settings;
+  });
+
+  ipcMain.handle('audio:setRemoveVoiceOnly', async (_e, enabled: boolean) => {
+    const settings = playbackController.setRemoveVoiceOnly(enabled);
+    syncNativeMuteFromPlayback();
+    broadcastState();
+    if (enabled) {
+      void ensureAiVocalSeparatorReady(true);
+    } else if (isRunning) {
+      // Keep CoreML worker warm (0% GPU/CPU while idle) so toggling back ON is instant!
+      vocalSeparator.reset();
+    } else {
+      vocalSeparator.stop();
+    }
     return settings;
   });
 
@@ -739,35 +835,23 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'config:setCredentials',
-    async (
-      _e,
-      params: { apiKey?: string; ttsProvider?: TtsProvider; ttsSpeed?: number }
-    ) => {
-      const prevProvider = sonioxConfig.ttsProvider || SONIOX_CONFIG.DEFAULT_TTS_PROVIDER;
+    async (_e, params: { apiKey?: string; ttsSpeed?: number }) => {
       if (typeof params.apiKey === 'string' && params.apiKey.trim()) {
         sonioxConfig.apiKey = params.apiKey.trim();
-      }
-      if (params.ttsProvider === 'local' || params.ttsProvider === 'apple') {
-        sonioxConfig.ttsProvider = params.ttsProvider;
       }
       if (typeof params.ttsSpeed === 'number' && Number.isFinite(params.ttsSpeed)) {
         sonioxConfig.ttsSpeed = Math.max(0.7, Math.min(1.3, params.ttsSpeed));
       }
 
       saveSettings();
-      refreshAppleVoiceInfo();
 
-      const nextProvider = sonioxConfig.ttsProvider || SONIOX_CONFIG.DEFAULT_TTS_PROVIDER;
       if (!isRunning && pipeline) {
         pipeline.stop();
         pipeline.removeAllListeners();
         pipeline = null;
       } else if (pipeline) {
+        // Updates speed setting live on the active SonioxTtsClient with zero interruption
         pipeline.updateConfig(sonioxConfig);
-        if (prevProvider !== nextProvider) {
-          sendToUI('audio:interrupted');
-          await pipeline.setTtsProvider(nextProvider);
-        }
       }
 
       broadcastState();
@@ -782,25 +866,6 @@ function registerIpcHandlers(): void {
       };
     }
   );
-
-  ipcMain.handle('localTts:getStatus', () => getLocalModelStatus());
-
-  ipcMain.handle('localTts:downloadModels', async () => {
-    try {
-      const status = await downloadMatchaModels({
-        onProgress: (progress: LocalTtsModelStatus) => {
-          sendToUI('localTts:progress', progress);
-        },
-      });
-      broadcastState();
-      return status;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      emitToast('error', `Matcha model download failed: ${msg}`);
-      broadcastState();
-      return getLocalModelStatus();
-    }
-  });
 
   ipcMain.handle('window:togglePin', () => {
     isPinned = !isPinned;
@@ -876,6 +941,11 @@ function emergencyFailSafeCleanup(): void {
     // Ignore
   }
   try {
+    vocalSeparator.stop();
+  } catch {
+    // Ignore
+  }
+  try {
     usageTracker?.flushToDisk();
   } catch {
     // Ignore
@@ -922,7 +992,6 @@ app.whenReady().then(() => {
     void app.dock.show();
   }
   loadSavedSettings();
-  refreshAppleVoiceInfo();
   usageTracker = new UsageTracker(path.join(app.getPath('userData'), 'soniox-usage-stats.json'));
   registerIpcHandlers();
   createWindow();

@@ -1,5 +1,5 @@
 :root {
-  --bg-glass: rgba(15, 18, 26, 0.84);
+  --bg-glass: #0f121a;
   --bg-panel: rgba(255, 255, 255, 0.06);
   --bg-panel-hover: rgba(255, 255, 255, 0.11);
   --border: rgba(255, 255, 255, 0.12);
@@ -26,7 +26,7 @@ body {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: transparent;
+  background: var(--bg-glass);
   font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Roboto, sans-serif;
   color: var(--text-primary);
   -webkit-font-smoothing: antialiased;
@@ -39,8 +39,6 @@ body {
   width: 100%;
   height: 100%;
   background: var(--bg-glass);
-  backdrop-filter: blur(22px) saturate(160%);
-  -webkit-backdrop-filter: blur(22px) saturate(160%);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   overflow: hidden;
@@ -92,7 +90,6 @@ body.platform-win32 .hud-header {
 
 .status-dot.connecting,
 .status-dot.prewarming,
-.status-dot.rolling-over,
 .status-dot.reconnecting {
   background: var(--warning);
   box-shadow: 0 0 8px rgba(245, 158, 11, 0.7);
@@ -145,17 +142,6 @@ body.platform-win32 .hud-header {
   background: rgba(239, 68, 68, 0.2);
   color: #fca5a5;
   border-color: rgba(239, 68, 68, 0.35);
-}
-
-.catchup-badge {
-  font-size: 9.5px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  padding: 2px 5px;
-  border-radius: 999px;
-  background: rgba(253, 230, 138, 0.2);
-  color: #fde68a;
-  border: 1px solid rgba(253, 230, 138, 0.35);
 }
 
 /* App Picker */
@@ -356,11 +342,6 @@ body.platform-win32 .hud-header {
   border-color: rgba(56, 189, 248, 0.35);
 }
 
-.icon-btn.close-btn:hover {
-  background: rgba(239, 68, 68, 0.25);
-  color: #fca5a5;
-}
-
 /* Controls Strip */
 .controls-bar {
   display: flex;
@@ -398,8 +379,7 @@ body.platform-win32 .hud-header {
   color: #e0f2fe;
 }
 
-.audio-control-group,
-.voice-options-group {
+.audio-control-group {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -624,13 +604,6 @@ body.platform-win32 .hud-header {
   font-variant-numeric: tabular-nums;
 }
 
-.usage-card-sub {
-  font-size: 9.5px;
-  color: #64748b;
-  margin-top: 2px;
-  font-variant-numeric: tabular-nums;
-}
-
 .usage-rate-note {
   font-size: 10px;
   line-height: 1.45;
@@ -679,68 +652,6 @@ body.platform-win32 .hud-header {
   font-weight: 700;
   color: #e2e8f0;
   letter-spacing: 0.2px;
-}
-
-.provider-pill {
-  display: inline-flex;
-  padding: 2px;
-  border-radius: 7px;
-  background: rgba(0, 0, 0, 0.35);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-}
-
-.provider-btn,
-.tts-provider-btn {
-  padding: 2px 8px;
-  border: none;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 10.5px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.provider-btn.active,
-.tts-provider-btn.active {
-  background: rgba(56, 189, 248, 0.26);
-  color: #e0f2fe;
-}
-
-.apple-voice-box {
-  padding: 7px 9px;
-  border-radius: 7px;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.09);
-}
-
-.apple-voice-line {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 11px;
-}
-
-.apple-voice-label {
-  color: #94a3b8;
-  width: 72px;
-  flex-shrink: 0;
-}
-
-.apple-voice-name {
-  flex: 1;
-  color: #e2e8f0;
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.apple-compact-hint {
-  margin-top: 6px;
-  font-size: 10px;
-  line-height: 1.4;
-  color: #fde68a;
 }
 
 .settings-section {
@@ -840,7 +751,7 @@ body.platform-win32 .hud-header {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 360px;
+  max-width: 220px;
 }
 
 .sync-badge {
@@ -859,6 +770,36 @@ body.platform-win32 .hud-header {
   background: rgba(34, 197, 94, 0.18);
   color: #86efac;
   border-color: rgba(34, 197, 94, 0.35);
+}
+
+.av-delay-badge {
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #cbd5e1;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  white-space: nowrap;
+}
+
+.av-delay-badge.synced {
+  background: rgba(34, 197, 94, 0.16);
+  color: #86efac;
+  border-color: rgba(34, 197, 94, 0.35);
+}
+
+.av-delay-badge.warn {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fde68a;
+  border-color: rgba(245, 158, 11, 0.42);
+}
+
+.av-delay-badge.lag {
+  background: rgba(239, 68, 68, 0.2);
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, 0.45);
 }
 
 .nudge-btn {
@@ -978,8 +919,7 @@ body.platform-win32 .hud-header {
   max-width: 92%;
   padding: 4px 12px;
   border-radius: 8px;
-  background: rgba(8, 10, 16, 0.78);
-  backdrop-filter: blur(8px);
+  background: rgba(8, 10, 16, 0.86);
 }
 
 .cinema-source:empty,
@@ -997,25 +937,6 @@ body.platform-win32 .hud-header {
   font-weight: 700;
   color: var(--text-amber);
   text-shadow: 0 2px 8px rgba(0, 0, 0, 0.8);
-}
-
-.sa-file-label {
-  flex: 1;
-  font-size: 10.5px;
-  color: #94a3b8;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.sa-file-label.loaded {
-  color: #86efac;
-}
-
-.icon-btn.small-clear {
-  width: 22px;
-  height: 22px;
-  font-size: 10px;
 }
 
 .settings-footer {

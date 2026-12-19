@@ -161,6 +161,18 @@ func resolveProcessTreeAudioObjects(
                 matched.append(proc)
                 continue
             }
+            // FaceTime routes call audio through out-of-process com.apple.avconferenced (ppid=1)
+            if bundle == "com.apple.FaceTime" && proc.bundleId == "com.apple.avconferenced" {
+                matched.append(proc)
+                continue
+            }
+            // Chrome PWAs (com.google.Chrome.app.*) route audio through Chrome's helper AudioService
+            if bundle.hasPrefix("com.google.Chrome.app.")
+                && (proc.bundleId == "com.google.Chrome" || proc.bundleId.hasPrefix("com.google.Chrome.helper"))
+            {
+                matched.append(proc)
+                continue
+            }
         }
     }
 
@@ -260,6 +272,14 @@ func listAppsCommand(includeIcons: Bool) {
                 }
                 if bundleId == "com.apple.Safari"
                     && (proc.bundleId == "com.apple.WebKit.GPU" || proc.bundleId == "com.apple.WebKit.WebContent")
+                {
+                    return true
+                }
+                if bundleId == "com.apple.FaceTime" && proc.bundleId == "com.apple.avconferenced" {
+                    return true
+                }
+                if bundleId.hasPrefix("com.google.Chrome.app.")
+                    && (proc.bundleId == "com.google.Chrome" || proc.bundleId.hasPrefix("com.google.Chrome.helper"))
                 {
                     return true
                 }

@@ -1,13 +1,8 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { AppInfo } from './audio/appDiscovery';
 import type { PlaybackSettings } from './audio/playback';
-import type { TranslationDirection, TtsProvider } from './config/constants';
-import type { LocalTtsModelStatus } from './soniox/localModelManager';
-import type {
-  AppleVoiceInfo,
-  HandshakeTelemetry,
-  SingleDirection,
-} from './soniox/types';
+import type { TranslationDirection } from './config/constants';
+import type { HandshakeTelemetry, SingleDirection } from './soniox/types';
 import type { UsageSnapshot } from './soniox/usageTracker';
 
 export interface TranslatorStateSnapshot {
@@ -18,10 +13,6 @@ export interface TranslatorStateSnapshot {
   direction: TranslationDirection;
   hasCredentials: boolean;
   providerLabel: string;
-  ttsProvider: TtsProvider;
-  appleTtsAvailable: boolean;
-  appleVoiceInfo: AppleVoiceInfo | null;
-  localModelStatus: LocalTtsModelStatus;
   ttsSpeed: number;
   hasApiKey: boolean;
   playback: PlaybackSettings;
@@ -43,6 +34,8 @@ export interface DuckingAudioPayload {
   sampleRate: number;
   channels: number;
   gain: number;
+  capturedAtMs?: number;
+  isAiSeparated?: boolean;
 }
 
 export interface SubtitlePayload {
@@ -96,15 +89,13 @@ export interface TranslatorAPI {
   stopTranslation(): Promise<void>;
   setDirection(direction: TranslationDirection): Promise<void>;
   setOriginalMuted(muted: boolean): Promise<PlaybackSettings>;
+  setRemoveVoiceOnly(enabled: boolean): Promise<PlaybackSettings>;
   setOriginalVolume(volume: number): Promise<PlaybackSettings>;
   setPlayTranslatedVoice(enabled: boolean): Promise<PlaybackSettings>;
   setCredentials(params: {
     apiKey?: string;
-    ttsProvider?: TtsProvider;
     ttsSpeed?: number;
   }): Promise<{ hasCredentials: boolean; providerLabel: string }>;
-  getLocalTtsStatus(): Promise<LocalTtsModelStatus>;
-  downloadLocalTtsModels(): Promise<LocalTtsModelStatus>;
   togglePin(): Promise<{ pinned: boolean }>;
   getUsageSnapshot(): Promise<UsageSnapshot | null>;
   resetUsage(): Promise<UsageSnapshot | null>;
@@ -118,8 +109,6 @@ export interface TranslatorAPI {
   onInterrupted(cb: () => void): () => void;
   onAudioLevel(cb: (rms: number) => void): () => void;
   onTelemetry(cb: (telemetry: HandshakeTelemetry) => void): () => void;
-  onSpeechLatency(cb: (evt: { latencyMs: number; provider: TtsProvider }) => void): () => void;
-  onLocalTtsProgress(cb: (status: LocalTtsModelStatus) => void): () => void;
   onOutputRoute(
     cb: (info: { outputHwLatencyMs: number; outputTransport: string; outputDeviceName: string }) => void
   ): () => void;
@@ -145,11 +134,10 @@ const api: TranslatorAPI = {
   stopTranslation: () => ipcRenderer.invoke('translator:stop'),
   setDirection: (direction) => ipcRenderer.invoke('translator:setDirection', direction),
   setOriginalMuted: (muted) => ipcRenderer.invoke('audio:setOriginalMuted', muted),
+  setRemoveVoiceOnly: (enabled) => ipcRenderer.invoke('audio:setRemoveVoiceOnly', enabled),
   setOriginalVolume: (volume) => ipcRenderer.invoke('audio:setOriginalVolume', volume),
   setPlayTranslatedVoice: (enabled) => ipcRenderer.invoke('audio:setPlayTranslatedVoice', enabled),
   setCredentials: (params) => ipcRenderer.invoke('config:setCredentials', params),
-  getLocalTtsStatus: () => ipcRenderer.invoke('localTts:getStatus'),
-  downloadLocalTtsModels: () => ipcRenderer.invoke('localTts:downloadModels'),
   togglePin: () => ipcRenderer.invoke('window:togglePin'),
   getUsageSnapshot: () => ipcRenderer.invoke('usage:getSnapshot'),
   resetUsage: () => ipcRenderer.invoke('usage:resetAll'),
@@ -163,8 +151,6 @@ const api: TranslatorAPI = {
   onInterrupted: (cb) => subscribe('audio:interrupted', () => cb()),
   onAudioLevel: (cb) => subscribe('audio:level', cb),
   onTelemetry: (cb) => subscribe('translator:telemetry', cb),
-  onSpeechLatency: (cb) => subscribe('translator:speechLatency', cb),
-  onLocalTtsProgress: (cb) => subscribe('localTts:progress', cb),
   onOutputRoute: (cb) => subscribe('audio:outputRoute', cb),
   onNativeVideoFrame: (cb) => subscribe('video:nativeFrame', cb),
   onToast: (cb) => subscribe('translator:toast', cb),
