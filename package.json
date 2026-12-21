@@ -1,7 +1,7 @@
 {
   "name": "universal-live-translator",
   "version": "1.0.0",
-  "description": "Universal Per-App Live Chinese <-> English Translator powered by Soniox Real-Time STT Translation + Real-Time TTS",
+  "description": "Universal Per-App Live Multilingual Audio & Video Translator powered by Soniox Real-Time STT Translation + Real-Time TTS",
   "main": "dist/main.js",
   "scripts": {
     "build:native:mac": "node scripts/build-native.mjs",
@@ -12,6 +12,7 @@
     "start": "electron .",
     "test": "vitest run",
     "test:e2e": "node scripts/e2e-youtube.mjs",
+    "test:e2e:multispeaker": "node scripts/e2e-youtube.mjs --url https://www.youtube.com/watch?v=On_OX2oZgZE --start 106 --duration 55 --provider soniox --min-speakers 3 --require-both-genders --verbose",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.renderer.json --noEmit"
   },
   "dependencies": {

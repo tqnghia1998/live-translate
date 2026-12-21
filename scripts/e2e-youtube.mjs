@@ -30,30 +30,65 @@ const ROOT = path.resolve(__dirname, '..');
 
 require('dotenv').config({ path: path.join(ROOT, '.env') });
 
+const WebSocket = require('ws');
 const { ProcessTap } = require(path.join(ROOT, 'dist/audio/processTap.js'));
 const { AudioResampler } = require(path.join(ROOT, 'dist/audio/resampler.js'));
 const { SilenceGate } = require(path.join(ROOT, 'dist/audio/vad.js'));
 const { SonioxTranslationPipeline } = require(path.join(ROOT, 'dist/soniox/pipeline.js'));
 const { NativeWindowCapture } = require(path.join(ROOT, 'dist/video/windowCapture.js'));
+const { CARTESIA_VOICE_POOLS, SONIOX_VOICE_POOLS } = require(path.join(ROOT, 'dist/config/constants.js'));
 
 const DEFAULT_URL = 'https://www.youtube.com/watch?v=zPC5xVe3Yrk';
 const SYNC_TOLERANCE_MS = 150;
 
+const CARTESIA_VOICE_META = {
+  [CARTESIA_VOICE_POOLS.female[0]]: { name: 'Paige', gender: 'female' },
+  [CARTESIA_VOICE_POOLS.female[1]]: { name: 'Skylar', gender: 'female' },
+  [CARTESIA_VOICE_POOLS.female[2]]: { name: 'Jacqueline', gender: 'female' },
+  [CARTESIA_VOICE_POOLS.female[3]]: { name: 'Gemma', gender: 'female' },
+  [CARTESIA_VOICE_POOLS.male[0]]: { name: 'Daniel', gender: 'male' },
+  [CARTESIA_VOICE_POOLS.male[1]]: { name: 'Parker', gender: 'male' },
+  [CARTESIA_VOICE_POOLS.male[2]]: { name: 'Archie', gender: 'male' },
+  [CARTESIA_VOICE_POOLS.male[3]]: { name: 'Clive', gender: 'male' },
+};
+
+function describeVoice(provider, rawVoiceId, target) {
+  if (provider === 'cartesia') {
+    const meta = CARTESIA_VOICE_META[rawVoiceId];
+    return meta ? { label: `${meta.name} (${meta.gender === 'male' ? 'M' : 'F'})`, gender: meta.gender } : { label: rawVoiceId, gender: 'unknown' };
+  }
+  const pool = SONIOX_VOICE_POOLS[target] || SONIOX_VOICE_POOLS.en;
+  if (pool.male.includes(rawVoiceId)) return { label: `${rawVoiceId} (M)`, gender: 'male' };
+  if (pool.female.includes(rawVoiceId)) return { label: `${rawVoiceId} (F)`, gender: 'female' };
+  return { label: rawVoiceId, gender: 'unknown' };
+}
+
 function parseArgs() {
   const args = process.argv.slice(2);
   let url = DEFAULT_URL;
-  let direction = 'zh-to-en';
+  let target = 'en';
+  let provider = 'soniox';
   let durationSec = 10;
   let startSec = 15;
+  let minSpeakers = 0;
+  let requireBothGenders = false;
   let verbose = false;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--url' && args[i + 1]) url = args[++i];
-    else if (args[i] === '--direction' && args[i + 1]) direction = args[++i];
-    else if (args[i] === '--duration' && args[i + 1]) durationSec = Number(args[++i]) || 10;
+    else if (args[i] === '--target' && args[i + 1]) target = args[++i];
+    else if (args[i] === '--provider' && args[i + 1]) provider = args[++i] === 'cartesia' ? 'cartesia' : 'soniox';
+    else if (args[i] === '--direction' && args[i + 1]) {
+      const dir = args[++i];
+      if (dir === 'en-to-zh') target = 'zh';
+      else if (dir === 'zh-to-en') target = 'en';
+      else target = dir;
+    } else if (args[i] === '--duration' && args[i + 1]) durationSec = Number(args[++i]) || 10;
     else if (args[i] === '--start' && args[i + 1]) startSec = Number(args[++i]) || 15;
+    else if (args[i] === '--min-speakers' && args[i + 1]) minSpeakers = Math.max(0, Number(args[++i]) || 0);
+    else if (args[i] === '--require-both-genders') requireBothGenders = true;
     else if (args[i] === '--verbose') verbose = true;
   }
-  return { url, direction, durationSec, startSec, verbose };
+  return { url, target, provider, durationSec, startSec, minSpeakers, requireBothGenders, verbose };
 }
 
 function extractYouTubeVideoId(urlOrId) {
@@ -69,9 +104,7 @@ function extractYouTubeVideoId(urlOrId) {
   throw new Error(`Invalid YouTube URL/ID: ${urlOrId}`);
 }
 
-function resolveSonioxApiKey() {
-  const fromEnv = (process.env.SONIOX_API_KEY || '').trim();
-  if (fromEnv && fromEnv !== 'your_soniox_api_key_here') return fromEnv;
+function resolveSavedSetting(field) {
   const paths = [
     path.join(os.homedir(), 'Library/Application Support/universal-live-translator/soniox-settings.json'),
     path.join(os.homedir(), 'Library/Application Support/Electron/soniox-settings.json'),
@@ -80,14 +113,33 @@ function resolveSonioxApiKey() {
     if (!fs.existsSync(p)) continue;
     try {
       const data = JSON.parse(fs.readFileSync(p, 'utf8'));
-      if (typeof data.apiKey === 'string' && data.apiKey.trim()) return data.apiKey.trim();
+      if (typeof data[field] === 'string' && data[field].trim()) return data[field].trim();
     } catch {}
   }
   return '';
 }
 
+function resolveSonioxApiKey() {
+  const fromEnv = (process.env.SONIOX_API_KEY || '').trim();
+  if (fromEnv && fromEnv !== 'your_soniox_api_key_here') return fromEnv;
+  return resolveSavedSetting('apiKey');
+}
+
+function resolveCartesiaApiKey() {
+  const fromEnv = (process.env.CARTESIA_API_KEY || '').trim();
+  if (fromEnv && fromEnv !== 'your_cartesia_api_key_here') return fromEnv;
+  return resolveSavedSetting('cartesiaApiKey');
+}
+
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+function percentile(arr, p) {
+  if (!arr.length) return 0;
+  const s = [...arr].sort((a, b) => a - b);
+  const idx = Math.min(s.length - 1, Math.max(0, Math.ceil((p / 100) * s.length) - 1));
+  return s[idx];
 }
 
 function median(arr) {
@@ -95,6 +147,29 @@ function median(arr) {
   const s = [...arr].sort((a, b) => a - b);
   const mid = Math.floor(s.length / 2);
   return s.length % 2 === 1 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+}
+
+function normalizeForDedup(text) {
+  return text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+function countWordsSimple(text) {
+  const t = text.trim();
+  if (!t) return 0;
+  return t.split(/\s+/).length;
+}
+
+function countClippedInt16Samples(buf) {
+  const n = Math.floor(buf.length / 2);
+  let clipped = 0;
+  for (let i = 0; i < n; i++) {
+    const s = buf.readInt16LE(i * 2);
+    if (s >= 32766 || s <= -32767) clipped++;
+  }
+  return { total: n, clipped };
 }
 
 function computePcm16Rms(buf) {
@@ -158,7 +233,7 @@ window.__ytState=function(){
  * when available so ZERO sound ever reaches the user's speakers or AirPods Pro, while CoreAudio ProcessTap
  * still captures and mutes the exact same real Chromium AudioService PCM stream!
  */
-async function launchSilentBackgroundPlayer(embedUrl) {
+async function launchSilentBackgroundPlayer(embedUrl, videoId, startSec) {
   const electronBin = require('electron');
   const stamp = Date.now();
   const preloadPath = path.join(os.tmpdir(), `e2e-yt-preload-${stamp}.cjs`);
@@ -282,6 +357,63 @@ process.stdin.on('data', async (chunk) => {
       let t0 = null;
       while (Date.now() - start < 25000) {
         const st = await win.webContents.executeJavaScript('window.__ytState ? window.__ytState() : { ready: false }');
+        if (st && (st.error === 101 || st.error === 150)) {
+          // Uploader disabled third-party iframe embedding -> fall back seamlessly to direct youtube.com/watch
+          const watchUrl = 'https://www.youtube.com/watch?v=' + encodeURIComponent(${JSON.stringify(videoId)}) + '&t=' + ${Math.max(0, Math.floor(startSec))} + 's';
+          // YouTube watch page often self-redirects (?themeRefresh=1) causing benign ERR_ABORTED (-3) on loadURL
+          await win.loadURL(watchUrl).catch(() => {});
+          const wStart = Date.now();
+          let wt0 = null;
+          let sought = false;
+          while (Date.now() - wStart < 30000) {
+            const wst = await win.webContents.executeJavaScript(\`
+              (() => {
+                // Skip pre-roll ads if present
+                const skip = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern');
+                if (skip) { try { skip.click(); } catch {} }
+                const isAd = Boolean(document.querySelector('.ad-showing'));
+                const v = document.querySelector('video.html5-main-video') || document.querySelector('video');
+                if (!v) return { ready: false };
+                if (!document.getElementById('__e2e_fs_style')) {
+                  const style = document.createElement('style');
+                  style.id = '__e2e_fs_style';
+                  style.textContent = 'video.html5-main-video{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;object-fit:contain!important;background:#000!important;z-index:2147483647!important}';
+                  (document.head || document.documentElement).appendChild(style);
+                }
+                if (isAd) { v.muted = true; if (v.paused) { try { v.play(); } catch {} } return { ready: true, isAd: true }; }
+                v.muted = false;
+                v.volume = 1.0;
+                if (v.paused) { try { v.play(); } catch {} }
+                return {
+                  ready: v.readyState >= 2,
+                  playing: !v.paused && !v.ended && v.readyState >= 2,
+                  muted: v.muted,
+                  currentTime: Number((v.currentTime || 0).toFixed(2)),
+                  title: document.title.replace(/ - YouTube$/, ''),
+                  isAd: false,
+                };
+              })()
+            \`);
+            if (wst && wst.ready && !wst.isAd) {
+              if (!sought && ${Math.max(0, Math.floor(startSec))} > 0 && Math.abs(wst.currentTime - ${Math.max(0, Math.floor(startSec))}) > 4) {
+                sought = true;
+                await win.webContents.executeJavaScript(\`(() => { const v = document.querySelector('video.html5-main-video') || document.querySelector('video'); if (v) v.currentTime = ${Math.max(0, Math.floor(startSec))}; return true; })()\`);
+                await new Promise((r) => setTimeout(r, 400));
+                continue;
+              }
+              if (wst.playing && !wst.muted) {
+                if (wt0 === null) wt0 = wst.currentTime;
+                else if (wst.currentTime > wt0 + 0.35) {
+                  console.log('READY:' + JSON.stringify({ pid: process.pid, title: wst.title, t0: wt0, t1: wst.currentTime, mode: 'watch' }));
+                  return;
+                }
+              }
+            }
+            await new Promise((r) => setTimeout(r, 250));
+          }
+          console.log('ERR:watch_fallback_timeout');
+          return;
+        }
         if (st && st.error) { console.log('ERR:' + JSON.stringify(st)); return; }
         if (st && st.ready && !st.playing) {
           await win.webContents.executeJavaScript('if (window.__ytPlayer) { window.__ytPlayer.unMute(); window.__ytPlayer.setVolume(100); window.__ytPlayer.playVideo(); } true;');
@@ -336,7 +468,15 @@ process.stdin.on('end', () => app.quit());
       proc.stdout.on('data', onOut);
     });
 
-  const primed = await waitFor('PRIMED:', 15000);
+  let primed;
+  try {
+    primed = await waitFor('PRIMED:', 15000);
+  } catch (err) {
+    try { proc.kill('SIGTERM'); } catch {}
+    fs.rmSync(scriptPath, { force: true });
+    fs.rmSync(preloadPath, { force: true });
+    throw err;
+  }
   const startVideo = () => {
     const p = waitFor('READY:', 28000);
     proc.stdin.write('LOAD_VIDEO\n');
@@ -363,11 +503,11 @@ process.stdin.on('end', () => app.quit());
 }
 
 /**
- * Live concurrent Electron video-relay simulator running the EXACT production
- * VideoDelayQueue + LipSyncController + WebCodecs hardware VideoDecoder + <canvas>
+ * Live concurrent Electron video-relay simulator running the EXACT compiled production
+ * `LiveLipSyncMath` (`dist/ui/lipSyncMath.js`) + VideoDelayQueue + WebCodecs VideoDecoder + <canvas>
  * and measuring true wall-clock (canvasDrawWallMs - screenCaptureKitWallMs) on every frame!
  */
-async function launchLiveRelayHarness(width, height) {
+async function launchLiveRelayHarness(width, height, provider) {
   const electronBin = require('electron');
   const scriptPath = path.join(os.tmpdir(), `e2e-relay-harness-${Date.now()}.cjs`);
   fs.writeFileSync(
@@ -385,73 +525,18 @@ app.whenReady().then(async () => {
   await win.loadFile(${JSON.stringify(path.join(ROOT, 'dist/ui/index.html'))});
 
   await win.webContents.executeJavaScript(\`
-    (() => {
+    (async () => {
+      const { LiveLipSyncMath } = await import('./lipSyncMath.js');
       const canvas = document.createElement('canvas');
       canvas.width = ${width};
       canvas.height = ${height};
       const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
 
-      // Mirrors production LiveLipSyncMath & EncodedDelayQueue from src/ui/renderer.ts
-      const lipSync = {
-        audioTapMs: 25,
-        videoDisplayMs: 30,
-        deadbandMs: 35,
-        minSlew: 45,
-        maxSlew: 140,
-        largeDriftMaxSlew: 240,
-        latWindow: [],
-        smoothedAudioEma: null,
-        fallbackMs: 2450,
-        playoutMs: 80,
-        hwOutMs: 15,
-        decodeEma: 12,
-        visualBiasEma: 0,
-        locked: false,
-        recordLatency(ms) {
-          if (!Number.isFinite(ms) || ms < 800 || ms > 4500) return;
-          this.latWindow.push(ms);
-          if (this.latWindow.length > 9) this.latWindow.shift();
-          const s = [...this.latWindow].sort((a,b) => a - b);
-          const m = Math.floor(s.length / 2);
-          const med = s.length % 2 ? s[m] : (s[m-1] + s[m]) / 2;
-          const total = this.audioTapMs + med + this.playoutMs + this.hwOutMs;
-          this.smoothedAudioEma = this.smoothedAudioEma === null ? total : this.smoothedAudioEma * 0.35 + total * 0.65;
-        },
-        recordDecode(ms) {
-          if (!Number.isFinite(ms) || ms < 0 || ms > 500) return;
-          this.decodeEma = this.decodeEma * 0.8 + ms * 0.2;
-        },
-        recordVisualDelay(ms, poppedDelayMs) {
-          if (!Number.isFinite(ms) || ms < 0 || ms > 6000) return;
-          if (Number.isFinite(poppedDelayMs)) {
-            const modeled = poppedDelayMs + this.videoDisplayMs + this.decodeEma;
-            const residual = Math.max(-100, Math.min(200, ms - modeled));
-            this.visualBiasEma = this.visualBiasEma * 0.88 + residual * 0.12;
-          }
-        },
-        totalAudio() {
-          if (this.smoothedAudioEma !== null) return Math.round(this.smoothedAudioEma);
-          return this.audioTapMs + this.fallbackMs + this.playoutMs + this.hwOutMs;
-        },
-        targetDelay() {
-          const totalVideo = this.videoDisplayMs + this.decodeEma + this.visualBiasEma;
-          return Math.max(0, Math.min(4500, Math.round(this.totalAudio() - totalVideo)));
-        },
-        step(curr, dt) {
-          const target = this.targetDelay();
-          if (!this.locked && this.latWindow.length >= 1) { this.locked = true; return target; }
-          const err = target - curr;
-          const abs = Math.abs(err);
-          if (abs < this.deadbandMs) return curr;
-          const cap = abs > 350 ? this.largeDriftMaxSlew : this.maxSlew;
-          const slew = Math.min(cap, Math.max(this.minSlew, abs * 0.65));
-          const step = Math.max(1, (slew * Math.max(0, dt)) / 1000);
-          return abs <= step ? target : curr + Math.sign(err) * step;
-        }
-      };
+      const lipSync = new LiveLipSyncMath({ headless: true });
+      lipSync.setProviderPrior(${JSON.stringify(provider)});
 
       const queue = [];
-      let delayMs = lipSync.targetDelay();
+      let delayMs = lipSync.getBreakdown(undefined, false).targetQueueDelayMs;
       let hasKey = false;
       let decoded = 0;
       let errors = 0;
@@ -461,6 +546,14 @@ app.whenReady().then(async () => {
       const realVideoDelaysMs = [];
       let firstSample = null;
       let lastSample = null;
+
+      function evictOldest(map, maxSize) {
+        while (map.size > maxSize) {
+          const oldest = map.keys().next();
+          if (oldest.done) break;
+          map.delete(oldest.value);
+        }
+      }
 
       function sampleLuma() {
         const s = document.createElement('canvas'); s.width = 120; s.height = 68;
@@ -488,7 +581,7 @@ app.whenReady().then(async () => {
           const decStart = decStartByTs.get(vf.timestamp);
           if (decStart !== undefined) {
             decStartByTs.delete(vf.timestamp);
-            lipSync.recordDecode(performance.now() - decStart);
+            lipSync.recordDecodeMs(performance.now() - decStart);
           }
           if (canvas.width !== vf.displayWidth || canvas.height !== vf.displayHeight) {
             canvas.width = vf.displayWidth; canvas.height = vf.displayHeight;
@@ -500,8 +593,8 @@ app.whenReady().then(async () => {
             const poppedDelay = poppedDelayByTs.get(vf.timestamp);
             poppedDelayByTs.delete(vf.timestamp);
             const frameDelay = drawWall - capWall;
-            realVideoDelaysMs.push(frameDelay);
-            lipSync.recordVisualDelay(frameDelay + 30, poppedDelay);
+            realVideoDelaysMs.push({ wallMs: drawWall, ms: frameDelay });
+            lipSync.recordVisualDelayMs(frameDelay + 30, poppedDelay, false);
           }
           if (decoded === 1) firstSample = sampleLuma();
           if (decoded % 15 === 0) lastSample = sampleLuma();
@@ -515,7 +608,7 @@ app.whenReady().then(async () => {
         const now = performance.now();
         const dt = now - lastTick;
         lastTick = now;
-        delayMs = lipSync.step(delayMs, dt);
+        delayMs = lipSync.stepAutoDelay(delayMs, dt, decoded === 0, false);
 
         if (decoder.state === 'configured' && decoder.decodeQueueSize < 8) {
           if (queue.length > 0 && now - queue[0].effCapPerf > delayMs + 350) {
@@ -525,12 +618,16 @@ app.whenReady().then(async () => {
             }
             if (best > 0) queue.splice(0, best);
           }
-          while (queue.length > 0 && now - queue[0].effCapPerf >= delayMs) {
+          let popped = 0;
+          while (popped < 4 && queue.length > 0 && now - queue[0].effCapPerf >= delayMs) {
             const item = queue.shift();
+            popped++;
             if (!hasKey) { if (!item.isKey) continue; hasKey = true; }
             try {
               decStartByTs.set(item.ts, now);
               poppedDelayByTs.set(item.ts, delayMs);
+              evictOldest(decStartByTs, 480);
+              evictOldest(poppedDelayByTs, 480);
               decoder.decode(item.chunk);
             } catch { hasKey = false; }
           }
@@ -550,18 +647,18 @@ app.whenReady().then(async () => {
               codec: extractCodec(bytes),
               codedWidth: ${width},
               codedHeight: ${height},
-              hardwareAcceleration: 'prefer-hardware',
+              hardwareAcceleration: 'prefer-software',
               optimizeForLatency: true,
               avc: { format: 'annexb' },
             });
           }
           const transit = Math.max(0, Math.min(600, Date.now() - f.capMs));
           capByTs.set(f.ts, f.capMs);
-          if (capByTs.size > 400) capByTs.clear();
+          evictOldest(capByTs, 480);
           const chunk = new EncodedVideoChunk({ type: f.isKey ? 'key' : 'delta', timestamp: f.ts, data: bytes });
           queue.push({ chunk, ts: f.ts, isKey: f.isKey, effCapPerf: performance.now() - transit });
         },
-        pushLatency(ms) { lipSync.recordLatency(ms); },
+        pushLatency(ms) { lipSync.recordTranslationLatency(ms); },
         report() {
           let motion = 0;
           if (firstSample && lastSample) {
@@ -569,16 +666,35 @@ app.whenReady().then(async () => {
             for (let i = 0; i < firstSample.bytes.length; i++) s += Math.abs(firstSample.bytes[i] - lastSample.bytes[i]);
             motion = s / firstSample.bytes.length;
           }
-          // Use steady-state second half of rendered frames (after Auto lip-sync locked!)
-          const steady = realVideoDelaysMs.slice(Math.floor(realVideoDelaysMs.length / 2));
+          // Compute steady-state video smoothness (frame gaps & stalls > 250ms)
+          const halfIdx = Math.floor(realVideoDelaysMs.length / 2);
+          const steadyTimed = realVideoDelaysMs.slice(halfIdx);
+          let maxFrameGapMs = 0;
+          let stallFrames = 0;
+          for (let i = 1; i < steadyTimed.length; i++) {
+            const gap = steadyTimed[i].wallMs - steadyTimed[i - 1].wallMs;
+            if (gap > maxFrameGapMs) maxFrameGapMs = gap;
+            if (gap > 250) stallFrames++;
+          }
+          const steadySpanSec =
+            steadyTimed.length >= 2
+              ? Math.max(0.1, (steadyTimed[steadyTimed.length - 1].wallMs - steadyTimed[0].wallMs) / 1000)
+              : 0;
+          const steadyFps = steadySpanSec > 0 ? Math.round((steadyTimed.length - 1) / steadySpanSec) : 0;
+          const breakdown = lipSync.getBreakdown(delayMs, false);
+
           return {
             decoded,
             errors,
             luma: firstSample ? Number(firstSample.luma.toFixed(1)) : 0,
             motion: Number(motion.toFixed(2)),
-            steadyDelaysMs: steady,
+            steadyDelaysMs: steadyTimed.map((d) => d.ms),
+            timedDelaysMs: realVideoDelaysMs,
+            steadyFps,
+            maxFrameGapMs: Math.round(maxFrameGapMs),
+            stallFrames,
             finalQueueDelayMs: Math.round(delayMs),
-            decodeEmaMs: Math.round(lipSync.decodeEma),
+            decodeEmaMs: breakdown.decodeMs,
           };
         }
       };
@@ -625,17 +741,23 @@ process.stdin.on('data', (chunk) => {
   );
 
   const proc = spawn(String(electronBin), [scriptPath], { stdio: ['pipe', 'pipe', 'pipe'] });
-  await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('Relay harness startup timeout')), 15000);
-    const onOut = (d) => {
-      if (d.toString().includes('HARNESS_READY')) {
-        clearTimeout(timer);
-        proc.stdout.off('data', onOut);
-        resolve();
-      }
-    };
-    proc.stdout.on('data', onOut);
-  });
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Relay harness startup timeout')), 15000);
+      const onOut = (d) => {
+        if (d.toString().includes('HARNESS_READY')) {
+          clearTimeout(timer);
+          proc.stdout.off('data', onOut);
+          resolve();
+        }
+      };
+      proc.stdout.on('data', onOut);
+    });
+  } catch (err) {
+    try { proc.kill('SIGTERM'); } catch {}
+    fs.rmSync(scriptPath, { force: true });
+    throw err;
+  }
 
   return {
     sendFrame(frame) {
@@ -687,9 +809,13 @@ process.stdin.on('data', (chunk) => {
 }
 
 async function main() {
-  const { url, direction, durationSec, startSec, verbose } = parseArgs();
+  const { url, target, provider, durationSec, startSec, minSpeakers, requireBothGenders, verbose } = parseArgs();
   const apiKey = resolveSonioxApiKey();
   if (!apiKey) throw new Error('SONIOX_API_KEY not found in .env or saved app settings.');
+  const cartesiaApiKey = provider === 'cartesia' ? resolveCartesiaApiKey() : '';
+  if (provider === 'cartesia' && !cartesiaApiKey) {
+    throw new Error('CARTESIA_API_KEY not found in .env or saved app settings (required for --provider cartesia).');
+  }
   const videoId = extractYouTubeVideoId(url);
 
   const tap = new ProcessTap();
@@ -703,14 +829,14 @@ async function main() {
     // 1. Silent background YouTube player + CoreAudio mute BEFORE video loads
     const { server, embedUrl } = await startCleanYouTubeEmbedServer(videoId, startSec);
     embedServer = server;
-    player = await launchSilentBackgroundPlayer(embedUrl);
+    player = await launchSilentBackgroundPlayer(embedUrl, videoId, startSec);
 
     const tapFormat = await tap.startCapture(player.pid, { muted: true });
     await player.startVideo();
 
     // 2. Start BOTH real audio translation AND real delayed-video relay CONCURRENTLY
     const videoMeta = await videoCap.startCapture(player.pid, { fps: 60 });
-    relay = await launchLiveRelayHarness(videoMeta.width, videoMeta.height);
+    relay = await launchLiveRelayHarness(videoMeta.width, videoMeta.height, provider);
 
     let capturedVideoFrames = 0;
     const vidStartMs = Date.now();
@@ -719,23 +845,95 @@ async function main() {
       relay.sendFrame(frame);
     });
 
-    pipeline = new SonioxTranslationPipeline({ apiKey, direction });
+    const detectedSpeakers = new Set();
+    const usedVoices = new Map();
+    const voiceTurns = [];
+    const sonioxStreamVoices = new Map();
+    const dispatchedStreams = new Map();
+
+    pipeline = new SonioxTranslationPipeline({
+      apiKey,
+      ttsProvider: provider,
+      cartesiaApiKey,
+      targetLanguage: target,
+      multiSpeakerVoices: true,
+      wsFactory: (wsUrl, opts) => {
+        const ws = new WebSocket(wsUrl, opts);
+        const isCartesiaWs = wsUrl.includes('cartesia.ai');
+        const isSonioxTtsWs = wsUrl.includes('tts-rt.soniox.com');
+        if (isCartesiaWs || isSonioxTtsWs) {
+          const origSend = ws.send.bind(ws);
+          ws.send = (data) => {
+            try {
+              const msg = JSON.parse(String(data));
+              if (isCartesiaWs && msg.transcript && msg.voice?.id) {
+                const info = describeVoice('cartesia', msg.voice.id, target);
+                usedVoices.set(info.label, info.gender);
+                voiceTurns.push({ voice: info.label, text: msg.transcript, sentAtMs: Date.now() });
+                if (msg.context_id) dispatchedStreams.set(msg.context_id, Date.now());
+              } else if (isSonioxTtsWs && msg.voice && msg.stream_id) {
+                const info = describeVoice('soniox', msg.voice, target);
+                usedVoices.set(info.label, info.gender);
+                sonioxStreamVoices.set(msg.stream_id, info.label);
+              } else if (isSonioxTtsWs && msg.text && msg.stream_id) {
+                const label = sonioxStreamVoices.get(msg.stream_id) || 'Soniox';
+                voiceTurns.push({ voice: label, text: msg.text, sentAtMs: Date.now() });
+                dispatchedStreams.set(msg.stream_id, Date.now());
+              }
+            } catch {}
+            return origSend(data);
+          };
+        }
+        return ws;
+      },
+    });
     let sourceText = '';
     let translatedText = '';
     let ttsBytes = 0;
+    let totalTtsSamples = 0;
+    let clippedTtsSamples = 0;
     let maxTtsRms = 0;
+    let spokenSubtitleStreams = 0;
+    let missingSubtitleMeta = 0;
+    const streamAudioStats = new Map();
     const sonioxLatenciesMs = [];
+    const timedAudioLatencies = [];
     const pipelineErrors = [];
 
-    pipeline.on('inputTranscript', (e) => { if (e.finalText) sourceText += e.finalText; });
-    pipeline.on('outputTranscript', (e) => { if (e.finalText) translatedText += e.finalText; });
+    pipeline.on('inputTranscript', (e) => {
+      if (e.finalText) sourceText += e.finalText;
+      if (e.speaker) detectedSpeakers.add(e.speaker);
+    });
+    pipeline.on('outputTranscript', (e) => {
+      if (e.finalText) translatedText += e.finalText;
+      if (e.speaker) detectedSpeakers.add(e.speaker);
+    });
     pipeline.on('error', (e) => pipelineErrors.push(e.message));
     pipeline.on('audio', (e) => {
       ttsBytes += e.pcm24k.length;
       const rms = computePcm16Rms(e.pcm24k);
       if (rms > maxTtsRms) maxTtsRms = rms;
+      const clip = countClippedInt16Samples(e.pcm24k);
+      totalTtsSamples += clip.total;
+      clippedTtsSamples += clip.clipped;
+
+      const sid = e.streamId || `anon-${spokenSubtitleStreams}`;
+      const st = streamAudioStats.get(sid) || { bytes: 0, maxRms: 0 };
+      st.bytes += e.pcm24k.length;
+      if (rms > st.maxRms) st.maxRms = rms;
+      streamAudioStats.set(sid, st);
+
+      if (e.isFirstChunk) {
+        if (e.streamId && typeof e.text === 'string' && e.text.trim().length > 0) {
+          spokenSubtitleStreams++;
+        } else {
+          missingSubtitleMeta++;
+        }
+      }
+
       if (typeof e.latencyMs === 'number') {
         sonioxLatenciesMs.push(e.latencyMs);
+        timedAudioLatencies.push({ wallMs: Date.now(), ms: e.latencyMs });
         relay.sendLatency(e.latencyMs);
       }
     });
@@ -764,8 +962,10 @@ async function main() {
     await sleep(durationSec * 1000);
 
     // 3. Collect real concurrent wall-clock measurements & tear down silently
-    const vidElapsedSec = Math.max(0.1, (Date.now() - vidStartMs) / 1000);
+    const runEndWallMs = Date.now();
+    const vidElapsedSec = Math.max(0.1, (runEndWallMs - vidStartMs) / 1000);
     const capturedFps = Math.round(capturedVideoFrames / vidElapsedSec);
+    const speakerSnapshot = pipeline.getSpeakerVoiceSnapshot();
     await player.stop();
     player = null;
     await videoCap.stopCapture();
@@ -775,59 +975,195 @@ async function main() {
     pipeline = null;
     await tap.stopCapture();
 
-    // Independent physical wall-clock delays:
-    // Audio: 25ms tap + median Soniox(spoken word start_ms -> TTS PCM byte) + 80ms worklet wait + 15ms hwOut
-    const realAudioDelayMs =
-      sonioxLatenciesMs.length > 0 ? Math.round(25 + median(sonioxLatenciesMs) + 80 + 15) : 0;
-    // Video: actual wall-clock (canvas drawImage - ScreenCaptureKit capture) during steady state
-    // + ~25ms macOS display compositor/vsync after canvas draw
-    const realScreenDelayMs =
-      relayReport.steadyDelaysMs.length > 0
-        ? Math.round(median(relayReport.steadyDelaysMs) + 25)
-        : 0;
-    const syncOffsetMs = realScreenDelayMs - realAudioDelayMs;
+    // Independent physical wall-clock delays over the exact same steady-state second half:
+    // Both Audio and Video are measured across the same second-half window so median audio delay
+    // matches LiveLipSyncMath's 11-sample steady-state target window cleanly.
+    const steadyCutoffWallMs = durationSec > 15 ? vidStartMs + Math.round((runEndWallMs - vidStartMs) / 2) : 0;
+    const steadyAudioSamples =
+      steadyCutoffWallMs > 0
+        ? timedAudioLatencies.filter((x) => x.wallMs >= steadyCutoffWallMs).map((x) => x.ms)
+        : sonioxLatenciesMs;
+    const audioWindow = steadyAudioSamples.length >= 3 ? steadyAudioSamples : sonioxLatenciesMs;
+    const steadyVideoSamples =
+      steadyCutoffWallMs > 0 && Array.isArray(relayReport.timedDelaysMs)
+        ? relayReport.timedDelaysMs.filter((x) => x.wallMs >= steadyCutoffWallMs).map((x) => x.ms)
+        : relayReport.steadyDelaysMs;
+    const videoWindow =
+      steadyVideoSamples.length >= 25 ? steadyVideoSamples : relayReport.steadyDelaysMs;
 
-    const audioOk = pipelineErrors.length === 0 && maxInputRms > 0.005 && ttsBytes > 24000 && maxTtsRms > 0.01;
-    const captionsOk = sourceText.trim().length > 0 && translatedText.trim().length > 0;
-    const screenOk =
-      videoMeta.showsCursor === false &&
-      relayReport.decoded >= 25 &&
-      relayReport.errors === 0 &&
-      relayReport.luma > 10 &&
-      relayReport.motion > 0.5;
+    // Startup convergence telemetry (first 10s after video capture starts)
+    const startupCutoffWallMs = vidStartMs + 10_000;
+    const startupAudioSamples = timedAudioLatencies
+      .filter((x) => x.wallMs <= startupCutoffWallMs)
+      .map((x) => x.ms);
+    const startupVideoSamples = Array.isArray(relayReport.timedDelaysMs)
+      ? relayReport.timedDelaysMs
+          .filter((x) => x.wallMs <= startupCutoffWallMs)
+          .map((x) => x.ms)
+      : [];
+    const startupOffsetMs =
+      startupAudioSamples.length > 0 && startupVideoSamples.length > 0
+        ? Math.round(median(startupVideoSamples) + 30) -
+          Math.round(25 + median(startupAudioSamples) + 80 + 15)
+        : null;
+
+    // ── Pillar 1: Lip-Sync & Audio-Locked Subtitle Timing ──
+    const realAudioDelayMs =
+      audioWindow.length > 0 ? Math.round(25 + median(audioWindow) + 80 + 15) : 0;
+    const realScreenDelayMs =
+      videoWindow.length > 0 ? Math.round(median(videoWindow) + 30) : 0;
+    const syncOffsetMs = realScreenDelayMs - realAudioDelayMs;
     const syncedOk =
       realAudioDelayMs > 0 &&
       realScreenDelayMs > 0 &&
       Math.abs(syncOffsetMs) <= SYNC_TOLERANCE_MS;
+    const subtitleSyncOk = spokenSubtitleStreams > 0 && missingSubtitleMeta === 0;
+    // Streams sent >2s before shutdown must have received PCM back (catches 429/dropped turns)
+    let droppedStreams = 0;
+    for (const [sid, sentAt] of dispatchedStreams.entries()) {
+      if (runEndWallMs - sentAt > 2000 && !streamAudioStats.has(sid)) {
+        droppedStreams++;
+      }
+    }
+    const pillar1TimingOk = syncedOk && subtitleSyncOk && droppedStreams === 0;
 
-    const directionWord =
-      syncOffsetMs === 0
-        ? 'exact match'
-        : syncOffsetMs > 0
-          ? `screen ${syncOffsetMs}ms behind audio`
-          : `screen ${Math.abs(syncOffsetMs)}ms ahead of audio`;
+    // ── Pillar 2: Delay & Latency Health ──
+    const maxAudioDelayMs = provider === 'cartesia' ? 2600 : 3600;
+    const p95AudioDelayMs =
+      sonioxLatenciesMs.length > 0 ? Math.round(25 + percentile(sonioxLatenciesMs, 95) + 80 + 15) : 0;
+    const iqrAudioMs =
+      sonioxLatenciesMs.length >= 4
+        ? Math.round(percentile(sonioxLatenciesMs, 75) - percentile(sonioxLatenciesMs, 25))
+        : 0;
+    const pillar2DelayOk =
+      realAudioDelayMs > 0 &&
+      realAudioDelayMs <= maxAudioDelayMs &&
+      pipelineErrors.length === 0;
+
+    // ── Pillar 3: Video Smoothness & Decode ──
+    const stallRatio =
+      videoWindow.length > 0 ? relayReport.stallFrames / videoWindow.length : 1;
+    const pillar3VideoOk =
+      videoMeta.showsCursor === false &&
+      relayReport.decoded >= 25 &&
+      relayReport.errors === 0 &&
+      relayReport.luma > 10 &&
+      relayReport.motion > 0.5 &&
+      relayReport.decodeEmaMs <= 40 &&
+      relayReport.maxFrameGapMs <= 450 &&
+      stallRatio <= 0.05;
+
+    // ── Pillar 4: Translation & Speech Quality ──
+    const controlTokenLeaks = (sourceText + translatedText).match(/<(?:end|fin|eos)>/gi)?.length ?? 0;
+    let duplicateTurns = 0;
+    let totalTurnWords = 0;
+    let brokenWordSplits = 0;
+    for (let i = 0; i < voiceTurns.length; i++) {
+      const text = voiceTurns[i].text.trim();
+      totalTurnWords += countWordsSimple(text);
+      if (i > 0) {
+        const prev = voiceTurns[i - 1];
+        const normA = normalizeForDedup(prev.text);
+        const normB = normalizeForDedup(text);
+        if (
+          countWordsSimple(normB) >= 4 &&
+          normA === normB &&
+          voiceTurns[i].sentAtMs - prev.sentAtMs <= 4000
+        ) {
+          duplicateTurns++;
+        }
+        // Detect mid-word split artifacts (e.g., prev ends with bare letter + next starts with lowercase suffix)
+        if (/^[a-z]{1,4}\b/.test(text) && /(?:ing|ed|tion|ment|ness|ly)\b/.test(text.split(/\s+/)[0]) && /[a-z]$/.test(prev.text.trim())) {
+          brokenWordSplits++;
+        }
+      }
+    }
+    const avgWordsPerTurn =
+      voiceTurns.length > 0 ? Number((totalTurnWords / voiceTurns.length).toFixed(1)) : 0;
+    let silentStreams = 0;
+    for (const st of streamAudioStats.values()) {
+      if (st.maxRms < 0.005) silentStreams++;
+    }
+    const clippedPct =
+      totalTtsSamples > 0 ? Number(((clippedTtsSamples / totalTtsSamples) * 100).toFixed(2)) : 0;
+    const audioHealthy = maxInputRms > 0.005 && ttsBytes > 24000 && maxTtsRms > 0.01;
+    const captionsHealthy = sourceText.trim().length > 0 && translatedText.trim().length > 0;
+    const pillar4QualityOk =
+      audioHealthy &&
+      captionsHealthy &&
+      controlTokenLeaks === 0 &&
+      duplicateTurns === 0 &&
+      brokenWordSplits === 0 &&
+      silentStreams === 0 &&
+      clippedPct < 2.0;
+
+    // ── Pillar 5: Speaker & Gender Accuracy ──
+    const gendersUsed = new Set([...usedVoices.values()].filter((g) => g === 'male' || g === 'female'));
+    let pitchGenderMismatch = 0;
+    const speakerLabels = speakerSnapshot.map((s) => {
+      if (typeof s.medianPitchHz === 'number' && s.pitchConfirmed) {
+        const expected = s.medianPitchHz < 165 ? 'male' : 'female';
+        if (expected !== s.gender) pitchGenderMismatch++;
+      }
+      const gTag = s.gender === 'male' ? 'M' : 'F';
+      const f0Tag = typeof s.medianPitchHz === 'number' ? `, ${s.medianPitchHz}Hz` : '';
+      return `spk${s.speakerId}:${gTag}#${s.index}${f0Tag}`;
+    });
+    let speakerSwitches = 0;
+    for (let i = 1; i < voiceTurns.length; i++) {
+      if (voiceTurns[i].voice !== voiceTurns[i - 1].voice) speakerSwitches++;
+    }
+    const pillar5SpeakersOk =
+      (minSpeakers === 0 || (detectedSpeakers.size >= minSpeakers && usedVoices.size >= minSpeakers)) &&
+      (!requireBothGenders || (gendersUsed.has('male') && gendersUsed.has('female'))) &&
+      pitchGenderMismatch === 0;
+
+    const pillars = [pillar1TimingOk, pillar2DelayOk, pillar3VideoOk, pillar4QualityOk, pillar5SpeakersOk];
+    const passedCount = pillars.filter(Boolean).length;
+    const allOk = passedCount === 5;
+
+    const engineLabel = provider === 'cartesia' ? 'Cartesia sonic-3.6' : 'Soniox tts-rt-v2';
     const sign = syncOffsetMs > 0 ? '+' : '';
+    const tag = (ok) => (ok ? 'PASS' : 'FAIL');
 
+    const startupTag =
+      startupOffsetMs !== null
+        ? ` · Startup ${startupOffsetMs > 0 ? '+' : ''}${startupOffsetMs}ms`
+        : '';
     console.log('');
-    console.log(`A/V Sync E2E — YouTube ${videoId} (${direction}, Soniox tts-rt-v2, silent background)`);
-    console.log(`  Audio delay  : ${realAudioDelayMs}ms  (spoken word -> 24kHz translated voice)`);
-    console.log(`  Screen delay : ${realScreenDelayMs}ms  (capture -> delay queue -> canvas draw)`);
-    console.log(`  Sync offset  : ${sign}${syncOffsetMs}ms  (${directionWord}, limit ±${SYNC_TOLERANCE_MS}ms)`);
+    console.log(`5-Pillar E2E Scorecard — YouTube ${videoId} (Auto -> ${target}, ${engineLabel})`);
     console.log(
-      `  Pipeline     : audio ${audioOk ? 'OK' : 'FAIL'} · captions ${captionsOk ? 'OK' : 'FAIL'} · screen ${screenOk ? `${capturedFps}fps OK` : 'FAIL'}`
+      `  1. Timing & Subtitles : ${tag(pillar1TimingOk)} | Sync ${sign}${syncOffsetMs}ms (±${SYNC_TOLERANCE_MS}ms)${startupTag} · Audio ${realAudioDelayMs}ms · Screen ${realScreenDelayMs}ms · ${spokenSubtitleStreams}/${spokenSubtitleStreams + missingSubtitleMeta} audio-locked subs · ${droppedStreams} dropped`
     );
-    console.log(`  Verdict      : ${audioOk && captionsOk && screenOk && syncedOk ? '✅ SYNCED' : '❌ OUT OF SYNC'}`);
+    console.log(
+      `  2. Delay & Stability  : ${tag(pillar2DelayOk)} | Median ${realAudioDelayMs}ms (≤${maxAudioDelayMs}ms) · p95 ${p95AudioDelayMs}ms · IQR ${iqrAudioMs}ms · ${pipelineErrors.length} WS/429 errors`
+    );
+    console.log(
+      `  3. Video Smoothness   : ${tag(pillar3VideoOk)} | ${relayReport.steadyFps || capturedFps}fps · decode ${relayReport.decodeEmaMs}ms (≤40ms) · maxGap ${relayReport.maxFrameGapMs}ms (≤450ms) · ${relayReport.stallFrames} stalls · cursor-free`
+    );
+    console.log(
+      `  4. Speech & Quality   : ${tag(pillar4QualityOk)} | ${voiceTurns.length} turns (avg ${avgWordsPerTurn}w) · ${duplicateTurns} dupes · ${controlTokenLeaks} leaks · ${brokenWordSplits} chops · ${silentStreams} silent · ${clippedPct}% clip`
+    );
+    console.log(
+      `  5. Speakers & Gender  : ${tag(pillar5SpeakersOk)} | ${detectedSpeakers.size} speakers · ${usedVoices.size} voices [${[...usedVoices.keys()].join(', ')}] · pitch [${speakerLabels.join(', ')}] · ${speakerSwitches} switches`
+    );
+    console.log(`  Verdict               : ${allOk ? '✅ SYNCED (5/5 pillars)' : `❌ FAILED (${passedCount}/5 pillars)`}`);
     console.log('');
 
     if (verbose) {
       console.log(
         JSON.stringify(
           {
-            sonioxLatenciesMs,
-            ttsAudioSec: Number((ttsBytes / 48000).toFixed(2)),
+            scorecard: {
+              timing: { ok: pillar1TimingOk, syncOffsetMs, realAudioDelayMs, realScreenDelayMs, spokenSubtitleStreams, missingSubtitleMeta, droppedStreams },
+              delay: { ok: pillar2DelayOk, medianMs: realAudioDelayMs, p95Ms: p95AudioDelayMs, iqrMs: iqrAudioMs, errors: pipelineErrors },
+              video: { ok: pillar3VideoOk, steadyFps: relayReport.steadyFps || capturedFps, decodeEmaMs: relayReport.decodeEmaMs, maxFrameGapMs: relayReport.maxFrameGapMs, stallFrames: relayReport.stallFrames, decoded: relayReport.decoded },
+              quality: { ok: pillar4QualityOk, turns: voiceTurns.length, avgWordsPerTurn, duplicateTurns, controlTokenLeaks, brokenWordSplits, silentStreams, clippedPct, ttsAudioSec: Number((ttsBytes / 48000).toFixed(2)) },
+              speakers: { ok: pillar5SpeakersOk, speakersDetected: [...detectedSpeakers], voicesUsed: [...usedVoices.keys()], speakerPitch: speakerSnapshot, speakerSwitches, pitchGenderMismatch },
+            },
+            voiceTurns: voiceTurns.map(({ voice, text }) => ({ voice, text })),
             sourceText: sourceText.trim(),
             translatedText: translatedText.trim(),
-            relayReport: { ...relayReport, steadySamples: relayReport.steadyDelaysMs.length, steadyDelaysMs: undefined },
           },
           null,
           2
@@ -835,7 +1171,7 @@ async function main() {
       );
     }
 
-    if (!(audioOk && captionsOk && screenOk && syncedOk)) {
+    if (!allOk) {
       process.exitCode = 1;
     }
   } finally {
