@@ -1,7 +1,7 @@
 /**
  * Timestamp-Aligned Background Stereo Playback AudioWorklet.
  *
- * Plays either AI-separated instrumental BGM/SFX (UVR-MDX-NET) or attenuated ducking audio
+ * Plays AI-separated instrumental BGM/SFX (UVR-MDX-NET)
  * through a 6-second stereo ring buffer locked to Cinema Mode's live `Vis` video delay
  * (automatically subtracting upstream AI processing age so total delay === exact `Vis`).
  *
@@ -39,16 +39,32 @@ class BgAudioProcessor extends AudioWorkletBase {
     this.targetGain = 0;
     this.currentGain = 0;
     this.playbackStep = 1.0;
+    this.lastChunkFrames = 0;
+    this.lastTailAgeMs = 0;
     this.emptyBlocks = 0;
     this.reprimeAfterBlocks = Math.round((this.sr * 1.5) / 128);
     this.wasStarved = false;
     this.fadeInRemaining = 0;
     this.fadeInTotal = Math.round(this.sr * 0.012);
+    this.startupDelaySamples = 0;
 
     // Click-free crossfade state for large delay shifts (e.g. Cinema <-> Compact toggle)
     this.xfadeRemaining = 0;
     this.xfadeTotal = Math.round(this.sr * 0.015);
     this.xfadeOldRead = 0;
+
+    // Ring B: Raw original stereo audio delayed to exact `Vis` for 0ms-lip-sync same-target-language
+    // voice passthrough (e.g. English speech when target=EN -> real human voice instead of 6s delayed AI dub!)
+    this.rawLeftRing = new Float32Array(this.cap);
+    this.rawRightRing = new Float32Array(this.cap);
+    this.rawTotalWritten = 0;
+    this.rawTotalRead = 0;
+    this.rawPrimed = false;
+    this.rawEndWallMs = 0;
+    this.rawStep = 1.0;
+    this.passWindows = [];
+    this.rawMix = 0;
+    this.rawMixStep = 1 / Math.max(1, Math.round(this.sr * 0.03));
 
     this.port.onmessage = (e) => {
       const msg = e.data;
@@ -62,9 +78,37 @@ class BgAudioProcessor extends AudioWorkletBase {
             ? Math.max(0, Math.min(5000, msg.tailAgeMs))
             : 0;
         this.pushStereo(msg.left, msg.right, tailAgeMs);
+      } else if (
+        msg.type === 'rawPcm' &&
+        msg.left instanceof Float32Array &&
+        msg.right instanceof Float32Array
+      ) {
+        const endWallMs =
+          typeof msg.endWallMs === 'number' && Number.isFinite(msg.endWallMs) ? msg.endWallMs : 0;
+        const tailAgeMs =
+          typeof msg.tailAgeMs === 'number' && Number.isFinite(msg.tailAgeMs)
+            ? Math.max(0, Math.min(5000, msg.tailAgeMs))
+            : 0;
+        this.pushRawStereo(msg.left, msg.right, endWallMs, tailAgeMs);
+      } else if (
+        msg.type === 'passWindow' &&
+        typeof msg.startWallMs === 'number' &&
+        typeof msg.endWallMs === 'number'
+      ) {
+        this.addPassWindow(msg.startWallMs, msg.endWallMs);
       } else if (msg.type === 'config') {
         if (typeof msg.delayMs === 'number' && Number.isFinite(msg.delayMs)) {
+          const prevTargetMs = this.targetDelayMs;
           this.targetDelayMs = Math.max(25, Math.min(5000, msg.delayMs));
+          if (this.startupDelaySamples > 0) {
+            const deltaSamples = Math.round(((this.targetDelayMs - prevTargetMs) / 1000) * this.sr);
+            this.startupDelaySamples = Math.max(
+              0,
+              Math.min(Math.round(this.sr * 1.5), this.startupDelaySamples + deltaSamples)
+            );
+          } else if (this.primed && this.lastChunkFrames > 0) {
+            this.updateRateForDrift(this.lastChunkFrames, this.lastTailAgeMs, false);
+          }
         }
         if (typeof msg.gain === 'number' && Number.isFinite(msg.gain)) {
           this.targetGain = Math.max(0, Math.min(1, msg.gain));
@@ -83,24 +127,146 @@ class BgAudioProcessor extends AudioWorkletBase {
     this.targetGain = 0;
     this.currentGain = 0;
     this.playbackStep = 1.0;
+    this.lastChunkFrames = 0;
+    this.lastTailAgeMs = 0;
     this.emptyBlocks = 0;
     this.wasStarved = false;
     this.xfadeRemaining = 0;
     this.fadeInRemaining = 0;
+    this.startupDelaySamples = 0;
+    this.rawTotalWritten = 0;
+    this.rawTotalRead = 0;
+    this.rawPrimed = false;
+    this.rawEndWallMs = 0;
+    this.rawStep = 1.0;
+    this.passWindows = [];
+    this.rawMix = 0;
+  }
+
+  addPassWindow(startWallMs, endWallMs) {
+    if (!Number.isFinite(startWallMs) || !Number.isFinite(endWallMs) || endWallMs <= startWallMs) {
+      return;
+    }
+    const next = { startWallMs, endWallMs };
+    // Merge overlapping or adjacent (< 350ms gap) windows so continuous same-language speech
+    // never dips between clauses!
+    const merged = [];
+    let inserted = false;
+    for (let i = 0; i < this.passWindows.length; i++) {
+      const w = this.passWindows[i];
+      if (!inserted && next.endWallMs + 350 < w.startWallMs) {
+        merged.push(next);
+        inserted = true;
+      }
+      if (w.endWallMs + 350 < next.startWallMs || next.endWallMs + 350 < w.startWallMs) {
+        merged.push(w);
+      } else {
+        next.startWallMs = Math.min(next.startWallMs, w.startWallMs);
+        next.endWallMs = Math.max(next.endWallMs, w.endWallMs);
+      }
+    }
+    if (!inserted) merged.push(next);
+    if (merged.length > 32) merged.splice(0, merged.length - 32);
+    this.passWindows = merged;
+  }
+
+  isWallMsInPassWindow(wallMs) {
+    if (this.passWindows.length === 0 || wallMs <= 0) return false;
+    while (this.passWindows.length > 0 && this.passWindows[0].endWallMs < wallMs - 1500) {
+      this.passWindows.shift();
+    }
+    for (let i = 0; i < this.passWindows.length; i++) {
+      const w = this.passWindows[i];
+      if (wallMs >= w.startWallMs && wallMs <= w.endWallMs) return true;
+      if (w.startWallMs > wallMs) break;
+    }
+    return false;
+  }
+
+  pushRawStereo(left, right, endWallMs = 0, tailAgeMs = 0) {
+    const frames = Math.min(left.length, right.length);
+    if (frames === 0) return;
+
+    for (let i = 0; i < frames; i++) {
+      const idx = this.rawTotalWritten % this.cap;
+      this.rawLeftRing[idx] = left[i];
+      this.rawRightRing[idx] = right[i];
+      this.rawTotalWritten++;
+    }
+    if (endWallMs > 0) {
+      this.rawEndWallMs = endWallMs;
+    }
+
+    const remainingDelayMs = Math.max(25, this.targetDelayMs - tailAgeMs);
+    const desiredLag = Math.min(
+      this.cap - 2048,
+      Math.max(1024, Math.round((remainingDelayMs / 1000) * this.sr))
+    );
+
+    if (!this.rawPrimed) {
+      if (this.rawTotalWritten >= desiredLag) {
+        this.rawTotalRead = this.rawTotalWritten - desiredLag;
+        this.rawPrimed = true;
+        this.rawStep = 1.0;
+      }
+      return;
+    }
+
+    const lag = this.rawTotalWritten - this.rawTotalRead;
+    const err = lag - desiredLag;
+    const maxLag = this.cap - 2048;
+    if (lag > maxLag) {
+      this.rawTotalRead = this.rawTotalWritten - desiredLag;
+      this.rawStep = 1.0;
+    } else if (Math.abs(err) > this.sr * 0.3 && this.rawMix < 0.01) {
+      // Silent snap while raw voice is muted (zero audible artifact!)
+      this.rawTotalRead = Math.max(0, this.rawTotalWritten - desiredLag);
+      this.rawStep = 1.0;
+    } else if (err > this.sr * 0.05) {
+      this.rawStep = err > this.sr * 0.2 ? 1.02 : 1.005;
+    } else if (err < -this.sr * 0.05) {
+      this.rawStep = err < -this.sr * 0.2 ? 0.98 : 0.995;
+    } else {
+      this.rawStep = 1.0;
+    }
   }
 
   computeDesiredLagSamples(chunkFrames, tailAgeMs) {
     const remainingDelayMs = Math.max(25, this.targetDelayMs - tailAgeMs);
     const remainingSamples = Math.round((remainingDelayMs / 1000) * this.sr);
-    // Guarantee generous 250ms cushion above hop size so inference jitter never causes underrun
-    const minHopCushion = chunkFrames + Math.round(this.sr * 0.25);
+    // Keep 150ms jitter cushion above hop size so inference jitter never causes underruns
+    const minHopCushion = chunkFrames + Math.round(this.sr * 0.15);
     const maxLag = this.cap - 2048;
     return Math.min(maxLag, Math.max(remainingSamples, minHopCushion));
+  }
+
+  updateRateForDrift(chunkFrames, tailAgeMs, allowForwardSkip) {
+    const desiredLag = this.computeDesiredLagSamples(chunkFrames, tailAgeMs);
+    const lag = this.totalWritten - this.totalRead;
+    const err = lag - desiredLag;
+
+    // Only allow FORWARD crossfade skips when far behind (>450ms). NEVER jump totalRead
+    // backwards — jumping backwards replays 0.5s+ of music as an audible echo!
+    if (allowForwardSkip && err > this.sr * 0.4 && this.xfadeRemaining === 0) {
+      this.xfadeOldRead = this.totalRead;
+      this.totalRead = this.totalWritten - desiredLag;
+      this.xfadeRemaining = this.xfadeTotal;
+      this.playbackStep = 1.0;
+    } else if (err > this.sr * 0.07) {
+      this.playbackStep = err > this.sr * 0.22 ? 1.022 : 1.005;
+    } else if (err < -this.sr * 0.07) {
+      // Smoothly build cushion without backwards-jump echo
+      this.playbackStep = err < -this.sr * 0.22 ? 0.978 : 0.995;
+    } else {
+      this.playbackStep = 1.0;
+    }
   }
 
   pushStereo(left, right, tailAgeMs = 0) {
     const frames = Math.min(left.length, right.length);
     if (frames === 0) return;
+    this.lastChunkFrames = frames;
+    this.lastTailAgeMs = tailAgeMs;
 
     for (let i = 0; i < frames; i++) {
       const idx = this.totalWritten % this.cap;
@@ -115,12 +281,18 @@ class BgAudioProcessor extends AudioWorkletBase {
     if (!this.primed) {
       const avail = this.totalWritten - this.primedAtWritten;
       // For large AI hop chunks (>= 0.5s), start playing immediately on the very first chunk
-      // instead of staying silent for an extra 1.5s waiting for chunk #2!
+      // at gentle 0.985x while chunk #2 arrives so buffer bridges smoothly without Chunk #1->#2 starvation!
       const isLargeAiHop = frames >= this.sr * 0.5;
       const readyToPrime = isLargeAiHop ? avail >= frames : avail >= desiredLag;
       if (readyToPrime && this.targetGain > 0.001) {
         const initialLag = Math.min(avail, desiredLag);
         this.totalRead = Math.max(0, this.totalWritten - initialLag);
+        // If Hop #1 arrived earlier than Cinema Vis (avail < desiredLag), hold exact silence for
+        // `desiredLag - avail` so BGM starts in lockstep with Video Frame #0 instead of 800ms early!
+        this.startupDelaySamples =
+          isLargeAiHop && avail < desiredLag
+            ? Math.min(desiredLag - avail, Math.round(this.sr * 1.5))
+            : 0;
         this.primed = true;
         this.playbackStep = 1.0;
         this.fadeInRemaining = this.fadeInTotal;
@@ -128,34 +300,23 @@ class BgAudioProcessor extends AudioWorkletBase {
       return;
     }
 
-    // Clamp read cursor on severe overrun
-    if (this.totalWritten - this.totalRead > maxLag) {
+    // Click-free overrun clamp: only crossfade from old read position if incoming write did NOT wrap
+    // past `totalRead` (otherwise the old samples in the ring were overwritten -> fade in cleanly).
+    const lagAfterWrite = this.totalWritten - this.totalRead;
+    if (lagAfterWrite > maxLag) {
+      if (lagAfterWrite < this.cap - this.xfadeTotal) {
+        this.xfadeOldRead = this.totalRead;
+        this.xfadeRemaining = this.xfadeTotal;
+      } else {
+        this.xfadeRemaining = 0;
+        this.fadeInRemaining = this.fadeInTotal;
+      }
       this.totalRead = this.totalWritten - desiredLag;
       this.playbackStep = 1.0;
       return;
     }
 
-    // Measure exact arrival lag relative to desired Vis-aligned lag (immune to inter-hop sawtooth!)
-    const lag = this.totalWritten - this.totalRead;
-    const err = lag - desiredLag;
-    const absErr = Math.abs(err);
-
-    if (
-      absErr > this.sr * 0.45 &&
-      this.xfadeRemaining === 0 &&
-      this.totalWritten - this.primedAtWritten > desiredLag + 256
-    ) {
-      this.xfadeOldRead = this.totalRead;
-      this.totalRead = this.totalWritten - desiredLag;
-      this.xfadeRemaining = this.xfadeTotal;
-      this.playbackStep = 1.0;
-    } else if (err > this.sr * 0.07) {
-      this.playbackStep = 1.004;
-    } else if (err < -this.sr * 0.07) {
-      this.playbackStep = 0.996;
-    } else {
-      this.playbackStep = 1.0;
-    }
+    this.updateRateForDrift(frames, tailAgeMs, true);
   }
 
   sampleRing(pos, ring) {
@@ -172,62 +333,100 @@ class BgAudioProcessor extends AudioWorkletBase {
     const outR = output[1];
     const n = outL.length;
 
-    if (!this.primed) {
-      outL.fill(0);
-      outR.fill(0);
-      return true;
-    }
-
-    const lag = this.totalWritten - this.totalRead;
-    if (lag < n + 64) {
-      // Brief jitter starvation: hold silently without discarding prime; only full re-prime after >1.5s real pause
-      outL.fill(0);
-      outR.fill(0);
-      this.wasStarved = true;
-      this.emptyBlocks++;
-      if (this.emptyBlocks >= this.reprimeAfterBlocks) {
-        this.primed = false;
-        this.primedAtWritten = this.totalWritten;
-        this.currentGain = 0;
-        this.playbackStep = 1.0;
+    // 1. Evaluate Ring A (AI-separated BGM) availability
+    let bgmActive = false;
+    if (this.primed) {
+      if (this.startupDelaySamples > 0) {
+        this.startupDelaySamples = Math.max(0, this.startupDelaySamples - n);
+      } else {
+        const lag = this.totalWritten - this.totalRead;
+        if (lag < n + 64) {
+          this.wasStarved = true;
+          this.emptyBlocks++;
+          if (this.emptyBlocks >= this.reprimeAfterBlocks) {
+            this.primed = false;
+            this.primedAtWritten = this.totalWritten;
+            this.currentGain = 0;
+            this.playbackStep = 1.0;
+          }
+        } else {
+          this.emptyBlocks = 0;
+          if (this.wasStarved) {
+            this.wasStarved = false;
+            this.fadeInRemaining = this.fadeInTotal;
+          }
+          bgmActive = true;
+        }
       }
-      return true;
     }
 
-    this.emptyBlocks = 0;
-    if (this.wasStarved) {
-      this.wasStarved = false;
-      this.fadeInRemaining = this.fadeInTotal;
+    // 2. Evaluate Ring B (raw delayed stereo voice for same-target-language passthrough)
+    const rawLag = this.rawTotalWritten - this.rawTotalRead;
+    const rawAvailable = this.rawPrimed && rawLag >= n + 16;
+    let wantRaw = false;
+    if (rawAvailable && this.rawEndWallMs > 0) {
+      const readWallMs = this.rawEndWallMs - (rawLag / this.sr) * 1000;
+      wantRaw = this.isWallMsInPassWindow(readWallMs);
+    }
+
+    if (!bgmActive && !rawAvailable && this.rawMix <= 0.0001) {
+      outL.fill(0);
+      outR.fill(0);
+      return true;
     }
 
     const step = this.playbackStep;
+    const rStep = this.rawStep;
+    const mixDelta = this.rawMixStep;
 
     for (let i = 0; i < n; i++) {
-      let sampleL = this.sampleRing(this.totalRead, this.leftRing);
-      let sampleR = this.sampleRing(this.totalRead, this.rightRing);
+      let bgmL = 0;
+      let bgmR = 0;
+      if (bgmActive) {
+        let sampleL = this.sampleRing(this.totalRead, this.leftRing);
+        let sampleR = this.sampleRing(this.totalRead, this.rightRing);
 
-      if (this.xfadeRemaining > 0) {
-        const t = 1 - this.xfadeRemaining / this.xfadeTotal;
-        const oldL = this.sampleRing(this.xfadeOldRead, this.leftRing);
-        const oldR = this.sampleRing(this.xfadeOldRead, this.rightRing);
-        sampleL = oldL * (1 - t) + sampleL * t;
-        sampleR = oldR * (1 - t) + sampleR * t;
-        this.xfadeOldRead += 1.0;
-        this.xfadeRemaining--;
+        if (this.xfadeRemaining > 0) {
+          const t = 1 - this.xfadeRemaining / this.xfadeTotal;
+          const oldL = this.sampleRing(this.xfadeOldRead, this.leftRing);
+          const oldR = this.sampleRing(this.xfadeOldRead, this.rightRing);
+          sampleL = oldL * (1 - t) + sampleL * t;
+          sampleR = oldR * (1 - t) + sampleR * t;
+          this.xfadeOldRead += 1.0;
+          this.xfadeRemaining--;
+        }
+
+        this.totalRead += step;
+
+        // Smooth gain ramp (zero zipper noise on slider/toggle changes)
+        this.currentGain += 0.002 * (this.targetGain - this.currentGain);
+        let g = this.currentGain;
+        if (this.fadeInRemaining > 0) {
+          g *= 1 - this.fadeInRemaining / this.fadeInTotal;
+          this.fadeInRemaining--;
+        }
+        bgmL = sampleL * g;
+        bgmR = sampleR * g;
       }
 
-      this.totalRead += step;
-
-      // Smooth gain ramp (zero zipper noise on slider/toggle changes)
-      this.currentGain += 0.002 * (this.targetGain - this.currentGain);
-      let g = this.currentGain;
-      if (this.fadeInRemaining > 0) {
-        g *= 1 - this.fadeInRemaining / this.fadeInTotal;
-        this.fadeInRemaining--;
+      let rawL = 0;
+      let rawR = 0;
+      if (rawAvailable) {
+        rawL = this.sampleRing(this.rawTotalRead, this.rawLeftRing);
+        rawR = this.sampleRing(this.rawTotalRead, this.rawRightRing);
+        this.rawTotalRead += rStep;
       }
 
-      outL[i] = sampleL * g;
-      outR[i] = sampleR * g;
+      // 30ms click-free crossfade between AI BGM and original target-language voice
+      if (wantRaw && rawAvailable) {
+        this.rawMix = this.rawMix + mixDelta >= 1 ? 1 : this.rawMix + mixDelta;
+      } else {
+        this.rawMix = this.rawMix - mixDelta <= 0 ? 0 : this.rawMix - mixDelta;
+      }
+
+      const rm = this.rawMix;
+      outL[i] = bgmL * (1 - rm) + rawL * rm;
+      outR[i] = bgmR * (1 - rm) + rawR * rm;
     }
 
     return true;

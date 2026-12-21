@@ -12,5 +12,5 @@
     "forceConsistentCasingInFileNames": true,
     "sourceMap": true
   },
-  "include": ["src/ui/renderer.ts"]
+  "include": ["src/ui/renderer.ts", "src/ui/lipSyncMath.ts"]
 }

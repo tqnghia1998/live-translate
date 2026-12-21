@@ -7,218 +7,106 @@
       http-equiv="Content-Security-Policy"
       content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self';"
     />
-    <title>Live Translator HUD</title>
+    <title>Live Translate</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
     <div class="hud-shell">
-      <!-- Draggable Top Bar -->
+      <!-- Single Minimalist Header -->
       <header class="hud-header">
-        <div class="brand">
-          <span id="status-dot" class="status-dot disconnected" title="Disconnected"></span>
-          <span class="brand-title">Live Translate</span>
-          <span
-            id="telemetry-chip"
-            class="telemetry-chip"
-            title="Direct WebSocket endpoint & DNS/TLS handshake telemetry (TCP_NODELAY, no compression)"
-          >
-            --
+        <!-- Left: Audio-Only App Picker + Live Sync & FPS -->
+        <div class="header-left">
+          <div class="app-picker-wrap no-drag">
+            <button
+              id="app-picker-btn"
+              class="app-picker-btn"
+              type="button"
+              title="Select an app playing audio (switches live while recording)"
+            >
+              <img id="selected-app-icon" class="app-icon hidden" alt="" />
+              <span id="selected-app-label" class="selected-app-label">Select Audio App…</span>
+              <span class="chevron">▾</span>
+            </button>
+
+            <div id="app-dropdown" class="app-dropdown hidden">
+              <div class="dropdown-header">
+                <span>Playing Audio</span>
+                <span class="dropdown-hint">Live</span>
+              </div>
+              <div id="app-list" class="app-list"></div>
+            </div>
+          </div>
+
+          <span id="aud-pill" class="aud-pill hidden no-drag" title="">
+            <span id="aud-value" class="aud-value"></span>
+            <span id="aud-fps" class="aud-fps"></span>
           </span>
-          <span
-            id="latency-badge"
-            class="latency-badge hidden"
-            title="Speech onset to first translated audio byte (ms)"
-          >
-            --ms
-          </span>
-          <button
-            id="usage-btn"
-            class="usage-chip no-drag"
-            type="button"
-            title="Live estimated API usage & cost (click for breakdown)"
-          >
-            $0.00
-          </button>
         </div>
 
-        <!-- Per-App Selector -->
-        <div class="app-picker-wrap no-drag">
-          <button
-            id="app-picker-btn"
-            class="app-picker-btn"
-            type="button"
-            title="Select application audio to translate (auto pre-warms WebSocket)"
-          >
-            <img id="selected-app-icon" class="app-icon hidden" alt="" />
-            <span id="selected-app-label" class="selected-app-label">Select App…</span>
-            <span class="chevron">▾</span>
-          </button>
-          <button id="refresh-apps-btn" class="icon-btn" type="button" title="Refresh running apps">
-            ↻
-          </button>
+        <!-- Center: Compact Target Language Selector + Sound Mode -->
+        <div class="header-center no-drag">
+          <div class="lang-group" role="group" aria-label="Target Language">
+            <span class="lang-auto-tag" title="Auto-detects any spoken language">Auto</span>
+            <span class="lang-arrow">→</span>
+            <select id="target-lang-select" class="lang-select" title="Target language (switch smoothly while recording)">
+              <option value="en" selected>English</option>
+              <option value="zh">Chinese</option>
+              <option value="id">Indonesian</option>
+              <option value="ja">Japanese</option>
+              <option value="vi">Vietnamese</option>
+            </select>
+          </div>
 
-          <div id="app-dropdown" class="app-dropdown hidden">
-            <div class="dropdown-header">
-              <span>Running Applications</span>
-              <span class="dropdown-hint">Live refresh 2s</span>
-            </div>
-            <div id="app-list" class="app-list"></div>
+          <div class="segmented-pill" role="group" aria-label="Original Sound Mode">
+            <button
+              class="seg-btn"
+              data-sound="mute"
+              type="button"
+              title="Mute original app sound completely (Cmd/Ctrl+Shift+M)"
+            >
+              Mute
+            </button>
+            <button
+              class="seg-btn active"
+              data-sound="bgm"
+              type="button"
+              title="AI Vocal Separator (UVR-MDX-NET): remove voice, keep music & SFX synced to video"
+            >
+              BGM
+            </button>
           </div>
         </div>
 
-        <!-- Primary Action + Window Controls -->
-        <div class="header-actions no-drag">
+        <!-- Right: Audio Detector + Start/Stop + Usage + Settings -->
+        <div class="header-right no-drag">
+          <div class="audio-meter-wrap" title="Live captured app audio level">
+            <div class="audio-meter-track">
+              <div id="audio-meter-fill" class="audio-meter-fill"></div>
+            </div>
+          </div>
           <button id="start-stop-btn" class="primary-btn" type="button">Start</button>
           <button
-            id="mirror-btn"
-            class="secondary-btn active"
+            id="usage-btn"
+            class="usage-chip"
             type="button"
-            title="Toggle Lip-Sync Delayed Video stage (full-screen Cinema vs compact HUD)"
+            title="Estimated Soniox API usage & cost"
           >
-            📺 Sync
+            $0.00
           </button>
-          <button id="settings-btn" class="icon-btn" type="button" title="Soniox API & Voice Settings">
+          <button id="settings-btn" class="icon-btn" type="button" title="Settings">
             ⚙
-          </button>
-          <button id="pin-btn" class="icon-btn" type="button" title="Toggle Always On Top">
-            📌
           </button>
         </div>
       </header>
 
-      <!-- Controls Strip -->
-      <section class="controls-bar no-drag">
-        <!-- Direction Pill -->
-        <div class="direction-pill" role="group" aria-label="Translation Direction">
-          <button class="dir-btn active" data-dir="zh-to-en" type="button">ZH → EN</button>
-          <button class="dir-btn" data-dir="en-to-zh" type="button">EN → ZH</button>
-          <button class="dir-btn" data-dir="bidirectional" type="button">Bidirectional</button>
-        </div>
-
-        <!-- Mute Original + Ducking Slider -->
-        <div class="audio-control-group">
-          <label
-            class="toggle-chip"
-            title="Mute original app sound in speakers (Cmd/Ctrl+Shift+M)"
-          >
-            <input id="mute-original-toggle" type="checkbox" checked />
-            <span class="toggle-track"></span>
-            <span class="toggle-text">Mute Original</span>
-          </label>
-
-          <label
-            class="toggle-chip"
-            title="AI Neural Vocal Separator (UVR-MDX-NET): removes human voice cleanly while keeping full-quality music & SFX (synced to video in Cinema mode)"
-          >
-            <input id="remove-voice-toggle" type="checkbox" />
-            <span class="toggle-track"></span>
-            <span class="toggle-text">Remove Voice</span>
-          </label>
-
-          <div
-            class="volume-duck-wrap"
-            title="Original app volume (0% mute, 10–20% duck, 100% full)"
-          >
-            <input
-              id="original-volume-slider"
-              class="volume-slider"
-              type="range"
-              min="0"
-              max="100"
-              value="0"
-            />
-            <span id="original-volume-label" class="volume-label">0%</span>
-            <button
-              id="duck-preset-btn"
-              class="duck-pill"
-              type="button"
-              title="Duck original app audio to 15% (Cmd/Ctrl+Shift+D)"
-            >
-              15% Duck
-            </button>
-          </div>
-        </div>
-
-        <!-- Translated Voice Output Toggle -->
-        <label
-          class="toggle-chip"
-          title="Play synthesized 24kHz translated voice (turn off for captions-only)"
-        >
-          <input id="play-voice-toggle" type="checkbox" checked />
-          <span class="toggle-track"></span>
-          <span class="toggle-text">Voice</span>
-        </label>
-      </section>
-
-      <!-- Audio Meter -->
-      <div class="meter-track" title="Live captured app audio level">
-        <div id="audio-meter-fill" class="meter-fill"></div>
-      </div>
-
-      <!-- Inline Collapsible Lip-Sync Delayed Video Stage (auto-linked to selected App) -->
+      <!-- Full-Bleed Lip-Sync Video Stage -->
       <section id="cinema-panel" class="cinema-panel no-drag">
-        <div class="cinema-toolbar">
-          <div class="cinema-left">
-            <span id="cinema-window-title" class="cinema-window-title">
-              Auto-syncing selected app window…
-            </span>
-            <span id="sync-status" class="sync-badge">Idle</span>
-            <span
-              id="av-delay-badge"
-              class="av-delay-badge hidden"
-              title="Realtime delay between visual video and translated output audio"
-            ></span>
-          </div>
-
-          <div class="cinema-right">
-            <button
-              id="delay-minus-btn"
-              class="nudge-btn"
-              type="button"
-              title="Decrease delay by 0.1s"
-            >
-              −0.1s
-            </button>
-            <input
-              id="delay-slider"
-              class="delay-slider"
-              type="range"
-              min="0"
-              max="4500"
-              step="50"
-              value="1550"
-            />
-            <span id="delay-label" class="delay-label">1.55s</span>
-            <button
-              id="delay-plus-btn"
-              class="nudge-btn"
-              type="button"
-              title="Increase delay by 0.1s"
-            >
-              +0.1s
-            </button>
-            <button
-              id="auto-sync-btn"
-              class="nudge-btn accent active"
-              type="button"
-              title="Live Auto Lip-Sync: continuously computes (Audio Latency − Video Pipeline Overhead)"
-            >
-              Auto
-            </button>
-            <label class="toggle-chip" title="Overlay translated subtitles on video">
-              <input id="captions-toggle" type="checkbox" checked />
-              <span class="toggle-track"></span>
-              <span class="toggle-text">Captions</span>
-            </label>
-          </div>
-        </div>
-
         <div class="video-stage">
           <canvas id="video-canvas" class="video-canvas"></canvas>
 
           <div id="stage-overlay" class="stage-overlay">
             <div id="overlay-message" class="overlay-message">
-              Select an app above and click Start to begin live translation &amp; cursor-free Lip-Sync video.
+              Play audio in any app, select it above, and click Start.
             </div>
             <div id="buffer-bar-wrap" class="buffer-bar-wrap hidden">
               <div id="buffer-bar-fill" class="buffer-bar-fill"></div>
@@ -232,60 +120,58 @@
         </div>
       </section>
 
-      <!-- Dual-Line Live Subtitles (Compact Mode) -->
+      <!-- Minimal Dual-Line Subtitles (when Video Relay is disabled in Settings) -->
       <main id="subtitles-panel" class="subtitles-panel hidden">
         <div id="source-caption" class="caption-source">
-          Select Zoom, Chrome, or VLC to pre-warm the live connection, then click Start.
+          Select an audio app above and click Start.
         </div>
         <div id="translated-caption" class="caption-translated">
-          Ready — native 24kHz voice output & automatic crash-safe audio restore active.
+          Ready
         </div>
       </main>
 
       <!-- Usage & Estimated Cost Popover -->
-      <div id="usage-popover" class="usage-popover hidden no-drag">
-        <div class="usage-header">
-          <span class="settings-title">Soniox STT + TTS Usage &amp; Est. Cost</span>
-          <span id="usage-source-badge" class="usage-source-badge">STT + TTS</span>
+      <div id="usage-popover" class="popover usage-popover hidden no-drag">
+        <div class="popover-header">
+          <span class="popover-title">Soniox Usage &amp; Est. Cost</span>
+          <span class="popover-badge">STT + TTS</span>
         </div>
 
         <div class="usage-grid">
           <div class="usage-card">
-            <div class="usage-card-label">This Session</div>
+            <div class="usage-card-label">Session</div>
             <div id="usage-session-cost" class="usage-card-cost">$0.000</div>
             <div id="usage-session-meta" class="usage-card-meta">0s in · 0s out</div>
           </div>
-
           <div class="usage-card">
             <div class="usage-card-label">Today</div>
             <div id="usage-today-cost" class="usage-card-cost">$0.000</div>
             <div id="usage-today-meta" class="usage-card-meta">0s in · 0s out</div>
           </div>
-
           <div class="usage-card">
-            <div class="usage-card-label">All-Time (App)</div>
+            <div class="usage-card-label">All-Time</div>
             <div id="usage-all-cost" class="usage-card-cost">$0.000</div>
             <div id="usage-all-meta" class="usage-card-meta">0s in · 0s out</div>
           </div>
         </div>
 
         <div class="usage-rate-note">
-          <code>stt-rt-v6</code> (~$0.18/hr) + <code>tts-rt-v2</code> (~$0.60/hr). Tracked locally in this app.
+          <code>stt-rt-v6</code> (~$0.18/hr) + <code>tts-rt-v2</code> (~$0.60/hr).
         </div>
 
-        <div class="usage-footer">
-          <button id="usage-reset-btn" class="secondary-btn" type="button">Reset Counter</button>
+        <div class="popover-footer">
+          <button id="usage-reset-btn" class="ghost-btn" type="button">Reset</button>
           <button id="usage-billing-btn" class="primary-btn small" type="button">
             Soniox Console ↗
           </button>
         </div>
       </div>
 
-      <!-- Inline Soniox Settings Popover -->
-      <div id="settings-popover" class="settings-popover hidden no-drag">
-        <div class="settings-header">
-          <span class="settings-title">Soniox Settings</span>
-          <span class="usage-source-badge exact">stt-rt-v6 + tts-rt-v2</span>
+      <!-- Minimal Settings Popover -->
+      <div id="settings-popover" class="popover settings-popover hidden no-drag">
+        <div class="popover-header">
+          <span class="popover-title">Settings</span>
+          <span id="settings-model-badge" class="popover-badge">stt-rt-v6 + tts-rt-v2</span>
         </div>
 
         <div class="settings-section">
@@ -294,27 +180,89 @@
             <input
               id="api-key-input"
               type="password"
-              placeholder="SONIOX_API_KEY (Bearer token)"
+              placeholder="SONIOX_API_KEY"
               autocomplete="off"
             />
           </div>
 
-          <div class="settings-row" style="margin-top: 8px">
-            <label for="tts-speed-select">TTS Speed</label>
-            <select id="tts-speed-select" title="Speaking speed multiplier (Soniox 0.7–1.3)" style="flex: 1">
-              <option value="1" selected>1.0x (Default)</option>
-              <option value="1.15">1.15x</option>
+          <div class="settings-row">
+            <label for="tts-provider-select">Voice Engine</label>
+            <select id="tts-provider-select">
+              <option value="soniox" selected>Soniox (tts-rt-v2)</option>
+              <option value="cartesia">Cartesia (Sonic 3.6)</option>
+            </select>
+          </div>
+
+          <div id="cartesia-key-row" class="settings-row hidden">
+            <label for="cartesia-key-input">Cartesia Key</label>
+            <input
+              id="cartesia-key-input"
+              type="password"
+              placeholder="CARTESIA_API_KEY"
+              autocomplete="off"
+            />
+          </div>
+
+          <div class="settings-row">
+            <label for="tts-speed-select">Voice Speed</label>
+            <select id="tts-speed-select">
+              <option value="1">1.0x</option>
+              <option value="1.15" selected>1.15x (Default)</option>
               <option value="1.3">1.3x</option>
             </select>
           </div>
+
+          <div class="settings-row">
+            <label for="bgm-volume-slider">BGM Level</label>
+            <input
+              id="bgm-volume-slider"
+              class="settings-slider"
+              type="range"
+              min="10"
+              max="100"
+              value="100"
+            />
+            <span id="bgm-volume-label" class="settings-val">100%</span>
+          </div>
         </div>
 
-        <div class="settings-footer">
-          <div class="settings-shortcuts">
-            <code>⌘/Ctrl+Shift+T</code> Start · <code>M</code> Mute · <code>D</code> 15% Duck
-          </div>
+        <div class="settings-toggles">
+          <label class="toggle-chip">
+            <input id="captions-toggle" type="checkbox" checked />
+            <span class="toggle-track"></span>
+            <span class="toggle-text">Captions</span>
+          </label>
+          <label class="toggle-chip">
+            <input id="video-relay-toggle" type="checkbox" checked />
+            <span class="toggle-track"></span>
+            <span class="toggle-text">Video Relay</span>
+          </label>
+          <label class="toggle-chip">
+            <input id="play-voice-toggle" type="checkbox" checked />
+            <span class="toggle-track"></span>
+            <span class="toggle-text">Voice Output</span>
+          </label>
+          <label
+            class="toggle-chip"
+            title="Detect different speakers and assign pitch-matched male/female voices"
+          >
+            <input id="multi-speaker-toggle" type="checkbox" checked />
+            <span class="toggle-track"></span>
+            <span class="toggle-text">Multi-Speaker</span>
+          </label>
+          <label class="toggle-chip">
+            <input id="pin-toggle" type="checkbox" />
+            <span class="toggle-track"></span>
+            <span class="toggle-text">Always on Top</span>
+          </label>
+        </div>
+
+        <div class="popover-footer">
+          <span class="settings-shortcuts">
+            <code>⌘⇧T</code> Start · <code>⌘⇧M</code> Mute
+          </span>
           <button id="save-credentials-btn" class="primary-btn small" type="button">
-            Save &amp; Apply
+            Save
           </button>
         </div>
       </div>

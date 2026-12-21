@@ -1,0 +1,121 @@
+import { describe, expect, it } from 'vitest';
+import { LiveLipSyncMath } from '../src/ui/lipSyncMath';
+
+describe('LiveLipSyncMath (Shared Production & E2E Lip-Sync Controller)', () => {
+  it('clears stale provider samples on setProviderPrior and preserves learned prior only for the same provider', () => {
+    const math = new LiveLipSyncMath();
+    // Default Soniox prior = 2450ms
+    expect(math.getBreakdown().translationMs).toBe(2450);
+
+    // Feed 5 Soniox samples around 2200ms
+    for (let i = 0; i < 5; i++) {
+      math.recordTranslationLatency(2200);
+      math.recordAudioPlayoutQueue(100, 15, 80, 2200);
+    }
+    expect(math.getBreakdown().translationMs).toBe(2200);
+
+    // Same-provider resetForNewRun preserves learned ~2200ms prior
+    math.resetForNewRun(true);
+    expect(math.getBreakdown().translationMs).toBe(2200);
+
+    // Switching to Cartesia resets window and adopts Cartesia prior (1550ms), never carrying 2200ms!
+    math.setProviderPrior('cartesia');
+    expect(math.getBreakdown().translationMs).toBe(1550);
+    expect(math.getBreakdown().samples).toBe(0);
+
+    // Subsequent resetForNewRun stays on Cartesia 1550ms
+    math.resetForNewRun(true);
+    expect(math.getBreakdown().translationMs).toBe(1550);
+  });
+
+  it('rejects single noisy startup outliers via prior-anchored warmup median and converges cleanly in 2-3 phrases', () => {
+    const math = new LiveLipSyncMath();
+    math.setProviderPrior('soniox');
+    const initialTarget = math.getBreakdown().targetQueueDelayMs;
+
+    // Single noisy first phrase (3900ms outlier vs 2650ms prior) must NOT jump Aud by +1250ms
+    math.recordTranslationLatency(3900);
+    math.recordAudioPlayoutQueue(120, 15, 80, 3900);
+    const afterOutlier = math.getBreakdown().totalAudioMs;
+    expect(afterOutlier - (initialTarget + 30)).toBeLessThan(350);
+
+    // Real steady phrases around 2550ms converge quickly
+    for (let i = 0; i < 4; i++) {
+      math.recordTranslationLatency(2550);
+      math.recordAudioPlayoutQueue(90, 15, 80, 2550);
+    }
+    const steady = math.getBreakdown();
+    expect(steady.translationMs).toBe(2550);
+    expect(steady.totalAudioMs).toBeGreaterThanOrEqual(2620);
+    expect(steady.totalAudioMs).toBeLessThanOrEqual(2760);
+  });
+
+  it('does not double-count decodeMs when decodeLeadAbsorbed=true and reconciles output hardware latency cleanly', () => {
+    const math = new LiveLipSyncMath();
+    math.recordDecodeMs(30);
+    math.recordDecodeMs(30);
+    math.recordDecodeMs(30);
+
+    const absorbed = math.getBreakdown(undefined, true);
+    const notAbsorbed = math.getBreakdown(undefined, false);
+    // With DECODE_LEAD_MS pre-decode, totalVideoOverheadMs omits decodeMs!
+    expect(notAbsorbed.totalVideoOverheadMs).toBeGreaterThan(absorbed.totalVideoOverheadMs);
+    expect(absorbed.totalVideoOverheadMs).toBe(30); // display overhead only (bias=0)
+
+    // Output route updates native floor without erasing higher WebAudio measured latency
+    math.recordAudioPlayoutQueue(80, 45, 80, 2500);
+    math.recordOutputRoute({
+      outputHwLatencyMs: 12,
+      outputTransport: 'builtin',
+      outputDeviceName: 'MacBook Pro Speakers',
+    });
+    expect(math.getBreakdown().hwOutMs).toBeGreaterThanOrEqual(40);
+    expect(math.getBreakdown().outputDeviceLabel).toBe('MacBook Pro Speakers');
+  });
+
+  it('surfaces severe worklet backlog (>700ms) in liveAudioDelayMs without corrupting targetQueueDelayMs', () => {
+    const math = new LiveLipSyncMath();
+    for (let i = 0; i < 4; i++) {
+      math.recordTranslationLatency(2400);
+      math.recordAudioPlayoutQueue(100, 15, 80, 2400);
+    }
+    const normal = math.getBreakdown();
+    // Simulate severe 1500ms backlog piling up in worklet
+    math.recordAudioPlayoutQueue(1500, 15);
+    const backedUp = math.getBreakdown();
+    expect(backedUp.liveAudioDelayMs).toBeGreaterThan(normal.liveAudioDelayMs + 300);
+    expect(backedUp.targetQueueDelayMs).toBe(normal.targetQueueDelayMs);
+  });
+
+  it('waits for paired worklet sample before initial lock when AudioWorklet is active', () => {
+    const math = new LiveLipSyncMath();
+    // Activate worklet mode with an empty queue telemetry tick
+    math.recordAudioPlayoutQueue(0, 15);
+    // Unpaired latency telemetry arrives before worklet enqueue
+    math.recordTranslationLatency(1800);
+    const beforePaired = math.stepAutoDelay(2600, 16, true, true);
+    // Should slew smoothly rather than hard-snapping prematurely on unpaired latency
+    expect(Math.abs(beforePaired - 2600)).toBeLessThan(50);
+
+    // Now paired worklet enqueue arrives -> initial lock snaps cleanly while buffering
+    math.recordAudioPlayoutQueue(120, 15, 80, 1800);
+    const afterPaired = math.stepAutoDelay(2600, 16, true, true);
+    expect(afterPaired).toBe(math.getBreakdown(2600, true).targetQueueDelayMs);
+  });
+
+  it('supports headless E2E mode (snapping on unpaired latency) and compensates measured visualBiasMsEma', () => {
+    const math = new LiveLipSyncMath({ headless: true });
+    math.recordTranslationLatency(2100);
+    const snapped = math.stepAutoDelay(2600, 16, true, true);
+    expect(snapped).toBe(math.getBreakdown(2600, true).targetQueueDelayMs);
+
+    // Sustained +50ms visual display bias lowers targetQueueDelayMs to keep total visual delay locked
+    const beforeBias = math.getBreakdown(2000, true).targetQueueDelayMs;
+    for (let i = 0; i < 15; i++) {
+      math.recordVisualDelayMs(2000 + 30 + 50, 2000, true);
+    }
+    const afterBias = math.getBreakdown(2000, true);
+    expect(afterBias.visualBiasMs).toBeGreaterThan(30);
+    expect(afterBias.targetQueueDelayMs).toBeLessThan(beforeBias - 25);
+  });
+});

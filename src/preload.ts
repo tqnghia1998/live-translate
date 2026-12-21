@@ -1,7 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { AppInfo } from './audio/appDiscovery';
 import type { PlaybackSettings } from './audio/playback';
-import type { TranslationDirection } from './config/constants';
+import type { SupportedLanguage, TtsProvider } from './config/constants';
 import type { HandshakeTelemetry, SingleDirection } from './soniox/types';
 import type { UsageSnapshot } from './soniox/usageTracker';
 
@@ -10,32 +10,52 @@ export interface TranslatorStateSnapshot {
   prewarmed: boolean;
   selectedPid: number | null;
   selectedAppName: string | null;
-  direction: TranslationDirection;
+  targetLanguage: SupportedLanguage;
   hasCredentials: boolean;
   providerLabel: string;
+  ttsProvider: TtsProvider;
+  hasCartesiaKey: boolean;
   ttsSpeed: number;
+  multiSpeakerVoices: boolean;
   hasApiKey: boolean;
   playback: PlaybackSettings;
   connectionState: string;
   tappedPids: number[];
   platform: string;
+  hardwareTier: 'standard' | 'light';
   nativeReady: boolean;
+  pinned: boolean;
   telemetry: HandshakeTelemetry | null;
 }
 
 export interface TranslatedAudioPayload {
   pcm24k: Uint8Array;
   direction: SingleDirection;
+  streamId?: string;
+  isFirstChunk?: boolean;
+  text?: string;
   latencyMs?: number;
 }
 
-export interface DuckingAudioPayload {
+export interface BgmAudioPayload {
   pcmFloat32: Uint8Array;
   sampleRate: number;
   channels: number;
   gain: number;
   capturedAtMs?: number;
-  isAiSeparated?: boolean;
+}
+
+export interface RawPassthroughAudioPayload {
+  pcmBytes: Uint8Array;
+  sampleRate: number;
+  channels: number;
+  format: 'f32le' | 's16le';
+  endWallMs: number;
+}
+
+export interface RawPassWindowPayload {
+  startWallMs: number;
+  endWallMs: number;
 }
 
 export interface SubtitlePayload {
@@ -45,6 +65,8 @@ export interface SubtitlePayload {
   text: string;
   direction: SingleDirection;
   isFinal: boolean;
+  sourceCapturedAtMs?: number;
+  isSameTargetLang?: boolean;
   latencyMs?: number;
 }
 
@@ -81,19 +103,24 @@ export interface TranslatorAPI {
   stopNativeVideo(): Promise<void>;
   setSyncMode(enabled: boolean): Promise<void>;
   prewarmForApp(params: { pid: number; appName: string }): Promise<void>;
+  switchApp(params: { pid: number; appName: string }): Promise<void>;
   startTranslation(params: {
     pid: number;
     appName: string;
-    direction: TranslationDirection;
+    targetLanguage: SupportedLanguage;
   }): Promise<void>;
   stopTranslation(): Promise<void>;
-  setDirection(direction: TranslationDirection): Promise<void>;
+  setTargetLanguage(targetLanguage: SupportedLanguage): Promise<SupportedLanguage>;
+  setSoundMode(mode: 'mute' | 'bgm', bgmVolume?: number): Promise<PlaybackSettings>;
   setOriginalMuted(muted: boolean): Promise<PlaybackSettings>;
   setRemoveVoiceOnly(enabled: boolean): Promise<PlaybackSettings>;
   setOriginalVolume(volume: number): Promise<PlaybackSettings>;
   setPlayTranslatedVoice(enabled: boolean): Promise<PlaybackSettings>;
+  setMultiSpeakerVoices(enabled: boolean): Promise<boolean>;
   setCredentials(params: {
     apiKey?: string;
+    ttsProvider?: TtsProvider;
+    cartesiaApiKey?: string;
     ttsSpeed?: number;
   }): Promise<{ hasCredentials: boolean; providerLabel: string }>;
   togglePin(): Promise<{ pinned: boolean }>;
@@ -105,7 +132,9 @@ export interface TranslatorAPI {
   onUsageChanged(cb: (usage: UsageSnapshot) => void): () => void;
   onSubtitle(cb: (payload: SubtitlePayload) => void): () => void;
   onTranslatedAudio(cb: (payload: TranslatedAudioPayload) => void): () => void;
-  onDuckingAudio(cb: (payload: DuckingAudioPayload) => void): () => void;
+  onBgmAudio(cb: (payload: BgmAudioPayload) => void): () => void;
+  onRawAudio(cb: (payload: RawPassthroughAudioPayload) => void): () => void;
+  onRawPassWindow(cb: (payload: RawPassWindowPayload) => void): () => void;
   onInterrupted(cb: () => void): () => void;
   onAudioLevel(cb: (rms: number) => void): () => void;
   onTelemetry(cb: (telemetry: HandshakeTelemetry) => void): () => void;
@@ -130,13 +159,17 @@ const api: TranslatorAPI = {
   stopNativeVideo: () => ipcRenderer.invoke('video:stopNative'),
   setSyncMode: (enabled) => ipcRenderer.invoke('window:setSyncMode', enabled),
   prewarmForApp: (params) => ipcRenderer.invoke('translator:prewarm', params),
+  switchApp: (params) => ipcRenderer.invoke('translator:switchApp', params),
   startTranslation: (params) => ipcRenderer.invoke('translator:start', params),
   stopTranslation: () => ipcRenderer.invoke('translator:stop'),
-  setDirection: (direction) => ipcRenderer.invoke('translator:setDirection', direction),
+  setTargetLanguage: (targetLanguage) =>
+    ipcRenderer.invoke('translator:setTargetLanguage', targetLanguage),
+  setSoundMode: (mode, bgmVolume) => ipcRenderer.invoke('audio:setSoundMode', mode, bgmVolume),
   setOriginalMuted: (muted) => ipcRenderer.invoke('audio:setOriginalMuted', muted),
   setRemoveVoiceOnly: (enabled) => ipcRenderer.invoke('audio:setRemoveVoiceOnly', enabled),
   setOriginalVolume: (volume) => ipcRenderer.invoke('audio:setOriginalVolume', volume),
   setPlayTranslatedVoice: (enabled) => ipcRenderer.invoke('audio:setPlayTranslatedVoice', enabled),
+  setMultiSpeakerVoices: (enabled) => ipcRenderer.invoke('audio:setMultiSpeakerVoices', enabled),
   setCredentials: (params) => ipcRenderer.invoke('config:setCredentials', params),
   togglePin: () => ipcRenderer.invoke('window:togglePin'),
   getUsageSnapshot: () => ipcRenderer.invoke('usage:getSnapshot'),
@@ -147,7 +180,9 @@ const api: TranslatorAPI = {
   onUsageChanged: (cb) => subscribe('translator:usage', cb),
   onSubtitle: (cb) => subscribe('translator:subtitle', cb),
   onTranslatedAudio: (cb) => subscribe('audio:translated', cb),
-  onDuckingAudio: (cb) => subscribe('audio:ducking', cb),
+  onBgmAudio: (cb) => subscribe('audio:bgm', cb),
+  onRawAudio: (cb) => subscribe('audio:rawPcm', cb),
+  onRawPassWindow: (cb) => subscribe('audio:rawPassWindow', cb),
   onInterrupted: (cb) => subscribe('audio:interrupted', () => cb()),
   onAudioLevel: (cb) => subscribe('audio:level', cb),
   onTelemetry: (cb) => subscribe('translator:telemetry', cb),

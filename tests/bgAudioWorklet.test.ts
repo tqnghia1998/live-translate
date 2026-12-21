@@ -12,7 +12,7 @@ function rms(buf: Float32Array): number {
   return Math.sqrt(sum / Math.max(1, buf.length));
 }
 
-describe('BgAudioProcessor (Vis-Synced AI BGM & Ducking Playback)', () => {
+describe('BgAudioProcessor (Vis-Synced AI BGM Playback)', () => {
   it('subtracts AI tailAgeMs from Cinema Vis targetDelayMs so total delay matches Vis without underrun across 1.02s hops', () => {
     const proc = new BgAudioProcessor({ processorOptions: { sampleRate: SR } });
     proc.port.onmessage?.({
@@ -25,10 +25,12 @@ describe('BgAudioProcessor (Vis-Synced AI BGM & Ducking Playback)', () => {
     const outL = new Float32Array(128);
     const outR = new Float32Array(128);
 
-    // Push chunk 1 (1.30s AI hop) -> primes IMMEDIATELY on chunk 1 (zero 2-chunk startup silence!)
+    // Push chunk 1 (1.30s AI hop) with desiredLag = 1950ms -> holds 650ms startup alignment silence
+    // so BGM begins locked to Cinema Vis (0ms early music offset!), then fades in cleanly.
     proc.pushStereo(chunk, chunk, 550);
-    // Drain 1.30s smoothly while waiting for chunk 2 -> plays immediately with smooth fade-in
-    for (let b = 0; b < 30; b++) {
+    // Advance past the 650ms startup alignment (~244 blocks) + 30 blocks fade-in
+    const alignBlocks = Math.ceil((SR * 0.65) / 128) + 30;
+    for (let b = 0; b < alignBlocks; b++) {
       proc.process([], [[outL, outR]]);
     }
     expect(rms(outL)).toBeGreaterThan(0.3);
@@ -58,7 +60,7 @@ describe('BgAudioProcessor (Vis-Synced AI BGM & Ducking Playback)', () => {
       data: { type: 'config', delayMs: 200, gain: 1.0 },
     });
 
-    // Stream 350ms in realistic 20ms ducking chunks -> exceeds 200ms targetDelayMs and primes cleanly
+    // Stream 350ms in 20ms chunks -> exceeds 200ms targetDelayMs and primes cleanly
     const chunk20ms = new Float32Array(Math.round(SR * 0.02)).fill(0.5);
     for (let i = 0; i < 18; i++) {
       proc.pushStereo(chunk20ms, chunk20ms, 0);
@@ -76,5 +78,104 @@ describe('BgAudioProcessor (Vis-Synced AI BGM & Ducking Playback)', () => {
       proc.process([], [[outL, outR]]);
     }
     expect(rms(outL)).toBe(0);
+  });
+
+  it('never jumps totalRead backwards on Chunk #1 -> #2 arrival (zero audio echo) and reacts immediately to config.delayMs', () => {
+    const proc = new BgAudioProcessor({ processorOptions: { sampleRate: SR } });
+    proc.port.onmessage?.({
+      data: { type: 'config', delayMs: 2800, gain: 1.0 },
+    });
+
+    const hopFrames = Math.round(SR * 1.48);
+    const chunk = new Float32Array(hopFrames).fill(0.35);
+    const outL = new Float32Array(128);
+    const outR = new Float32Array(128);
+
+    // Chunk #1 primes with exact startup alignment silence; render past alignment + 1.1s
+    proc.pushStereo(chunk, chunk, 350);
+    const blocks = Math.floor((SR * 2.1) / 128);
+    for (let i = 0; i < blocks; i++) {
+      proc.process([], [[outL, outR]]);
+    }
+    // Increase delay target to 3400ms before Chunk #2 arrives so lag < desiredLag
+    proc.port.onmessage?.({
+      data: { type: 'config', delayMs: 3400 },
+    });
+    const readBeforeChunk2 = proc.totalRead;
+
+    // Chunk #2 arrives when lag is well below desiredLag (~3.05s):
+    // totalRead MUST NOT move backwards (which previously replayed 0.5s+ of audio as an echo!)
+    proc.pushStereo(chunk, chunk, 350);
+    expect(proc.totalRead).toBeGreaterThanOrEqual(readBeforeChunk2);
+    expect(proc.playbackStep).toBeLessThan(1.0); // Smoothly builds cushion at 0.988-0.996x
+
+    // Config delayMs drops sharply -> playbackStep adjusts immediately without waiting for next 1.5s AI hop
+    proc.port.onmessage?.({
+      data: { type: 'config', delayMs: 1200 },
+    });
+    expect(proc.playbackStep).toBeGreaterThanOrEqual(1.0);
+  });
+
+  it('crossfades cleanly to Ring B raw stereo audio inside same-language passWindows (in both BGM and Mute modes)', () => {
+    const proc = new BgAudioProcessor({ processorOptions: { sampleRate: SR } });
+    // Mute mode: targetGain = 0, delayMs = 200ms
+    proc.port.onmessage?.({
+      data: { type: 'config', delayMs: 200, gain: 0.0 },
+    });
+
+    const outL = new Float32Array(128);
+    const outR = new Float32Array(128);
+    const chunk50ms = Math.round(SR * 0.05);
+    const blocksPer50ms = Math.floor(chunk50ms / 128);
+    const rawChunk = new Float32Array(chunk50ms).fill(0.6);
+
+    // Stream 350ms of raw stereo spanning wallMs 1000..1350 while processing in real time
+    // (200ms delay -> readWallMs reaches ~1150ms, outside the upcoming window [1250, 1550])
+    let wallMs = 1000;
+    for (let i = 0; i < 7; i++) {
+      wallMs += 50;
+      proc.pushRawStereo(rawChunk, rawChunk, wallMs, 0);
+      for (let b = 0; b < blocksPer50ms; b++) {
+        proc.process([], [[outL, outR]]);
+      }
+    }
+    expect(rms(outL)).toBe(0);
+
+    // Register a same-language passWindow covering wallMs 1250..1550
+    proc.port.onmessage?.({
+      data: { type: 'passWindow', startWallMs: 1250, endWallMs: 1550 },
+    });
+
+    // Stream another 250ms (wallMs 1350..1600 -> readWallMs advances 1150..1400ms, squarely inside [1250, 1550])
+    for (let i = 0; i < 5; i++) {
+      wallMs += 50;
+      proc.pushRawStereo(rawChunk, rawChunk, wallMs, 0);
+      for (let b = 0; b < blocksPer50ms; b++) {
+        proc.process([], [[outL, outR]]);
+      }
+    }
+    expect(proc.rawMix).toBeGreaterThan(0.95);
+    expect(rms(outL)).toBeGreaterThan(0.55);
+
+    // Continue streaming 300ms past 1550ms -> readWallMs exits [1250, 1550] and crossfades back to 0!
+    for (let i = 0; i < 6; i++) {
+      wallMs += 50;
+      proc.pushRawStereo(rawChunk, rawChunk, wallMs, 0);
+      for (let b = 0; b < blocksPer50ms; b++) {
+        proc.process([], [[outL, outR]]);
+      }
+    }
+    expect(proc.rawMix).toBeLessThan(0.05);
+    expect(rms(outL)).toBeLessThan(0.05);
+
+    // Adjacent passWindows (< 350ms apart) merge seamlessly without dipping!
+    const countBefore = proc.passWindows.length;
+    proc.addPassWindow(3000, 3500);
+    proc.addPassWindow(3700, 4200);
+    expect(proc.passWindows).toHaveLength(countBefore + 1);
+    expect(proc.passWindows[proc.passWindows.length - 1]).toEqual({
+      startWallMs: 3000,
+      endWallMs: 4200,
+    });
   });
 });

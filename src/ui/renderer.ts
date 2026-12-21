@@ -1,16 +1,18 @@
 import type { AppInfo } from '../audio/appDiscovery';
-import type { TranslationDirection } from '../config/constants';
-import type { HandshakeTelemetry } from '../soniox/types';
+import type { SupportedLanguage, TtsProvider } from '../config/constants';
 import type { UsageSnapshot } from '../soniox/usageTracker';
 import type {
-  DuckingAudioPayload,
+  BgmAudioPayload,
   NativeVideoFramePayload,
+  RawPassthroughAudioPayload,
+  RawPassWindowPayload,
   SubtitlePayload,
   TranslatedAudioPayload,
   TranslatorAPI,
   TranslatorStateSnapshot,
   WindowCaptureSource,
 } from '../preload';
+import { LiveLipSyncMath } from './lipSyncMath.js';
 
 declare global {
   interface Window {
@@ -23,7 +25,16 @@ declare global {
 
 const api = window.translatorAPI;
 
-// MARK: - Native 24kHz Real-Time AudioWorklet Engine (+ Byte-Aligned Ducking Passthrough)
+interface WorkletQueueTelemetry {
+  queueMs: number;
+  hwOutMs: number;
+  prePushWaitMs?: number;
+  synthLatencyMs?: number;
+  trimmedMs?: number;
+  primed?: boolean;
+}
+
+// MARK: - Native 24kHz Real-Time AudioWorklet Engine (+ Vis-Synced AI BGM Playback)
 
 class WebAudioPlaybackEngine {
   /** Native 24kHz mono output context + dedicated real-time AudioWorklet ring buffer */
@@ -37,31 +48,75 @@ class WebAudioPlaybackEngine {
     synthLatencyMs?: number;
     alignPadMs?: number;
   }> = [];
-  private onQueueDepth:
-    | ((queueMs: number, hwOutMs: number, prePushWaitMs?: number, synthLatencyMs?: number) => void)
-    | null = null;
+  private onQueueDepth: ((info: WorkletQueueTelemetry) => void) | null = null;
 
-  /** Dedicated AudioWorklet context for Vis-synced AI BGM & ducking passthrough */
-  private duckingCtx: AudioContext | null = null;
-  private duckingSampleRate = 48000;
+  /** Dedicated AudioWorklet context for Vis-synced AI BGM playback */
+  private bgmCtx: AudioContext | null = null;
+  private bgmGain: GainNode | null = null;
+  private bgmSampleRate = 48000;
   private bgWorkletNode: AudioWorkletNode | null = null;
   private bgWorkletReady = false;
   private bgWorkletInitPromise: Promise<void> | null = null;
-  private pendingDuckChunks: Array<{
+  private videoBufferingGated = false;
+  private bufferingGateTimer: number | null = null;
+  private pendingBgmChunks: Array<{
     left: Float32Array<ArrayBuffer>;
     right: Float32Array<ArrayBuffer>;
     gain: number;
-    tailAgeMs: number;
+    capturedAtMs?: number;
+    chunkDurMs: number;
   }> = [];
-  private duckByteRemainder: Uint8Array = new Uint8Array(0);
+  private pendingPassWindows: RawPassWindowPayload[] = [];
+  private bgmByteRemainder: Uint8Array = new Uint8Array(0);
+  private rawByteRemainder: Uint8Array = new Uint8Array(0);
   private bgTargetDelayMs = 25;
   private bgLastSentDelayMs = -1;
   private bgTargetGain = 0;
 
-  setQueueDepthCallback(
-    cb: (queueMs: number, hwOutMs: number, prePushWaitMs?: number, synthLatencyMs?: number) => void
-  ): void {
+  setQueueDepthCallback(cb: (info: WorkletQueueTelemetry) => void): void {
     this.onQueueDepth = cb;
+  }
+
+  /** Pre-load BOTH speech & BGM AudioWorklets on Start so Chunk #1 has 0ms init pileup */
+  warmUp(): void {
+    this.ensureTranslatedWorklet();
+    this.ensureBgWorklet(this.bgmSampleRate);
+  }
+
+  /**
+   * Synchronized Cinema Mode startup gate: holds both translated voice & BGM output silently at 0
+   * while video is still behind the "Buffering..." overlay, then fades both in smoothly (25ms)
+   * on the exact rAF tick Video Frame #0 renders so audio NEVER plays early into a blank screen!
+   * Includes a 4.5s safety timeout so audio-only or minimized windows never stay muted.
+   */
+  setVideoBufferingGate(gated: boolean): void {
+    this.videoBufferingGated = gated;
+    if (this.bufferingGateTimer !== null) {
+      window.clearTimeout(this.bufferingGateTimer);
+      this.bufferingGateTimer = null;
+    }
+    const target = gated ? 0.0 : 1.0;
+    const rampSec = gated ? 0.01 : 0.025;
+    if (this.translatedCtx && this.translatedGain) {
+      const now = this.translatedCtx.currentTime;
+      this.translatedGain.gain.cancelScheduledValues(now);
+      this.translatedGain.gain.setValueAtTime(this.translatedGain.gain.value, now);
+      this.translatedGain.gain.linearRampToValueAtTime(target, now + rampSec);
+    }
+    if (this.bgmCtx && this.bgmGain) {
+      const now = this.bgmCtx.currentTime;
+      this.bgmGain.gain.cancelScheduledValues(now);
+      this.bgmGain.gain.setValueAtTime(this.bgmGain.gain.value, now);
+      this.bgmGain.gain.linearRampToValueAtTime(target, now + rampSec);
+    }
+    if (gated) {
+      this.bufferingGateTimer = window.setTimeout(() => {
+        this.bufferingGateTimer = null;
+        if (this.videoBufferingGated) {
+          this.setVideoBufferingGate(false);
+        }
+      }, 4500);
+    }
   }
 
   getHardwareOutputLatencyMs(): number {
@@ -69,6 +124,14 @@ class WebAudioPlaybackEngine {
     const base = typeof this.translatedCtx.baseLatency === 'number' ? this.translatedCtx.baseLatency : 0;
     const out =
       typeof this.translatedCtx.outputLatency === 'number' ? this.translatedCtx.outputLatency : 0;
+    const totalMs = (base + out) * 1000;
+    return Number.isFinite(totalMs) && totalMs > 0 ? totalMs : 15;
+  }
+
+  getBgmHardwareOutputLatencyMs(): number {
+    if (!this.bgmCtx) return this.getHardwareOutputLatencyMs();
+    const base = typeof this.bgmCtx.baseLatency === 'number' ? this.bgmCtx.baseLatency : 0;
+    const out = typeof this.bgmCtx.outputLatency === 'number' ? this.bgmCtx.outputLatency : 0;
     const totalMs = (base + out) * 1000;
     return Number.isFinite(totalMs) && totalMs > 0 ? totalMs : 15;
   }
@@ -82,7 +145,7 @@ class WebAudioPlaybackEngine {
         latencyHint: 'playback',
       });
       this.translatedGain = this.translatedCtx.createGain();
-      this.translatedGain.gain.value = 1.0;
+      this.translatedGain.gain.value = this.videoBufferingGated ? 0.0 : 1.0;
       this.translatedGain.connect(this.translatedCtx.destination);
     }
     if (this.translatedCtx.state === 'suspended') {
@@ -107,16 +170,24 @@ class WebAudioPlaybackEngine {
               queueMs?: number;
               waitMs?: number;
               synthLatencyMs?: number;
+              trimmedMs?: number;
+              primed?: boolean;
             };
             if (msg?.type === 'enqueue' && typeof msg.queueMs === 'number') {
-              this.onQueueDepth?.(
-                msg.queueMs,
-                this.getHardwareOutputLatencyMs(),
-                msg.waitMs,
-                msg.synthLatencyMs
-              );
+              this.onQueueDepth?.({
+                queueMs: msg.queueMs,
+                hwOutMs: this.getHardwareOutputLatencyMs(),
+                prePushWaitMs: msg.waitMs,
+                synthLatencyMs: msg.synthLatencyMs,
+                primed: msg.primed,
+              });
             } else if (msg?.type === 'queue' && typeof msg.queueMs === 'number') {
-              this.onQueueDepth?.(msg.queueMs, this.getHardwareOutputLatencyMs());
+              this.onQueueDepth?.({
+                queueMs: msg.queueMs,
+                hwOutMs: this.getHardwareOutputLatencyMs(),
+                trimmedMs: msg.trimmedMs,
+                primed: msg.primed,
+              });
             }
           };
           this.workletNode = node;
@@ -143,31 +214,35 @@ class WebAudioPlaybackEngine {
 
   private ensureBgWorklet(sampleRate: number): void {
     const targetSr = sampleRate > 0 ? sampleRate : 48000;
-    if (this.duckingCtx && this.duckingSampleRate !== targetSr) {
+    if (this.bgmCtx && this.bgmSampleRate !== targetSr) {
       try {
-        void this.duckingCtx.close();
+        void this.bgmCtx.close();
       } catch {
         // Ignore
       }
-      this.duckingCtx = null;
+      this.bgmCtx = null;
+      this.bgmGain = null;
       this.bgWorkletNode = null;
       this.bgWorkletReady = false;
       this.bgWorkletInitPromise = null;
-      this.pendingDuckChunks = [];
+      this.pendingBgmChunks = [];
     }
 
-    if (!this.duckingCtx) {
-      this.duckingSampleRate = targetSr;
-      this.duckingCtx = new AudioContext({
+    if (!this.bgmCtx) {
+      this.bgmSampleRate = targetSr;
+      this.bgmCtx = new AudioContext({
         sampleRate: targetSr,
         latencyHint: 'playback',
       });
+      this.bgmGain = this.bgmCtx.createGain();
+      this.bgmGain.gain.value = this.videoBufferingGated ? 0.0 : 1.0;
+      this.bgmGain.connect(this.bgmCtx.destination);
     }
-    if (this.duckingCtx.state === 'suspended') {
-      void this.duckingCtx.resume();
+    if (this.bgmCtx.state === 'suspended') {
+      void this.bgmCtx.resume();
     }
     if (!this.bgWorkletInitPromise) {
-      const ctx = this.duckingCtx;
+      const ctx = this.bgmCtx;
       this.bgWorkletInitPromise = ctx.audioWorklet
         .addModule('./bg-audio-worklet.js')
         .then(() => {
@@ -177,7 +252,11 @@ class WebAudioPlaybackEngine {
             outputChannelCount: [2],
             processorOptions: { sampleRate: targetSr },
           });
-          node.connect(ctx.destination);
+          if (this.bgmGain) {
+            node.connect(this.bgmGain);
+          } else {
+            node.connect(ctx.destination);
+          }
           this.bgWorkletNode = node;
           this.bgWorkletReady = true;
           this.bgLastSentDelayMs = this.bgTargetDelayMs;
@@ -186,19 +265,32 @@ class WebAudioPlaybackEngine {
             delayMs: this.bgTargetDelayMs,
             gain: this.bgTargetGain,
           });
-          for (const chunk of this.pendingDuckChunks) {
+          const flushNow = Date.now();
+          for (const chunk of this.pendingBgmChunks) {
+            const tailAgeMs =
+              typeof chunk.capturedAtMs === 'number'
+                ? Math.max(0, Math.min(4500, flushNow - (chunk.capturedAtMs + chunk.chunkDurMs)))
+                : 0;
             node.port.postMessage(
               {
                 type: 'pcm',
                 left: chunk.left,
                 right: chunk.right,
                 gain: chunk.gain,
-                tailAgeMs: chunk.tailAgeMs,
+                tailAgeMs,
               },
               [chunk.left.buffer, chunk.right.buffer]
             );
           }
-          this.pendingDuckChunks = [];
+          this.pendingBgmChunks = [];
+          for (const win of this.pendingPassWindows) {
+            node.port.postMessage({
+              type: 'passWindow',
+              startWallMs: win.startWallMs,
+              endWallMs: win.endWallMs,
+            });
+          }
+          this.pendingPassWindows = [];
         })
         .catch((err) => {
           console.error('[BgAudioWorklet] Failed to initialize:', err);
@@ -208,7 +300,7 @@ class WebAudioPlaybackEngine {
   }
 
   /**
-   * Sync background music / ducking delay to Cinema Mode's live Vis delay (or 25ms live in Compact Mode).
+   * Sync background music delay to Cinema Mode's live Vis delay (or 25ms live in Compact Mode).
    */
   setBackgroundDelayMs(delayMs: number): void {
     const clamped = Math.max(25, Math.min(5000, Math.round(delayMs)));
@@ -259,9 +351,9 @@ class WebAudioPlaybackEngine {
   }
 
   /**
-   * Stream byte-aligned 48kHz stereo PCM (AI-separated BGM or ducking) into the Vis-synced AudioWorklet.
+   * Stream byte-aligned 48kHz stereo AI-separated BGM PCM into the Vis-synced AudioWorklet.
    */
-  playDuckingPcmFloat32(payload: DuckingAudioPayload): void {
+  playBgmPcmFloat32(payload: BgmAudioPayload): void {
     if (payload.gain <= 0.01) return;
     this.bgTargetGain = payload.gain;
     const sr = payload.sampleRate || 48000;
@@ -271,18 +363,18 @@ class WebAudioPlaybackEngine {
     const bytesPerFrame = channels * 4;
 
     let combined = payload.pcmFloat32;
-    if (this.duckByteRemainder.byteLength > 0) {
+    if (this.bgmByteRemainder.byteLength > 0) {
       const merged = new Uint8Array(
-        this.duckByteRemainder.byteLength + payload.pcmFloat32.byteLength
+        this.bgmByteRemainder.byteLength + payload.pcmFloat32.byteLength
       );
-      merged.set(this.duckByteRemainder, 0);
-      merged.set(payload.pcmFloat32, this.duckByteRemainder.byteLength);
+      merged.set(this.bgmByteRemainder, 0);
+      merged.set(payload.pcmFloat32, this.bgmByteRemainder.byteLength);
       combined = merged;
     }
 
     const frames = Math.floor(combined.byteLength / bytesPerFrame);
     const consumedBytes = frames * bytesPerFrame;
-    this.duckByteRemainder =
+    this.bgmByteRemainder =
       consumedBytes < combined.byteLength
         ? combined.slice(consumedBytes)
         : new Uint8Array(0);
@@ -308,12 +400,12 @@ class WebAudioPlaybackEngine {
 
     // Age of the chunk's trailing edge (subtracts upstream AI lookahead + inference latency so total delay === Vis!)
     const chunkDurMs = (frames / sr) * 1000;
-    const tailAgeMs =
-      payload.isAiSeparated && typeof payload.capturedAtMs === 'number'
-        ? Math.max(0, Math.min(4500, Date.now() - (payload.capturedAtMs + chunkDurMs)))
-        : 0;
 
     if (this.bgWorkletReady && this.bgWorkletNode) {
+      const tailAgeMs =
+        typeof payload.capturedAtMs === 'number'
+          ? Math.max(0, Math.min(4500, Date.now() - (payload.capturedAtMs + chunkDurMs)))
+          : 0;
       this.bgWorkletNode.port.postMessage(
         {
           type: 'pcm',
@@ -325,14 +417,102 @@ class WebAudioPlaybackEngine {
         [left.buffer, right.buffer]
       );
     } else {
-      this.pendingDuckChunks.push({
+      this.pendingBgmChunks.push({
         left,
         right,
         gain: payload.gain,
-        tailAgeMs,
+        capturedAtMs: payload.capturedAtMs,
+        chunkDurMs,
       });
-      if (this.pendingDuckChunks.length > 200) {
-        this.pendingDuckChunks.shift();
+      if (this.pendingBgmChunks.length > 200) {
+        this.pendingBgmChunks.shift();
+      }
+    }
+  }
+
+  /**
+   * Stream raw tapped stereo PCM into Ring B of bg-audio-worklet.js for 0ms-lip-sync
+   * same-target-language original voice passthrough in Cinema Mode.
+   */
+  playRawPcmForPassthrough(payload: RawPassthroughAudioPayload): void {
+    const sr = payload.sampleRate || 48000;
+    this.ensureBgWorklet(sr);
+    if (!this.bgWorkletReady || !this.bgWorkletNode) return;
+
+    const channels = Math.max(1, payload.channels);
+    const bytesPerSample = payload.format === 's16le' ? 2 : 4;
+    const bytesPerFrame = channels * bytesPerSample;
+
+    let combined = payload.pcmBytes;
+    if (this.rawByteRemainder.byteLength > 0) {
+      const merged = new Uint8Array(this.rawByteRemainder.byteLength + payload.pcmBytes.byteLength);
+      merged.set(this.rawByteRemainder, 0);
+      merged.set(payload.pcmBytes, this.rawByteRemainder.byteLength);
+      combined = merged;
+    }
+
+    const frames = Math.floor(combined.byteLength / bytesPerFrame);
+    const consumedBytes = frames * bytesPerFrame;
+    this.rawByteRemainder =
+      consumedBytes < combined.byteLength ? combined.slice(consumedBytes) : new Uint8Array(0);
+    if (frames === 0) return;
+
+    const view = new DataView(combined.buffer, combined.byteOffset, consumedBytes);
+    const left = new Float32Array(frames);
+    const right = new Float32Array(frames);
+
+    if (payload.format === 's16le') {
+      if (channels >= 2) {
+        for (let f = 0; f < frames; f++) {
+          const base = f * channels * 2;
+          left[f] = view.getInt16(base, true) / 32768;
+          right[f] = view.getInt16(base + 2, true) / 32768;
+        }
+      } else {
+        for (let f = 0; f < frames; f++) {
+          const s = view.getInt16(f * 2, true) / 32768;
+          left[f] = s;
+          right[f] = s;
+        }
+      }
+    } else if (channels >= 2) {
+      for (let f = 0; f < frames; f++) {
+        const base = f * channels * 4;
+        left[f] = view.getFloat32(base, true);
+        right[f] = view.getFloat32(base + 4, true);
+      }
+    } else {
+      for (let f = 0; f < frames; f++) {
+        const s = view.getFloat32(f * 4, true);
+        left[f] = s;
+        right[f] = s;
+      }
+    }
+
+    const tailAgeMs = Math.max(0, Math.min(4500, Date.now() - payload.endWallMs));
+    this.bgWorkletNode.port.postMessage(
+      {
+        type: 'rawPcm',
+        left,
+        right,
+        endWallMs: payload.endWallMs,
+        tailAgeMs,
+      },
+      [left.buffer, right.buffer]
+    );
+  }
+
+  addRawPassWindow(win: RawPassWindowPayload): void {
+    if (this.bgWorkletReady && this.bgWorkletNode) {
+      this.bgWorkletNode.port.postMessage({
+        type: 'passWindow',
+        startWallMs: win.startWallMs,
+        endWallMs: win.endWallMs,
+      });
+    } else {
+      this.pendingPassWindows.push(win);
+      if (this.pendingPassWindows.length > 32) {
+        this.pendingPassWindows.shift();
       }
     }
   }
@@ -349,8 +529,10 @@ class WebAudioPlaybackEngine {
 
   flushAll(): void {
     this.flushTranslated();
-    this.duckByteRemainder = new Uint8Array(0);
-    this.pendingDuckChunks = [];
+    this.bgmByteRemainder = new Uint8Array(0);
+    this.rawByteRemainder = new Uint8Array(0);
+    this.pendingBgmChunks = [];
+    this.pendingPassWindows = [];
     if (this.bgWorkletNode) {
       this.bgWorkletNode.port.postMessage({ type: 'flush' });
     }
@@ -361,44 +543,27 @@ const audioEngine = new WebAudioPlaybackEngine();
 
 // MARK: - DOM References & UI State
 
-const statusDot = document.getElementById('status-dot') as HTMLElement;
-const telemetryChip = document.getElementById('telemetry-chip') as HTMLElement;
-const latencyBadge = document.getElementById('latency-badge') as HTMLElement;
 const appPickerBtn = document.getElementById('app-picker-btn') as HTMLButtonElement;
 const selectedAppIcon = document.getElementById('selected-app-icon') as HTMLImageElement;
 const selectedAppLabel = document.getElementById('selected-app-label') as HTMLElement;
-const refreshAppsBtn = document.getElementById('refresh-apps-btn') as HTMLButtonElement;
 const appDropdown = document.getElementById('app-dropdown') as HTMLElement;
 const appListEl = document.getElementById('app-list') as HTMLElement;
 const startStopBtn = document.getElementById('start-stop-btn') as HTMLButtonElement;
-const mirrorBtn = document.getElementById('mirror-btn') as HTMLButtonElement;
 const settingsBtn = document.getElementById('settings-btn') as HTMLButtonElement;
-const pinBtn = document.getElementById('pin-btn') as HTMLButtonElement;
 
-const dirButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('.dir-btn'));
-const muteOriginalToggle = document.getElementById('mute-original-toggle') as HTMLInputElement;
-const removeVoiceToggle = document.getElementById('remove-voice-toggle') as HTMLInputElement;
-const originalVolumeSlider = document.getElementById('original-volume-slider') as HTMLInputElement;
-const originalVolumeLabel = document.getElementById('original-volume-label') as HTMLElement;
-const duckPresetBtn = document.getElementById('duck-preset-btn') as HTMLButtonElement;
-const playVoiceToggle = document.getElementById('play-voice-toggle') as HTMLInputElement;
+const targetLangSelect = document.getElementById('target-lang-select') as HTMLSelectElement;
+const soundModeButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('.seg-btn'));
 const audioMeterFill = document.getElementById('audio-meter-fill') as HTMLElement;
+const audPill = document.getElementById('aud-pill') as HTMLElement;
+const audValueEl = document.getElementById('aud-value') as HTMLElement;
+const audFpsEl = document.getElementById('aud-fps') as HTMLElement;
 
 const subtitlesPanel = document.getElementById('subtitles-panel') as HTMLElement;
 const sourceCaptionEl = document.getElementById('source-caption') as HTMLElement;
 const translatedCaptionEl = document.getElementById('translated-caption') as HTMLElement;
 
-// Inline Lip-Sync Cinema DOM elements
+// Inline Lip-Sync Video Stage DOM elements
 const cinemaPanel = document.getElementById('cinema-panel') as HTMLElement;
-const cinemaWindowTitleEl = document.getElementById('cinema-window-title') as HTMLElement;
-const syncStatusEl = document.getElementById('sync-status') as HTMLElement;
-const avDelayBadge = document.getElementById('av-delay-badge') as HTMLElement;
-const delayMinusBtn = document.getElementById('delay-minus-btn') as HTMLButtonElement;
-const delayPlusBtn = document.getElementById('delay-plus-btn') as HTMLButtonElement;
-const delaySlider = document.getElementById('delay-slider') as HTMLInputElement;
-const delayLabel = document.getElementById('delay-label') as HTMLElement;
-const autoSyncBtn = document.getElementById('auto-sync-btn') as HTMLButtonElement;
-const captionsToggle = document.getElementById('captions-toggle') as HTMLInputElement;
 const videoCanvas = document.getElementById('video-canvas') as HTMLCanvasElement;
 const videoCtx = videoCanvas.getContext('2d', { alpha: false, desynchronized: true });
 const stageOverlay = document.getElementById('stage-overlay') as HTMLElement;
@@ -411,10 +576,8 @@ const cinemaTranslatedCaptionEl = document.getElementById(
   'cinema-translated-caption'
 ) as HTMLElement;
 
-const settingsPopover = document.getElementById('settings-popover') as HTMLElement;
 const usageBtn = document.getElementById('usage-btn') as HTMLButtonElement;
 const usagePopover = document.getElementById('usage-popover') as HTMLElement;
-const usageSourceBadge = document.getElementById('usage-source-badge') as HTMLElement;
 const usageSessionCostEl = document.getElementById('usage-session-cost') as HTMLElement;
 const usageSessionMetaEl = document.getElementById('usage-session-meta') as HTMLElement;
 const usageTodayCostEl = document.getElementById('usage-today-cost') as HTMLElement;
@@ -423,20 +586,296 @@ const usageAllCostEl = document.getElementById('usage-all-cost') as HTMLElement;
 const usageAllMetaEl = document.getElementById('usage-all-meta') as HTMLElement;
 const usageResetBtn = document.getElementById('usage-reset-btn') as HTMLButtonElement;
 const usageBillingBtn = document.getElementById('usage-billing-btn') as HTMLButtonElement;
+
+const settingsPopover = document.getElementById('settings-popover') as HTMLElement;
+const settingsModelBadge = document.getElementById('settings-model-badge') as HTMLElement;
 const apiKeyInput = document.getElementById('api-key-input') as HTMLInputElement;
+const ttsProviderSelect = document.getElementById('tts-provider-select') as HTMLSelectElement;
+const cartesiaKeyRow = document.getElementById('cartesia-key-row') as HTMLElement;
+const cartesiaKeyInput = document.getElementById('cartesia-key-input') as HTMLInputElement;
 const ttsSpeedSelect = document.getElementById('tts-speed-select') as HTMLSelectElement;
+const bgmVolumeSlider = document.getElementById('bgm-volume-slider') as HTMLInputElement;
+const bgmVolumeLabel = document.getElementById('bgm-volume-label') as HTMLElement;
+const captionsToggle = document.getElementById('captions-toggle') as HTMLInputElement;
+const videoRelayToggle = document.getElementById('video-relay-toggle') as HTMLInputElement;
+const playVoiceToggle = document.getElementById('play-voice-toggle') as HTMLInputElement;
+const multiSpeakerToggle = document.getElementById('multi-speaker-toggle') as HTMLInputElement;
+const pinToggle = document.getElementById('pin-toggle') as HTMLInputElement;
 const saveCredentialsBtn = document.getElementById('save-credentials-btn') as HTMLButtonElement;
 const toastEl = document.getElementById('toast') as HTMLElement;
 
 let state: TranslatorStateSnapshot | null = null;
 let apps: AppInfo[] = [];
 let selectedApp: AppInfo | null = null;
+let preferredBgmVolumePct = 100;
 let dropdownOpen = false;
 let dropdownRefreshTimer: number | null = null;
+let idleAppPollTimer: number | null = null;
 let toastTimer: number | null = null;
 
-let sourceTextBuffer = '';
-let translatedTextBuffer = '';
+interface SubtitleCueTrack {
+  seq: number;
+  finalBuf: string;
+  sentenceDone: boolean;
+  fadeTimer: number | null;
+  clearTimer: number | null;
+  pendingTimers: Set<number>;
+}
+
+function createCueTrack(): SubtitleCueTrack {
+  return {
+    seq: 0,
+    finalBuf: '',
+    sentenceDone: false,
+    fadeTimer: null,
+    clearTimer: null,
+    pendingTimers: new Set<number>(),
+  };
+}
+
+const sourceCue = createCueTrack();
+const translatedCue = createCueTrack();
+
+function resetCueTrack(
+  track: SubtitleCueTrack,
+  cinemaEl: HTMLElement,
+  compactEl?: HTMLElement
+): void {
+  track.seq++;
+  for (const id of track.pendingTimers) {
+    window.clearTimeout(id);
+  }
+  track.pendingTimers.clear();
+  if (track.fadeTimer !== null) {
+    window.clearTimeout(track.fadeTimer);
+    track.fadeTimer = null;
+  }
+  if (track.clearTimer !== null) {
+    window.clearTimeout(track.clearTimer);
+    track.clearTimer = null;
+  }
+  track.finalBuf = '';
+  track.sentenceDone = false;
+  cinemaEl.textContent = '';
+  cinemaEl.classList.remove('faded');
+  if (compactEl) {
+    compactEl.textContent = '';
+  }
+}
+
+interface SpokenSubtitleCue {
+  streamId: string;
+  text: string;
+  startAtPerf: number;
+  endAtPerf: number;
+}
+
+const spokenCuesById = new Map<string, SpokenSubtitleCue>();
+let spokenCueQueue: SpokenSubtitleCue[] = [];
+let activeSpokenCue: SpokenSubtitleCue | null = null;
+let lastScheduledSpokenEndPerf = 0;
+let spokenCueTimer: number | null = null;
+let workletPrimed = false;
+
+function resetSpokenSubtitles(): void {
+  if (spokenCueTimer !== null) {
+    window.clearTimeout(spokenCueTimer);
+    spokenCueTimer = null;
+  }
+  spokenCuesById.clear();
+  spokenCueQueue = [];
+  activeSpokenCue = null;
+  lastScheduledSpokenEndPerf = 0;
+  workletPrimed = false;
+}
+
+function formatSpokenClause(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+function tickSpokenSubtitleScheduler(): void {
+  if (spokenCueTimer !== null) {
+    window.clearTimeout(spokenCueTimer);
+    spokenCueTimer = null;
+  }
+  if (!state?.running) {
+    resetSpokenSubtitles();
+    return;
+  }
+
+  const now = performance.now();
+  const LEAD_MS = 80;
+  const TAIL_HOLD_MS = 2200;
+  const MIN_CUE_VISIBLE_MS = 1800;
+
+  while (spokenCueQueue.length > 0 && spokenCueQueue[0].startAtPerf - LEAD_MS <= now + 15) {
+    const next = spokenCueQueue.shift()!;
+    if (activeSpokenCue && activeSpokenCue.streamId !== next.streamId) {
+      spokenCuesById.delete(activeSpokenCue.streamId);
+    }
+    activeSpokenCue = next;
+    translatedCue.seq++;
+    // Clear any fade/clear timer and show exact spoken sentence in lockstep with the audio playout queue
+    if (translatedCue.fadeTimer !== null) {
+      window.clearTimeout(translatedCue.fadeTimer);
+      translatedCue.fadeTimer = null;
+    }
+    if (translatedCue.clearTimer !== null) {
+      window.clearTimeout(translatedCue.clearTimer);
+      translatedCue.clearTimer = null;
+    }
+    cinemaTranslatedCaptionEl.classList.remove('faded');
+    cinemaTranslatedCaptionEl.textContent = next.text;
+    translatedCaptionEl.textContent = next.text;
+  }
+
+  let nextWakeMs: number | null = null;
+
+  if (activeSpokenCue) {
+    const hideAt = Math.max(
+      activeSpokenCue.endAtPerf + TAIL_HOLD_MS,
+      activeSpokenCue.startAtPerf + MIN_CUE_VISIBLE_MS
+    );
+    if (hideAt <= now + 15) {
+      spokenCuesById.delete(activeSpokenCue.streamId);
+      activeSpokenCue = null;
+      scheduleCueAutoHide(translatedCue, cinemaTranslatedCaptionEl, translatedCaptionEl, 0);
+    } else {
+      nextWakeMs = Math.max(20, Math.round(hideAt - now));
+    }
+  }
+
+  if (spokenCueQueue.length > 0) {
+    const nextShowMs = Math.max(15, Math.round(spokenCueQueue[0].startAtPerf - LEAD_MS - now));
+    nextWakeMs = nextWakeMs === null ? nextShowMs : Math.min(nextWakeMs, nextShowMs);
+  }
+
+  if (nextWakeMs !== null) {
+    spokenCueTimer = window.setTimeout(tickSpokenSubtitleScheduler, nextWakeMs);
+  }
+}
+
+function scheduleSpokenSubtitleForAudio(
+  payload: TranslatedAudioPayload,
+  alignPadMs?: number
+): void {
+  if (!payload.streamId) return;
+  const now = performance.now();
+  const chunkDurMs = (payload.pcm24k.byteLength / 48000) * 1000;
+  const b = lipSyncMath.getBreakdown(delayQueue.getDelayMs());
+  // Only include the 80ms prime-buffer offset while the worklet is unprimed
+  const queueAheadMs = (workletPrimed ? b.liveQueueMs : Math.max(b.liveQueueMs, 80)) + b.hwOutMs;
+
+  if (payload.isFirstChunk && payload.text) {
+    // Match pcm-worklet.js: alignPadMs is only applied when current queue < 120ms
+    const padMs =
+      typeof alignPadMs === 'number' && alignPadMs > 0 && b.liveQueueMs < 120 ? alignPadMs : 0;
+    const baseStart = Math.max(now + queueAheadMs, lastScheduledSpokenEndPerf);
+    const startAtPerf = baseStart + padMs;
+    const formatted = formatSpokenClause(payload.text);
+    if (!formatted) return;
+
+    const cue: SpokenSubtitleCue = {
+      streamId: payload.streamId,
+      text: formatted,
+      startAtPerf,
+      endAtPerf: startAtPerf + chunkDurMs,
+    };
+    spokenCuesById.set(payload.streamId, cue);
+    spokenCueQueue.push(cue);
+    lastScheduledSpokenEndPerf = cue.endAtPerf;
+    tickSpokenSubtitleScheduler();
+    return;
+  }
+
+  const existing = spokenCuesById.get(payload.streamId);
+  if (existing) {
+    existing.endAtPerf += chunkDurMs;
+    lastScheduledSpokenEndPerf = Math.max(lastScheduledSpokenEndPerf, existing.endAtPerf);
+    tickSpokenSubtitleScheduler();
+  }
+}
+
+function clearMovieSubtitles(): void {
+  resetSpokenSubtitles();
+  resetCueTrack(sourceCue, cinemaSourceCaptionEl, sourceCaptionEl);
+  resetCueTrack(translatedCue, cinemaTranslatedCaptionEl, translatedCaptionEl);
+}
+
+function scheduleCueAutoHide(
+  track: SubtitleCueTrack,
+  cinemaEl: HTMLElement,
+  compactEl: HTMLElement,
+  holdMs: number
+): void {
+  const mySeq = track.seq;
+  if (track.fadeTimer !== null) {
+    window.clearTimeout(track.fadeTimer);
+    track.fadeTimer = null;
+  }
+  if (track.clearTimer !== null) {
+    window.clearTimeout(track.clearTimer);
+    track.clearTimer = null;
+  }
+  track.fadeTimer = window.setTimeout(() => {
+    track.fadeTimer = null;
+    if (track.seq !== mySeq) return;
+    cinemaEl.classList.add('faded');
+    track.clearTimer = window.setTimeout(() => {
+      track.clearTimer = null;
+      // Never wipe text or active finalBuf if a newer subtitle arrived during the 360ms fade!
+      if (track.seq !== mySeq) return;
+      track.finalBuf = '';
+      track.sentenceDone = false;
+      cinemaEl.textContent = '';
+      cinemaEl.classList.remove('faded');
+      if (state?.running) {
+        compactEl.textContent = '';
+      }
+    }, 360);
+  }, holdMs);
+}
+
+function pushCinemaSubtitle(
+  kind: 'source' | 'translated',
+  text: string,
+  sourceCapturedAtMs?: number
+): void {
+  const track = kind === 'source' ? sourceCue : translatedCue;
+  const cinemaEl = kind === 'source' ? cinemaSourceCaptionEl : cinemaTranslatedCaptionEl;
+  const compactEl = kind === 'source' ? sourceCaptionEl : translatedCaptionEl;
+  const holdMs = kind === 'source' ? 3600 : 3800;
+  const mySeq = ++track.seq;
+
+  const apply = () => {
+    // Drop out-of-order delayed timers so older text can never overwrite newer text!
+    if (mySeq !== track.seq) return;
+    cinemaEl.classList.remove('faded');
+    cinemaEl.textContent = text;
+    compactEl.textContent = text;
+    if (text) {
+      scheduleCueAutoHide(track, cinemaEl, compactEl, holdMs);
+    }
+  };
+
+  // Sync subtitles to the exact delayed Cinema video canvas frame clock
+  if (cinemaOpen && hasRenderedFirstFrame) {
+    const b = lipSyncMath.getBreakdown(delayQueue.getDelayMs());
+    const delayMs =
+      kind === 'source' && typeof sourceCapturedAtMs === 'number'
+        ? Math.max(0, Math.min(4500, Math.round(sourceCapturedAtMs + b.liveVisualDelayMs - Date.now() - 80)))
+        : Math.max(0, Math.min(2500, Math.round(b.liveVisualDelayMs - b.translationMs)));
+    if (delayMs > 25) {
+      const id = window.setTimeout(() => {
+        track.pendingTimers.delete(id);
+        if (state?.running) apply();
+      }, delayMs);
+      track.pendingTimers.add(id);
+      return;
+    }
+  }
+  apply();
+}
 
 function showToast(level: 'info' | 'warn' | 'error', text: string): void {
   toastEl.textContent = text;
@@ -447,81 +886,79 @@ function showToast(level: 'info' | 'warn' | 'error', text: string): void {
   }, 4500);
 }
 
-/**
- * Display real-time latency telemetry in milliseconds (speech onset -> first translated audio byte).
- */
-function updateLatencyBadge(latencyMs?: number): void {
-  if (typeof latencyMs !== 'number' || Number.isNaN(latencyMs)) return;
-  const rounded = Math.round(latencyMs);
-  latencyBadge.textContent = `${rounded}ms`;
-  latencyBadge.title = `Speech onset to first translated byte: ${rounded}ms`;
-  latencyBadge.classList.remove('hidden', 'medium', 'slow');
-  if (rounded >= 2000) {
-    latencyBadge.classList.add('slow');
-  } else if (rounded >= 1200) {
-    latencyBadge.classList.add('medium');
-  }
-}
-
-function updateTelemetryChip(
-  providerLabel: string,
-  telemetry: HandshakeTelemetry | null,
-  prewarmed: boolean
-): void {
-  if (telemetry) {
-    telemetryChip.textContent = `${telemetry.regionLabel} · ${telemetry.handshakeMs}ms`;
-    telemetryChip.title = `Soniox STT + TTS | STT WS: ${telemetry.sttHandshakeMs}ms | TTS WS: ${telemetry.ttsHandshakeMs}ms | Total: ${telemetry.totalReadyMs}ms | TCP_NODELAY: ${telemetry.tcpNoDelayApplied}`;
-  } else {
-    telemetryChip.textContent = prewarmed ? `${providerLabel} · warm` : providerLabel;
-    telemetryChip.title = `Direct Soniox STT + TTS: ${providerLabel} (TCP_NODELAY enabled, perMessageDeflate disabled)`;
-  }
-}
-
 function renderState(snapshot: TranslatorStateSnapshot): void {
+  const prevPlayVoice = state?.playback.playTranslatedVoice;
   state = snapshot;
 
   document.body.classList.toggle('platform-darwin', snapshot.platform === 'darwin');
   document.body.classList.toggle('platform-win32', snapshot.platform === 'win32');
 
-  statusDot.className = `status-dot ${snapshot.connectionState}`;
-  statusDot.title = `Status: ${snapshot.connectionState}${snapshot.prewarmed && !snapshot.running ? ' (pre-warmed)' : ''}`;
-
-  updateTelemetryChip(snapshot.providerLabel, snapshot.telemetry, snapshot.prewarmed);
+  settingsModelBadge.textContent = snapshot.providerLabel;
 
   // Sync saved non-secret settings into popover inputs when popover is closed
   if (settingsPopover.classList.contains('hidden')) {
-    const speedStr = String(snapshot.ttsSpeed ?? 1);
+    const speedStr = String(snapshot.ttsSpeed ?? 1.15);
     if (Array.from(ttsSpeedSelect.options).some((opt) => opt.value === speedStr)) {
       ttsSpeedSelect.value = speedStr;
     }
+    ttsProviderSelect.value = snapshot.ttsProvider ?? 'soniox';
+    cartesiaKeyRow.classList.toggle('hidden', ttsProviderSelect.value !== 'cartesia');
     apiKeyInput.placeholder = snapshot.hasApiKey
       ? '•••••••• (saved — enter new key to replace)'
-      : 'SONIOX_API_KEY (Bearer token)';
+      : 'SONIOX_API_KEY';
+    cartesiaKeyInput.placeholder = snapshot.hasCartesiaKey
+      ? '•••••••• (saved — enter new key to replace)'
+      : 'CARTESIA_API_KEY';
   }
 
   startStopBtn.textContent = snapshot.running ? 'Stop' : 'Start';
   startStopBtn.classList.toggle('stop', snapshot.running);
 
-  for (const btn of dirButtons) {
-    btn.classList.toggle('active', btn.dataset.dir === snapshot.direction);
+  targetLangSelect.value = snapshot.targetLanguage;
+
+  const activeSoundMode = snapshot.playback.removeVoiceOnly ? 'bgm' : 'mute';
+  for (const btn of soundModeButtons) {
+    btn.classList.toggle('active', btn.dataset.sound === activeSoundMode);
+  }
+  if (snapshot.playback.removeVoiceOnly) {
+    preferredBgmVolumePct = Math.max(10, Math.min(100, Math.round(snapshot.playback.originalVolume * 100)));
+    bgmVolumeSlider.value = String(preferredBgmVolumePct);
+    bgmVolumeLabel.textContent = `${preferredBgmVolumePct}%`;
+  }
+  playVoiceToggle.checked = snapshot.playback.playTranslatedVoice;
+  multiSpeakerToggle.checked = snapshot.multiSpeakerVoices !== false;
+  pinToggle.checked = snapshot.pinned;
+
+  // Cancel stale Voice-Off subtitle timers when translated voice is turned back ON
+  if (prevPlayVoice === false && snapshot.playback.playTranslatedVoice) {
+    for (const id of translatedCue.pendingTimers) {
+      window.clearTimeout(id);
+    }
+    translatedCue.pendingTimers.clear();
   }
 
-  const pct = Math.round(snapshot.playback.originalVolume * 100);
-  muteOriginalToggle.checked = snapshot.playback.originalMuted;
-  removeVoiceToggle.checked = Boolean(snapshot.playback.removeVoiceOnly);
-  originalVolumeSlider.value = String(pct);
-  originalVolumeLabel.textContent = `${pct}%`;
-  duckPresetBtn.classList.toggle('active', !snapshot.playback.removeVoiceOnly && pct >= 10 && pct <= 20);
-  playVoiceToggle.checked = snapshot.playback.playTranslatedVoice;
+  // If started via global shortcut (Cmd+Shift+T) after idle poll cleared selectedApp, recover from snapshot
+  if (snapshot.running && !selectedApp && snapshot.selectedPid) {
+    const recovered: AppInfo = apps.find((a) => a.pid === snapshot.selectedPid) ?? {
+      pid: snapshot.selectedPid,
+      name: snapshot.selectedAppName || 'App',
+      bundleId: '',
+      audioChildPids: [],
+      windowIds: [],
+      isProducingAudio: true,
+    };
+    selectedApp = recovered;
+    selectedAppLabel.textContent = recovered.name;
+    if (recovered.iconDataUrl) {
+      selectedAppIcon.src = recovered.iconDataUrl;
+      selectedAppIcon.classList.remove('hidden');
+    }
+  }
 
   const bgGain =
-    snapshot.playback.originalMuted || snapshot.playback.originalVolume <= 0.01
-      ? 0
-      : snapshot.playback.removeVoiceOnly
-        ? snapshot.playback.originalVolume
-        : snapshot.playback.originalVolume >= 0.99
-          ? 0
-          : snapshot.playback.originalVolume;
+    snapshot.playback.removeVoiceOnly && !snapshot.playback.originalMuted
+      ? snapshot.playback.originalVolume
+      : 0;
   audioEngine.setBackgroundGain(bgGain);
 
   const wasRunning = lastRunningState;
@@ -529,12 +966,33 @@ function renderState(snapshot: TranslatorStateSnapshot): void {
 
   if (!snapshot.running) {
     audioEngine.flushAll();
+    clearMovieSubtitles();
+    audPill.className = 'aud-pill hidden';
+    audValueEl.textContent = '';
+    audFpsEl.textContent = '';
     if (wasRunning || isVideoRelayActive()) {
       void stopVideoCapture(true);
     }
   } else if (!wasRunning && cinemaOpen && selectedApp) {
-    // Recording started (via Start button or hotkey) -> start cursor-free Lip-Sync relay!
+    // Pre-warm AudioWorklet immediately and start cursor-free Lip-Sync relay!
+    audioEngine.warmUp();
+    lipSyncMath.setProviderPrior(snapshot.ttsProvider ?? 'soniox');
     void syncVideoToApp(selectedApp);
+  } else if (!wasRunning && !cinemaOpen) {
+    audioEngine.warmUp();
+    lipSyncMath.setProviderPrior(snapshot.ttsProvider ?? 'soniox');
+    updateSyncStatusTooltip();
+  } else if (snapshot.running) {
+    lipSyncMath.setProviderPrior(snapshot.ttsProvider ?? 'soniox');
+  }
+}
+
+function clearSelectedApp(): void {
+  selectedApp = null;
+  selectedAppLabel.textContent = 'Select Audio App…';
+  selectedAppIcon.classList.add('hidden');
+  if (!state?.running) {
+    overlayMessage.textContent = 'Play audio in any app, select it above, and click Start.';
   }
 }
 
@@ -543,8 +1001,8 @@ function renderAppDropdown(): void {
 
   if (apps.length === 0) {
     const empty = document.createElement('div');
-    empty.className = 'app-option';
-    empty.textContent = 'No running audio apps found.';
+    empty.className = 'app-empty';
+    empty.innerHTML = 'No apps playing audio right now.<br/>Play a video or call to detect it.';
     appListEl.appendChild(empty);
     return;
   }
@@ -568,27 +1026,22 @@ function renderAppDropdown(): void {
     btn.appendChild(nameSpan);
 
     if (app.isProducingAudio) {
-      const badge = document.createElement('span');
-      badge.className = 'audio-live-badge';
-      badge.textContent = 'AUDIO';
-      btn.appendChild(badge);
+      const dot = document.createElement('span');
+      dot.className = 'audio-live-dot';
+      dot.title = 'Playing audio';
+      btn.appendChild(dot);
     }
 
-    const pidSpan = document.createElement('span');
-    pidSpan.className = 'pid-meta';
-    pidSpan.textContent = `#${app.pid}`;
-    btn.appendChild(pidSpan);
-
     btn.addEventListener('click', () => {
-      selectApp(app, true);
       closeDropdown();
+      void selectApp(app, true);
     });
 
     appListEl.appendChild(btn);
   }
 }
 
-function selectApp(app: AppInfo, triggerPrewarm: boolean): void {
+async function selectApp(app: AppInfo, userInitiated: boolean): Promise<void> {
   const changed = selectedApp?.pid !== app.pid;
   selectedApp = app;
   selectedAppLabel.textContent = app.name;
@@ -599,26 +1052,47 @@ function selectApp(app: AppInfo, triggerPrewarm: boolean): void {
     selectedAppIcon.classList.add('hidden');
   }
 
-  // Mandatory ultra-low-latency optimization: pre-warm WebSocket + setup handshake immediately on app select!
-  if (triggerPrewarm && changed) {
-    void api.prewarmForApp({ pid: app.pid, appName: app.name });
+  if (!changed) return;
+
+  if (state?.running) {
+    // Smooth live handoff: keep Soniox STT/TTS WebSockets & CoreML worker warm while switching tap + video!
+    clearMovieSubtitles();
+    sourceCaptionEl.textContent = `Listening to ${app.name}…`;
+    translatedCaptionEl.textContent = '';
+    audioEngine.flushAll();
+    lipSyncMath.resetForNewRun();
+
+    const tapPromise = api.switchApp({ pid: app.pid, appName: app.name });
+    const videoPromise = cinemaOpen ? syncVideoToApp(app) : Promise.resolve();
+    try {
+      await Promise.all([tapPromise, videoPromise]);
+      showToast('info', `Switched to ${app.name}`);
+    } catch (err) {
+      showToast('error', `Switch failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return;
   }
 
-  // Only switch video relay if actively recording right now!
-  if (cinemaOpen && changed && state?.running) {
-    void syncVideoToApp(app);
+  // Pre-warm Soniox WebSocket + setup handshake immediately on idle app select
+  overlayMessage.textContent = `Ready for ${app.name}. Click Start to begin live translation.`;
+  if (userInitiated) {
+    void api.prewarmForApp({ pid: app.pid, appName: app.name });
   }
 }
 
 async function refreshApps(): Promise<void> {
   try {
     apps = await api.listApps();
-    if (!selectedApp && apps.length > 0) {
-      const active = apps.find((a) => a.isProducingAudio) ?? apps[0];
-      selectApp(active, true);
-    } else if (selectedApp) {
+    if (selectedApp) {
       const updated = apps.find((a) => a.pid === selectedApp?.pid);
-      if (updated) selectApp(updated, false);
+      if (updated) {
+        void selectApp(updated, false);
+      } else if (!state?.running) {
+        clearSelectedApp();
+      }
+    }
+    if (!selectedApp && apps.length > 0) {
+      void selectApp(apps[0], true);
     }
     if (dropdownOpen) {
       renderAppDropdown();
@@ -638,7 +1112,7 @@ function openDropdown(): void {
   if (dropdownRefreshTimer !== null) window.clearInterval(dropdownRefreshTimer);
   dropdownRefreshTimer = window.setInterval(() => {
     void refreshApps();
-  }, 2000);
+  }, 1500);
 }
 
 function closeDropdown(): void {
@@ -656,15 +1130,6 @@ appPickerBtn.addEventListener('click', (e) => {
   e.stopPropagation();
   if (dropdownOpen) closeDropdown();
   else openDropdown();
-});
-
-refreshAppsBtn.addEventListener('click', async (e) => {
-  e.stopPropagation();
-  await refreshApps();
-  if (cinemaOpen && state?.running && selectedApp) {
-    currentVideoSourceId = null;
-    await syncVideoToApp(selectedApp);
-  }
 });
 
 document.addEventListener('click', (e) => {
@@ -715,14 +1180,7 @@ function renderUsage(usage: UsageSnapshot | null): void {
     : usage.today.estimatedCostUsd > 0
       ? usage.today.estimatedCostUsd
       : usage.allTime.estimatedCostUsd;
-  const pillPrefix = state?.running ? '' : 'Today ';
-  usageBtn.textContent =
-    pillPrefix && usage.today.estimatedCostUsd > 0
-      ? `${pillPrefix}${formatUsd(usage.today.estimatedCostUsd, true)}`
-      : formatUsd(pillCost, true);
-
-  usageSourceBadge.textContent = 'STT + TTS';
-  usageSourceBadge.classList.add('exact');
+  usageBtn.textContent = formatUsd(pillCost, true);
 
   usageSessionCostEl.textContent = formatUsd(usage.session.estimatedCostUsd);
   usageSessionMetaEl.textContent = `${formatDurationShort(usage.session.inputAudioSec)} in · ${formatDurationShort(usage.session.outputAudioSec)} out`;
@@ -755,14 +1213,19 @@ usageBillingBtn.addEventListener('click', () => {
 });
 
 startStopBtn.addEventListener('click', async () => {
-  if (!state) return;
+  if (!state || startStopBtn.disabled) return;
   if (state.running) {
-    await api.stopTranslation();
+    startStopBtn.disabled = true;
+    try {
+      await api.stopTranslation();
+    } finally {
+      startStopBtn.disabled = false;
+    }
     return;
   }
 
   if (!selectedApp) {
-    showToast('warn', 'Select a target application first.');
+    showToast('warn', 'Play audio in an app and select it first.');
     openDropdown();
     return;
   }
@@ -774,61 +1237,103 @@ startStopBtn.addEventListener('click', async () => {
     return;
   }
 
-  sourceTextBuffer = '';
-  translatedTextBuffer = '';
+  const targetApp = selectedApp;
+  clearMovieSubtitles();
+  const startSeq = sourceCue.seq;
   sourceCaptionEl.textContent = state.prewarmed
-    ? `Tap attached to ${selectedApp.name} (pre-warmed)…`
-    : `Connecting to ${selectedApp.name}…`;
+    ? `Listening to ${targetApp.name}…`
+    : `Connecting to ${targetApp.name}…`;
   translatedCaptionEl.textContent = 'Listening for speech…';
 
+  startStopBtn.disabled = true;
   try {
     await api.startTranslation({
-      pid: selectedApp.pid,
-      appName: selectedApp.name,
-      direction: state.direction,
+      pid: targetApp.pid,
+      appName: targetApp.name,
+      targetLanguage: state.targetLanguage,
     });
-    sourceCaptionEl.textContent = `Listening to ${selectedApp.name}…`;
+    if (state?.running && sourceCue.seq === startSeq) {
+      sourceCaptionEl.textContent = `Listening to ${targetApp.name}…`;
+    }
   } catch (err) {
     showToast('error', err instanceof Error ? err.message : String(err));
+  } finally {
+    startStopBtn.disabled = false;
   }
 });
 
-for (const btn of dirButtons) {
+const LANG_DISPLAY_NAMES: Record<SupportedLanguage, string> = {
+  en: 'English',
+  zh: 'Chinese',
+  id: 'Indonesian',
+  ja: 'Japanese',
+  vi: 'Vietnamese',
+};
+
+targetLangSelect.addEventListener('change', async () => {
+  const nextLang = targetLangSelect.value as SupportedLanguage;
+  targetLangSelect.disabled = true;
+  try {
+    const applied = await api.setTargetLanguage(nextLang);
+    if (state?.running) {
+      clearMovieSubtitles();
+      audioEngine.flushTranslated();
+      showToast('info', `Switched live to ${LANG_DISPLAY_NAMES[applied]}`);
+    }
+  } catch (err) {
+    showToast('error', err instanceof Error ? err.message : String(err));
+  } finally {
+    targetLangSelect.disabled = false;
+  }
+});
+
+for (const btn of soundModeButtons) {
   btn.addEventListener('click', async () => {
-    const dir = btn.dataset.dir as TranslationDirection;
-    try {
-      await api.setDirection(dir);
-    } catch (err) {
-      showToast('error', err instanceof Error ? err.message : String(err));
+    const mode = btn.dataset.sound;
+    if (mode === 'mute' || mode === 'bgm') {
+      await api.setSoundMode(mode, preferredBgmVolumePct / 100);
     }
   });
 }
 
-muteOriginalToggle.addEventListener('change', async () => {
-  await api.setOriginalMuted(muteOriginalToggle.checked);
-});
-
-removeVoiceToggle.addEventListener('change', async () => {
-  await api.setRemoveVoiceOnly(removeVoiceToggle.checked);
-});
-
-originalVolumeSlider.addEventListener('input', async () => {
-  const pct = Number(originalVolumeSlider.value);
-  originalVolumeLabel.textContent = `${pct}%`;
-  await api.setOriginalVolume(pct / 100);
-});
-
-duckPresetBtn.addEventListener('click', async () => {
-  const currentPct = Number(originalVolumeSlider.value);
-  if (currentPct >= 10 && currentPct <= 20) {
-    await api.setOriginalVolume(0);
-  } else {
-    await api.setOriginalVolume(0.15);
+bgmVolumeSlider.addEventListener('input', () => {
+  const pct = Math.max(10, Math.min(100, Number(bgmVolumeSlider.value)));
+  preferredBgmVolumePct = pct;
+  bgmVolumeLabel.textContent = `${pct}%`;
+  if (state?.playback.removeVoiceOnly) {
+    void api.setOriginalVolume(pct / 100);
   }
+});
+
+function syncCaptionsVisibility(): void {
+  const visible = captionsToggle.checked;
+  cinemaSubtitleOverlay.classList.toggle('hidden', !visible);
+  subtitlesPanel.classList.toggle('hidden', cinemaOpen || !visible);
+}
+
+captionsToggle.addEventListener('change', () => {
+  syncCaptionsVisibility();
+});
+
+videoRelayToggle.addEventListener('change', () => {
+  void toggleCinemaMode(videoRelayToggle.checked);
 });
 
 playVoiceToggle.addEventListener('change', async () => {
   await api.setPlayTranslatedVoice(playVoiceToggle.checked);
+});
+
+multiSpeakerToggle.addEventListener('change', async () => {
+  const enabled = await api.setMultiSpeakerVoices(multiSpeakerToggle.checked);
+  multiSpeakerToggle.checked = enabled;
+  if (state?.running) {
+    showToast('info', enabled ? 'Multi-speaker voices enabled.' : 'Single voice mode enabled.');
+  }
+});
+
+pinToggle.addEventListener('change', async () => {
+  const res = await api.togglePin();
+  pinToggle.checked = res.pinned;
 });
 
 settingsBtn.addEventListener('click', (e) => {
@@ -836,13 +1341,17 @@ settingsBtn.addEventListener('click', (e) => {
   closeDropdown();
   usagePopover.classList.add('hidden');
   settingsPopover.classList.toggle('hidden');
-  if (!settingsPopover.classList.contains('hidden')) {
-    apiKeyInput.focus();
-  }
+});
+
+ttsProviderSelect.addEventListener('change', () => {
+  cartesiaKeyRow.classList.toggle('hidden', ttsProviderSelect.value !== 'cartesia');
 });
 
 saveCredentialsBtn.addEventListener('click', async () => {
+  if (saveCredentialsBtn.disabled) return;
   const key = apiKeyInput.value.trim();
+  const ttsProvider = (ttsProviderSelect.value === 'cartesia' ? 'cartesia' : 'soniox') as TtsProvider;
+  const cartesiaKey = cartesiaKeyInput.value.trim();
 
   if (!key && !state?.hasApiKey) {
     showToast('warn', 'Enter your SONIOX_API_KEY first.');
@@ -850,219 +1359,33 @@ saveCredentialsBtn.addEventListener('click', async () => {
     return;
   }
 
-  const parsedSpeed = Number(ttsSpeedSelect.value) || 1.0;
-  const res = await api.setCredentials({
-    apiKey: key || undefined,
-    ttsSpeed: parsedSpeed,
-  });
-  apiKeyInput.value = '';
-  settingsPopover.classList.add('hidden');
-  showToast('info', `Saved settings (${res.providerLabel}).`);
-});
+  if (ttsProvider === 'cartesia' && !cartesiaKey && !state?.hasCartesiaKey) {
+    showToast('warn', 'Enter your CARTESIA_API_KEY to use Cartesia Sonic 3.');
+    cartesiaKeyInput.focus();
+    return;
+  }
 
-pinBtn.addEventListener('click', async () => {
-  const res = await api.togglePin();
-  pinBtn.classList.toggle('active', res.pinned);
+  const parsedSpeed = Number(ttsSpeedSelect.value) || 1.15;
+  saveCredentialsBtn.disabled = true;
+  try {
+    const res = await api.setCredentials({
+      apiKey: key || undefined,
+      ttsProvider,
+      cartesiaApiKey: cartesiaKey || undefined,
+      ttsSpeed: parsedSpeed,
+    });
+    apiKeyInput.value = '';
+    cartesiaKeyInput.value = '';
+    settingsPopover.classList.add('hidden');
+    showToast('info', `Saved settings (${res.providerLabel}).`);
+  } catch (err) {
+    showToast('error', err instanceof Error ? err.message : String(err));
+  } finally {
+    saveCredentialsBtn.disabled = false;
+  }
 });
 
 // MARK: - Inline Lip-Sync Delayed Video Engine (Cursor-Free macOS ScreenCaptureKit H.264 + Full Realtime Dynamic Sync)
-
-class LiveLipSyncMath {
-  private readonly audioTapOverheadMs = 25;
-  // Post-drawImage compositor/vsync + ScreenCaptureKit grab constant (~30ms; transit & decode are measured live!)
-  private readonly videoDisplayOverheadMs = 30;
-  private readonly defaultPlayoutWaitMs = 80;
-  // Tight deadband + smooth multi-gear slew locks Vis tightly within ±100ms without visible lurch
-  private readonly deadbandMs = 35;
-  private readonly minSlewMsPerSec = 45;
-  private readonly maxSlewMsPerSec = 140;
-  private readonly largeDriftMaxSlewMsPerSec = 240;
-
-  // Paired exact per-phrase end-to-end audio delay: (tap + THIS phrase's synthLatency + THIS phrase's prePushWait + hwOut)
-  private combinedAudioWindow: number[] = [];
-  private latencyWindow: number[] = [];
-  private smoothedAudioMsEma: number | null = null;
-  private fallbackTranslationLatencyMs = 2450;
-  private liveQueueMs = 0;
-  private lastPlayoutWaitMs = 80;
-  private audioOutputHwMs = 20;
-  private nativeOutputHwFloorMs = 15;
-  private outputDeviceLabel = '';
-  private videoTransitMsEma = 25;
-  private decodeMsEma = 12;
-  private visualBiasMsEma = 0;
-  private visualDelayMsEma: number | null = null;
-  private hasInitialLock = false;
-
-  resetForNewRun(): void {
-    this.hasInitialLock = false;
-    this.combinedAudioWindow = [];
-    this.latencyWindow = [];
-    this.smoothedAudioMsEma = null;
-    this.liveQueueMs = 0;
-    this.lastPlayoutWaitMs = 80;
-    this.visualBiasMsEma = 0;
-    this.visualDelayMsEma = null;
-  }
-
-  recordOutputRoute(info: {
-    outputHwLatencyMs: number;
-    outputTransport: string;
-    outputDeviceName: string;
-  }): void {
-    if (Number.isFinite(info.outputHwLatencyMs) && info.outputHwLatencyMs >= 0 && info.outputHwLatencyMs <= 600) {
-      this.nativeOutputHwFloorMs = info.outputHwLatencyMs;
-      this.audioOutputHwMs = Math.max(this.audioOutputHwMs, info.outputHwLatencyMs);
-      if (info.outputTransport !== 'bluetooth' && info.outputTransport !== 'airplay') {
-        this.audioOutputHwMs = info.outputHwLatencyMs;
-      }
-    }
-    this.outputDeviceLabel = info.outputDeviceName || '';
-  }
-
-  recordTranslationLatency(latencyMs: number): void {
-    if (!Number.isFinite(latencyMs) || latencyMs < 800 || latencyMs > 4500) return;
-    this.latencyWindow.push(latencyMs);
-    if (this.latencyWindow.length > 9) this.latencyWindow.shift();
-  }
-
-  recordAudioPlayoutQueue(
-    queueMs: number,
-    hwOutMs?: number,
-    prePushWaitMs?: number,
-    synthLatencyMs?: number
-  ): void {
-    if (Number.isFinite(queueMs) && queueMs >= 0 && queueMs <= 30_000) {
-      this.liveQueueMs = Math.round(queueMs);
-    }
-    if (typeof hwOutMs === 'number' && Number.isFinite(hwOutMs) && hwOutMs >= 0 && hwOutMs <= 600) {
-      const effectiveHw = Math.max(hwOutMs, this.nativeOutputHwFloorMs);
-      this.audioOutputHwMs = this.audioOutputHwMs * 0.8 + effectiveHw * 0.2;
-    }
-    if (typeof prePushWaitMs === 'number' && Number.isFinite(prePushWaitMs) && prePushWaitMs >= 0) {
-      const clampedWait = Math.max(80, Math.min(2500, Math.round(prePushWaitMs)));
-      this.lastPlayoutWaitMs = clampedWait;
-      // Pair THIS phrase's synthLatency with THIS phrase's prePushWait -> zero double-counting!
-      if (
-        typeof synthLatencyMs === 'number' &&
-        Number.isFinite(synthLatencyMs) &&
-        synthLatencyMs >= 800 &&
-        synthLatencyMs <= 4500
-      ) {
-        const pairedTotal =
-          this.audioTapOverheadMs + synthLatencyMs + clampedWait + Math.round(this.audioOutputHwMs);
-        if (pairedTotal >= 500 && pairedTotal <= 5000) {
-          this.combinedAudioWindow.push(pairedTotal);
-          if (this.combinedAudioWindow.length > 9) this.combinedAudioWindow.shift();
-          const med = this.medianOf(this.combinedAudioWindow, pairedTotal);
-          this.smoothedAudioMsEma =
-            this.smoothedAudioMsEma === null
-              ? med
-              : this.smoothedAudioMsEma * 0.35 + med * 0.65;
-        }
-      }
-    } else if (queueMs === 0) {
-      this.lastPlayoutWaitMs = 80;
-    }
-  }
-
-  recordVideoTransitMs(ms: number): void {
-    if (!Number.isFinite(ms) || ms < 0 || ms > 800) return;
-    this.videoTransitMsEma = this.videoTransitMsEma * 0.85 + ms * 0.15;
-  }
-
-  recordDecodeMs(ms: number): void {
-    if (!Number.isFinite(ms) || ms < 0 || ms > 500) return;
-    this.decodeMsEma = this.decodeMsEma * 0.8 + ms * 0.2;
-  }
-
-  recordVisualDelayMs(ms: number, poppedTargetDelayMs?: number): void {
-    if (!Number.isFinite(ms) || ms < 0 || ms > 6000) return;
-    this.visualDelayMsEma =
-      this.visualDelayMsEma === null ? ms : this.visualDelayMsEma * 0.75 + ms * 0.25;
-    if (typeof poppedTargetDelayMs === 'number' && Number.isFinite(poppedTargetDelayMs)) {
-      // Unmodeled rAF / decoder buffering bias independent of delay slewing -> zero overshoot!
-      const modeled = poppedTargetDelayMs + this.videoDisplayOverheadMs + this.decodeMsEma;
-      const residual = Math.max(-100, Math.min(200, ms - modeled));
-      this.visualBiasMsEma = this.visualBiasMsEma * 0.88 + residual * 0.12;
-    }
-  }
-
-  private medianOf(arr: number[], fallback: number): number {
-    if (arr.length === 0) return fallback;
-    const sorted = [...arr].sort((a, b) => a - b);
-    const mid = Math.floor(sorted.length / 2);
-    return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-  }
-
-  getMedianTranslationMs(): number {
-    return this.medianOf(this.latencyWindow, this.fallbackTranslationLatencyMs);
-  }
-
-  getBreakdown(currentQueueDelayMs?: number) {
-    const translationMs = Math.round(this.getMedianTranslationMs());
-    const hwOutMs = Math.round(this.audioOutputHwMs);
-    const fallbackTotalAudioMs =
-      this.audioTapOverheadMs + translationMs + this.defaultPlayoutWaitMs + hwOutMs;
-    const totalAudioMs = Math.round(
-      this.smoothedAudioMsEma ?? this.medianOf(this.combinedAudioWindow, fallbackTotalAudioMs)
-    );
-    const liveAudioDelayMs = totalAudioMs;
-    const liveQueueMs = this.liveQueueMs;
-    const livePlayoutWaitMs = Math.round(this.lastPlayoutWaitMs);
-    const transitMs = Math.round(this.videoTransitMsEma);
-    const decodeMs = Math.round(this.decodeMsEma);
-    // Note: transitMs is subtracted per-frame from effectiveCapturedAtMs in delayQueue,
-    // so targetQueueDelayMs subtracts display + decode + measured residual rAF/decoder bias (zero double-counting!)
-    const visualBiasMs = Math.round(this.visualBiasMsEma);
-    const totalVideoOverheadMs = this.videoDisplayOverheadMs + decodeMs + visualBiasMs;
-    const targetQueueDelayMs = Math.max(
-      0,
-      Math.min(4500, Math.round(totalAudioMs - totalVideoOverheadMs))
-    );
-    const liveVisualDelayMs =
-      this.visualDelayMsEma !== null
-        ? Math.round(this.visualDelayMsEma)
-        : Math.round((currentQueueDelayMs ?? targetQueueDelayMs) + totalVideoOverheadMs);
-    const avDeltaMs = liveAudioDelayMs - liveVisualDelayMs;
-    return {
-      translationMs,
-      playoutMs: Math.max(0, totalAudioMs - this.audioTapOverheadMs - translationMs - hwOutMs),
-      livePlayoutWaitMs,
-      liveQueueMs,
-      hwOutMs,
-      totalAudioMs,
-      liveAudioDelayMs,
-      liveVisualDelayMs,
-      avDeltaMs,
-      transitMs,
-      decodeMs,
-      totalVideoOverheadMs,
-      targetQueueDelayMs,
-      samples: this.combinedAudioWindow.length || this.latencyWindow.length,
-      outputDeviceLabel: this.outputDeviceLabel,
-    };
-  }
-
-  stepAutoDelay(currentDelayMs: number, dtMs: number, allowInitialSnap = true): number {
-    const target = this.getBreakdown(currentDelayMs).targetQueueDelayMs;
-    if (!this.hasInitialLock && (this.combinedAudioWindow.length >= 1 || this.latencyWindow.length >= 1)) {
-      this.hasInitialLock = true;
-      // Only snap instantaneously while still on the buffering overlay; once video is visible,
-      // always slew smoothly so the video never freezes or hard-jumps on the first phrase!
-      if (allowInitialSnap) {
-        return target;
-      }
-    }
-    const err = target - currentDelayMs;
-    const absErr = Math.abs(err);
-    if (absErr < this.deadbandMs) return currentDelayMs;
-    const slewCap = absErr > 350 ? this.largeDriftMaxSlewMsPerSec : this.maxSlewMsPerSec;
-    const slew = Math.min(slewCap, Math.max(this.minSlewMsPerSec, absErr * 0.65));
-    const maxStep = Math.max(1, (slew * Math.max(0, dtMs)) / 1000);
-    return absErr <= maxStep ? target : currentDelayMs + Math.sign(err) * maxStep;
-  }
-}
 
 interface QueuedEncodedPacket {
   chunk: EncodedVideoChunk;
@@ -1073,7 +1396,7 @@ interface QueuedEncodedPacket {
 class EncodedDelayQueue {
   private queue: QueuedEncodedPacket[] = [];
   private delayMs = 1550;
-  private readonly maxBufferMs = 6000;
+  private readonly maxBufferMs = 4800;
 
   getDelayMs(): number {
     return this.delayMs;
@@ -1092,7 +1415,7 @@ class EncodedDelayQueue {
       else this.queue.shift();
     }
   }
-  popDue(nowMs: number): QueuedEncodedPacket[] {
+  popDue(nowMs: number, maxPop = 4): QueuedEncodedPacket[] {
     if (this.queue.length === 0) return [];
     // Only skip ahead to a keyframe on large downward shifts (>350ms) so normal playback never lurches
     const oldestAge = nowMs - this.queue[0].capturedAtMs;
@@ -1105,7 +1428,13 @@ class EncodedDelayQueue {
       if (bestKeyIdx > 0) this.queue.splice(0, bestKeyIdx);
     }
     const due: QueuedEncodedPacket[] = [];
-    while (this.queue.length > 0 && nowMs - this.queue[0].capturedAtMs >= this.delayMs) {
+    // Pace drain to <= maxPop frames per rAF tick so downward delay shifts never burst-flood
+    // VideoDecoder and trigger decodeQueueSize >= 24 resets!
+    while (
+      due.length < maxPop &&
+      this.queue.length > 0 &&
+      nowMs - this.queue[0].capturedAtMs >= this.delayMs
+    ) {
       const item = this.queue.shift();
       if (item) due.push(item);
     }
@@ -1120,24 +1449,37 @@ class EncodedDelayQueue {
 const lipSyncMath = new LiveLipSyncMath();
 const delayQueue = new EncodedDelayQueue();
 let cinemaOpen = true;
-let autoSyncEnabled = true;
 let lastRunningState = false;
 let currentVideoSourceId: string | null = null;
 let nativeVideoActive = false;
-let nativeDecoderHasKeyFrame = false;
+let decoderNeedsKeyFrame = true;
 let lastNativeCodec = 'avc1.64002A';
 let webCodecsActiveCodec: 'h264' | 'vp8' = 'vp8';
 let webCodecsH264CodecString = 'avc1.640032';
 let configuringWebCodecs = false;
 
+interface DecodedVideoItem {
+  frame: VideoFrame;
+  capPerf: number;
+  poppedDelayMs: number;
+  presentAtPerf: number;
+}
+
 let activeVideoStream: MediaStream | null = null;
 let activeVideoReader: ReadableStreamDefaultReader<VideoFrame> | null = null;
 let videoEncoder: VideoEncoder | null = null;
 let videoDecoder: VideoDecoder | null = null;
-const decodedFrameQueue: VideoFrame[] = [];
-const MAX_DECODED_QUEUE = 3;
+const decodedFrameQueue: DecodedVideoItem[] = [];
+/** Decode 35ms ahead of target presentation time so decode jitter is 100% absorbed before vsync! */
+const DECODE_LEAD_MS = 35;
+/** Keep decoded GPU/RAM frame pool lean (4 frames covers ~66ms @ 60fps, saving ~65 MB VRAM/RAM vs 12) */
+const MAX_DECODED_QUEUE = 4;
 let renderRafId: number | null = null;
 let captureRunId = 0;
+/** Smooth lock between ScreenCaptureKit hardware PTS (ms) and performance.now() for jitter-free frame cadence */
+let nativePtsOffsetMs: number | null = null;
+let lastNativePtsMs = -1;
+let lastSmoothCapPerf = 0;
 
 let encodedWidth = 0;
 let encodedHeight = 0;
@@ -1146,6 +1488,7 @@ let renderedFrames = 0;
 let fpsWindowStart = performance.now();
 let lastTickMs = performance.now();
 let lastStatusUiUpdateMs = 0;
+let lastPillSeverity: 'synced' | 'warn' | 'lag' = 'synced';
 let currentFps = 0;
 let hasRenderedFirstFrame = false;
 
@@ -1153,106 +1496,168 @@ const encodeStartTimes = new Map<number, number>();
 const decodeStartTimes = new Map<number, number>();
 const frameCapturePerfTimes = new Map<number, { capPerf: number; poppedDelayMs: number }>();
 
+function evictOldestMapEntries<K, V>(map: Map<K, V>, maxSize: number): void {
+  while (map.size > maxSize) {
+    const oldest = map.keys().next();
+    if (oldest.done) break;
+    map.delete(oldest.value);
+  }
+}
+
 function isVideoRelayActive(): boolean {
   return nativeVideoActive || activeVideoStream !== null || renderRafId !== null;
 }
 
-audioEngine.setQueueDepthCallback((queueMs, hwOutMs, prePushWaitMs, synthLatencyMs) => {
+audioEngine.setQueueDepthCallback((info) => {
+  const { queueMs, hwOutMs, prePushWaitMs, synthLatencyMs, trimmedMs, primed } = info;
+  if (typeof primed === 'boolean') {
+    workletPrimed = primed;
+  }
   lipSyncMath.recordAudioPlayoutQueue(queueMs, hwOutMs, prePushWaitMs, synthLatencyMs);
-  if (hasRenderedFirstFrame) {
-    updateSyncStatusTooltip();
+
+  // Compensate scheduled subtitle timestamps whenever 5:1 pause trimming removes silence from the worklet!
+  if (typeof trimmedMs === 'number' && trimmedMs > 0) {
+    const nowPerf = performance.now();
+    lastScheduledSpokenEndPerf = Math.max(nowPerf, lastScheduledSpokenEndPerf - trimmedMs);
+    if (activeSpokenCue) {
+      activeSpokenCue.endAtPerf = Math.max(nowPerf, activeSpokenCue.endAtPerf - trimmedMs);
+    }
+    for (const cue of spokenCueQueue) {
+      cue.startAtPerf -= trimmedMs;
+      cue.endAtPerf -= trimmedMs;
+    }
+    tickSpokenSubtitleScheduler();
+  }
+
+  // Only snap active cue end when worklet is genuinely drained/unprimed (not mid-sentence network lull)
+  if (queueMs === 0 && !workletPrimed) {
+    const nowEnd = performance.now() + hwOutMs;
+    if (spokenCueQueue.length === 0) {
+      lastScheduledSpokenEndPerf = Math.min(lastScheduledSpokenEndPerf, nowEnd);
+      if (activeSpokenCue && activeSpokenCue.endAtPerf > nowEnd) {
+        activeSpokenCue.endAtPerf = nowEnd;
+        tickSpokenSubtitleScheduler();
+      }
+    } else if (spokenCueQueue[0].startAtPerf > nowEnd + 250) {
+      // Shift overdue queued cues forward if audio drained ahead of estimate
+      const shift = spokenCueQueue[0].startAtPerf - nowEnd;
+      for (const cue of spokenCueQueue) {
+        cue.startAtPerf -= shift;
+        cue.endAtPerf -= shift;
+      }
+      lastScheduledSpokenEndPerf = Math.max(nowEnd, lastScheduledSpokenEndPerf - shift);
+      tickSpokenSubtitleScheduler();
+    }
+  }
+
+  if (state?.running && (hasRenderedFirstFrame || !cinemaOpen)) {
+    const nowPerf = performance.now();
+    if (nowPerf - lastStatusUiUpdateMs >= 350) {
+      lastStatusUiUpdateMs = nowPerf;
+      updateSyncStatusTooltip();
+    }
   }
 });
 
-let lastRenderedDelaySliderVal = '';
-let lastRenderedDelayLabelText = '';
-
-function updateDelayUI(ms: number): void {
+function updateDelayTarget(ms: number): void {
   const clamped = Math.max(0, Math.min(4500, Math.round(ms)));
   delayQueue.setDelayMs(clamped);
   if (cinemaOpen && !hasRenderedFirstFrame) {
     const b = lipSyncMath.getBreakdown(clamped);
-    audioEngine.setBackgroundDelayMs(Math.max(25, b.liveVisualDelayMs - 25 - b.hwOutMs));
-  }
-  const sliderVal = String(Math.round(clamped / 50) * 50);
-  if (sliderVal !== lastRenderedDelaySliderVal) {
-    lastRenderedDelaySliderVal = sliderVal;
-    delaySlider.value = sliderVal;
-  }
-  const labelText = `${(clamped / 1000).toFixed(2)}s`;
-  if (labelText !== lastRenderedDelayLabelText) {
-    lastRenderedDelayLabelText = labelText;
-    delayLabel.textContent = labelText;
+    audioEngine.setBackgroundDelayMs(
+      Math.max(25, b.liveVisualDelayMs - 25 - audioEngine.getBgmHardwareOutputLatencyMs())
+    );
   }
 }
 
 function updateSyncStatusTooltip(): void {
+  if (!state?.running) {
+    lastPillSeverity = 'synced';
+    audPill.className = 'aud-pill hidden';
+    audValueEl.textContent = '';
+    audFpsEl.textContent = '';
+    return;
+  }
+
   const b = lipSyncMath.getBreakdown(delayQueue.getDelayMs());
-  const mode = autoSyncEnabled ? 'Auto' : 'Manual';
-  if (hasRenderedFirstFrame) {
-    syncStatusEl.textContent = `${mode} · ${currentFps}fps`;
+  const delayShortSec = (b.liveAudioDelayMs / 1000).toFixed(1);
+  const audSec = (b.liveAudioDelayMs / 1000).toFixed(2);
+  const hwTag = b.outputDeviceLabel ? ` (${b.outputDeviceLabel})` : '';
+  const backlogTag = b.liveQueueMs > 700 ? ` · ${b.liveQueueMs}ms live backlog` : '';
 
+  if (cinemaOpen && hasRenderedFirstFrame) {
     const visSec = (b.liveVisualDelayMs / 1000).toFixed(2);
-    const audSec = (b.liveAudioDelayMs / 1000).toFixed(2);
     const absDelta = Math.abs(b.avDeltaMs);
-    const sign = b.avDeltaMs > 0 ? '+' : '';
-    let offsetText: string;
-    let severity: 'synced' | 'warn' | 'lag';
-    if (absDelta <= 120) {
-      offsetText = `Δ ${sign}${b.avDeltaMs}ms`;
+    const sign = b.avDeltaMs >= 0 ? '+' : '';
+    // Hysteresis prevents header pill from flickering rapidly right around 125ms / 360ms boundaries
+    let severity: 'synced' | 'warn' | 'lag' = lastPillSeverity;
+    if (absDelta <= 125) {
       severity = 'synced';
-    } else if (b.avDeltaMs > 0) {
-      offsetText = `Aud +${b.avDeltaMs}ms behind`;
-      severity = absDelta <= 350 ? 'warn' : 'lag';
-    } else {
-      offsetText = `Aud ${absDelta}ms ahead`;
-      severity = absDelta <= 350 ? 'warn' : 'lag';
+    } else if (absDelta >= 360) {
+      severity = 'lag';
+    } else if (lastPillSeverity === 'synced' && absDelta > 165) {
+      severity = 'warn';
+    } else if (lastPillSeverity === 'lag' && absDelta <= 290) {
+      severity = 'warn';
     }
-    avDelayBadge.textContent = `Vis ${visSec}s · Aud ${audSec}s · ${offsetText}`;
-    avDelayBadge.className = `av-delay-badge ${severity}`;
-    if (cinemaOpen) {
-      audioEngine.setBackgroundDelayMs(Math.max(25, b.liveVisualDelayMs - 25 - b.hwOutMs));
-    }
-  }
-  const hwTag = b.outputDeviceLabel ? `hwOut ${b.outputDeviceLabel}` : 'hwOut';
-  const offsetDesc =
-    Math.abs(b.avDeltaMs) <= 20
-      ? 'in sync'
-      : b.avDeltaMs > 0
-        ? `audio ${b.avDeltaMs}ms behind visual`
-        : `audio ${Math.abs(b.avDeltaMs)}ms ahead of visual`;
-  const detail =
-    `Visual Delay: ${b.liveVisualDelayMs}ms (${Math.round(delayQueue.getDelayMs())}ms queue + ${b.decodeMs}ms dec + 30ms vsync; ${b.transitMs}ms transit comp.)\n` +
-    `Audio Delay: ${b.liveAudioDelayMs}ms (25ms tap + ${b.translationMs}ms STT+TTS [${b.samples}] + ${b.livePlayoutWaitMs}ms wait [liveQ ${b.liveQueueMs}ms] + ${b.hwOutMs}ms ${hwTag})\n` +
-    `Offset (Audio − Visual): ${b.avDeltaMs > 0 ? '+' : ''}${b.avDeltaMs}ms (${offsetDesc}) · Auto target: ${b.targetQueueDelayMs}ms`;
-  syncStatusEl.title = detail;
-  avDelayBadge.title = detail;
-  autoSyncBtn.title = detail;
-}
+    lastPillSeverity = severity;
 
-function setAutoSync(enabled: boolean): void {
-  autoSyncEnabled = enabled;
-  autoSyncBtn.classList.toggle('active', enabled);
-  if (enabled) {
-    updateDelayUI(lipSyncMath.getBreakdown().targetQueueDelayMs);
+    if (severity === 'synced') {
+      audValueEl.textContent = `Synced · ${delayShortSec}s`;
+    } else if (severity === 'warn') {
+      audValueEl.textContent = `Syncing · ${delayShortSec}s`;
+    } else {
+      const offSec = (absDelta / 1000).toFixed(1);
+      audValueEl.textContent =
+        b.avDeltaMs > 0 ? `Audio +${offSec}s late` : `Audio ${offSec}s early`;
+    }
+    audFpsEl.textContent = currentFps > 0 ? `· ${currentFps}fps` : '';
+    audPill.className = `aud-pill ${severity}`;
+
+    const offsetDesc =
+      absDelta <= 20
+        ? 'lip-sync locked'
+        : b.avDeltaMs > 0
+          ? `audio ${b.avDeltaMs}ms behind video`
+          : `audio ${absDelta}ms ahead of video`;
+    const biasTag = b.visualBiasMs !== 0 ? ` + ${b.visualBiasMs}ms bias` : '';
+    audPill.title =
+      `${audSec}s behind live · ${offsetDesc} · ${currentFps}fps\n` +
+      `Video delay: ${visSec}s (${Math.round(delayQueue.getDelayMs())}ms queue + 30ms display${biasTag}; ${b.decodeMs}ms decode pre-absorbed)\n` +
+      `Audio delay: ${audSec}s (25ms tap + ${b.translationMs}ms translate + ${b.playoutMs}ms buffer + ${b.hwOutMs}ms output${hwTag}${backlogTag})\n` +
+      `Sync offset: ${sign}${b.avDeltaMs}ms`;
+
+    audioEngine.setBackgroundDelayMs(
+      Math.max(25, b.liveVisualDelayMs - 25 - audioEngine.getBgmHardwareOutputLatencyMs())
+    );
+  } else if (!cinemaOpen) {
+    audValueEl.textContent = `${delayShortSec}s delay`;
+    audFpsEl.textContent = '';
+    audPill.className = 'aud-pill';
+    audPill.title =
+      `${audSec}s behind live\n` +
+      `25ms tap + ${b.translationMs}ms translate + ${b.playoutMs}ms buffer + ${b.hwOutMs}ms output${hwTag}${backlogTag}`;
   }
-  updateSyncStatusTooltip();
 }
 
 async function stopVideoCapture(showIdleMessage = false): Promise<void> {
   captureRunId++;
+  const wasNativeActive = nativeVideoActive;
   nativeVideoActive = false;
-  nativeDecoderHasKeyFrame = false;
+  decoderNeedsKeyFrame = true;
   currentVideoSourceId = null;
+  audioEngine.setVideoBufferingGate(false);
 
   if (renderRafId !== null) {
     cancelAnimationFrame(renderRafId);
     renderRafId = null;
   }
-  try {
-    await api.stopNativeVideo();
-  } catch {
-    // Ignore
+  if (wasNativeActive) {
+    try {
+      await api.stopNativeVideo();
+    } catch {
+      // Ignore
+    }
   }
   if (activeVideoReader) {
     try {
@@ -1284,7 +1689,7 @@ async function stopVideoCapture(showIdleMessage = false): Promise<void> {
   }
   while (decodedFrameQueue.length > 0) {
     try {
-      decodedFrameQueue.shift()?.close();
+      decodedFrameQueue.shift()?.frame.close();
     } catch {
       // Ignore
     }
@@ -1293,27 +1698,91 @@ async function stopVideoCapture(showIdleMessage = false): Promise<void> {
   encodeStartTimes.clear();
   decodeStartTimes.clear();
   frameCapturePerfTimes.clear();
+  nativePtsOffsetMs = null;
+  lastNativePtsMs = -1;
+  lastSmoothCapPerf = 0;
   encodedWidth = 0;
   encodedHeight = 0;
   frameCounter = 0;
   hasRenderedFirstFrame = false;
-  syncStatusEl.textContent = 'Idle';
-  syncStatusEl.classList.remove('live');
-  avDelayBadge.classList.add('hidden');
-  avDelayBadge.textContent = '';
+  if (!state?.running || cinemaOpen) {
+    audPill.className = 'aud-pill hidden';
+    audValueEl.textContent = '';
+    audFpsEl.textContent = '';
+  }
 
   if (videoCtx && videoCanvas.width > 0 && videoCanvas.height > 0) {
     videoCtx.clearRect(0, 0, videoCanvas.width, videoCanvas.height);
   }
 
   if (showIdleMessage) {
-    cinemaWindowTitleEl.textContent = selectedApp
-      ? `${selectedApp.name} — ready (stopped)`
-      : 'Select an app and click Start';
     stageOverlay.classList.remove('hidden');
     bufferBarWrap.classList.add('hidden');
-    overlayMessage.textContent =
-      'Click Start to begin live translation & cursor-free Lip-Sync video.';
+    overlayMessage.textContent = selectedApp
+      ? `Ready for ${selectedApp.name}. Click Start to begin live translation.`
+      : 'Play audio in any app, select it above, and click Start.';
+  }
+}
+
+function reconfigureVideoDecoder(forceRecreate = false): void {
+  decoderNeedsKeyFrame = true;
+  decodeStartTimes.clear();
+  frameCapturePerfTimes.clear();
+  while (decodedFrameQueue.length > 0) {
+    try {
+      decodedFrameQueue.shift()?.frame.close();
+    } catch {
+      // Ignore
+    }
+  }
+
+  if (forceRecreate || !videoDecoder || videoDecoder.state === 'closed') {
+    if (videoDecoder) {
+      try {
+        if (videoDecoder.state !== 'closed') videoDecoder.close();
+      } catch {
+        // Ignore
+      }
+    }
+    videoDecoder = createSharedVideoDecoder();
+  } else {
+    try {
+      videoDecoder.reset();
+    } catch {
+      try {
+        videoDecoder.close();
+      } catch {
+        // Ignore
+      }
+      videoDecoder = createSharedVideoDecoder();
+    }
+  }
+
+  if (nativeVideoActive) {
+    const codec = lastNativeCodec || 'avc1.42C032';
+    // FFmpeg SIMD (prefer-software) decodes Constrained Baseline 1080p60 @ 8Mbps in ~4ms with
+    // zero DPB reorder lag (VideoToolbox hardware buffers 4 frames = 160ms on VTCompressionSession SPS).
+    videoDecoder.configure({
+      codec,
+      hardwareAcceleration: 'prefer-software',
+      optimizeForLatency: true,
+      avc: { format: 'annexb' },
+    } as VideoDecoderConfig);
+  } else if (webCodecsActiveCodec === 'h264') {
+    videoDecoder.configure({
+      codec: webCodecsH264CodecString,
+      hardwareAcceleration: 'prefer-hardware',
+      optimizeForLatency: true,
+      avc: { format: 'annexb' },
+    } as VideoDecoderConfig);
+  } else if (encodedWidth > 0 && encodedHeight > 0) {
+    videoDecoder.configure({
+      codec: 'vp8',
+      codedWidth: encodedWidth,
+      codedHeight: encodedHeight,
+      hardwareAcceleration: 'no-preference',
+      optimizeForLatency: true,
+    });
   }
 }
 
@@ -1328,36 +1797,53 @@ function startRenderLoop(runId: number): void {
     const dtMs = now - lastTickMs;
     lastTickMs = now;
 
-    // Paced 1-frame-per-vsync presentation prevents rAF jitter from discarding real 60fps frames
+    // Exact hardware-PTS presentation pacing: draw a pre-decoded frame right at its target vsync
+    // (eliminates 120Hz double-draw / 30fps burst-then-freeze judder & absorbs decode jitter completely!)
     if (decodedFrameQueue.length > 0 && videoCtx) {
-      const frameToDraw = decodedFrameQueue.shift()!;
-      if (
-        videoCanvas.width !== frameToDraw.displayWidth ||
-        videoCanvas.height !== frameToDraw.displayHeight
-      ) {
-        videoCanvas.width = frameToDraw.displayWidth;
-        videoCanvas.height = frameToDraw.displayHeight;
+      let dueItem: DecodedVideoItem | null = null;
+      // 4ms lead tolerance snaps cleanly to the nearest 60Hz/120Hz vsync boundary
+      while (decodedFrameQueue.length > 0 && decodedFrameQueue[0].presentAtPerf <= now + 4) {
+        if (dueItem) {
+          try {
+            dueItem.frame.close();
+          } catch {
+            // Ignore
+          }
+        }
+        dueItem = decodedFrameQueue.shift()!;
       }
-      videoCtx.drawImage(frameToDraw, 0, 0, videoCanvas.width, videoCanvas.height);
-      frameToDraw.close();
-      if (!hasRenderedFirstFrame) {
-        hasRenderedFirstFrame = true;
-        stageOverlay.classList.add('hidden');
-        syncStatusEl.classList.add('live');
-        updateSyncStatusTooltip();
+
+      if (dueItem) {
+        const frameToDraw = dueItem.frame;
+        if (
+          videoCanvas.width !== frameToDraw.displayWidth ||
+          videoCanvas.height !== frameToDraw.displayHeight
+        ) {
+          videoCanvas.width = frameToDraw.displayWidth;
+          videoCanvas.height = frameToDraw.displayHeight;
+        }
+        videoCtx.drawImage(frameToDraw, 0, 0, videoCanvas.width, videoCanvas.height);
+        frameToDraw.close();
+        lipSyncMath.recordVisualDelayMs(now - dueItem.capPerf + 30, dueItem.poppedDelayMs, true);
+        if (!hasRenderedFirstFrame) {
+          hasRenderedFirstFrame = true;
+          stageOverlay.classList.add('hidden');
+          // Reveal BGM + translated audio smoothly on the exact Frame #0 vsync tick!
+          audioEngine.setVideoBufferingGate(false);
+          updateSyncStatusTooltip();
+        }
+        renderedFrames++;
       }
-      renderedFrames++;
     }
 
-    if (autoSyncEnabled) {
-      const nextDelay = lipSyncMath.stepAutoDelay(
-        delayQueue.getDelayMs(),
-        dtMs,
-        !hasRenderedFirstFrame
-      );
-      if (Math.abs(nextDelay - delayQueue.getDelayMs()) >= 1) {
-        updateDelayUI(nextDelay);
-      }
+    const nextDelay = lipSyncMath.stepAutoDelay(
+      delayQueue.getDelayMs(),
+      dtMs,
+      !hasRenderedFirstFrame,
+      true
+    );
+    if (Math.abs(nextDelay - delayQueue.getDelayMs()) >= 1) {
+      updateDelayTarget(nextDelay);
     }
 
     if (!hasRenderedFirstFrame) {
@@ -1368,56 +1854,40 @@ function startRenderLoop(runId: number): void {
       overlayMessage.textContent = `Buffering ${(delayQueue.getDelayMs() / 1000).toFixed(2)}s cursor-free lip-sync delay… (${pct}%)`;
     }
 
+    // Self-heal if VideoDecoder closed on a transient bitstream error
+    if (videoDecoder && videoDecoder.state === 'closed' && (nativeVideoActive || activeVideoStream)) {
+      reconfigureVideoDecoder(true);
+    }
+
     if (videoDecoder && videoDecoder.state === 'configured') {
       // Never let WebCodecs decodeQueueSize pile up and add hidden growing lag!
-      if (videoDecoder.decodeQueueSize >= 8) {
-        // Wait for hardware decoder to drain; if severely backed up, reset cleanly on next keyframe
-        if (videoDecoder.decodeQueueSize >= 14) {
-          videoDecoder.reset();
-          if (nativeVideoActive) {
-            const codec = lastNativeCodec || 'avc1.64002A';
-            videoDecoder.configure({
-              codec,
-              hardwareAcceleration: 'prefer-hardware',
-              optimizeForLatency: true,
-              avc: { format: 'annexb' },
-            } as VideoDecoderConfig);
-            nativeDecoderHasKeyFrame = false;
-          } else if (webCodecsActiveCodec === 'h264') {
-            videoDecoder.configure({
-              codec: webCodecsH264CodecString,
-              hardwareAcceleration: 'prefer-hardware',
-              optimizeForLatency: true,
-              avc: { format: 'annexb' },
-            } as VideoDecoderConfig);
-          } else {
-            videoDecoder.configure({
-              codec: 'vp8',
-              codedWidth: encodedWidth || undefined,
-              codedHeight: encodedHeight || undefined,
-              hardwareAcceleration: 'prefer-hardware',
-              optimizeForLatency: true,
-            });
-          }
+      if (videoDecoder.decodeQueueSize >= 12) {
+        if (videoDecoder.decodeQueueSize >= 24) {
+          reconfigureVideoDecoder(false);
         }
       } else {
-        const due = delayQueue.popDue(now);
+        // Pace drain by real decoder headroom (up to 12 frames/tick while decodeQueueSize < 12):
+        // prevents decoder flooding without falling behind when heavy CPU load drops rAF to 10-15fps!
+        const popBudget = Math.max(1, Math.min(12, 12 - videoDecoder.decodeQueueSize));
+        const due = delayQueue.popDue(now + DECODE_LEAD_MS, popBudget);
+        const currentTargetDelay = delayQueue.getDelayMs();
         for (const item of due) {
-          if (nativeVideoActive && !nativeDecoderHasKeyFrame) {
+          if (decoderNeedsKeyFrame) {
             if (!item.isKeyFrame) continue;
-            nativeDecoderHasKeyFrame = true;
+            decoderNeedsKeyFrame = false;
           }
           try {
             decodeStartTimes.set(item.chunk.timestamp, now);
             frameCapturePerfTimes.set(item.chunk.timestamp, {
               capPerf: item.capturedAtMs,
-              poppedDelayMs: delayQueue.getDelayMs(),
+              poppedDelayMs: currentTargetDelay,
             });
-            if (decodeStartTimes.size > 240) decodeStartTimes.clear();
-            if (frameCapturePerfTimes.size > 240) frameCapturePerfTimes.clear();
+            evictOldestMapEntries(decodeStartTimes, 480);
+            evictOldestMapEntries(frameCapturePerfTimes, 480);
             videoDecoder.decode(item.chunk);
           } catch {
-            nativeDecoderHasKeyFrame = false;
+            reconfigureVideoDecoder(true);
+            break;
           }
         }
       }
@@ -1429,7 +1899,7 @@ function startRenderLoop(runId: number): void {
       fpsWindowStart = now;
       lastStatusUiUpdateMs = now;
       updateSyncStatusTooltip();
-    } else if (hasRenderedFirstFrame && now - lastStatusUiUpdateMs >= 250) {
+    } else if (hasRenderedFirstFrame && now - lastStatusUiUpdateMs >= 400) {
       lastStatusUiUpdateMs = now;
       updateSyncStatusTooltip();
     }
@@ -1449,22 +1919,39 @@ function createSharedVideoDecoder(): VideoDecoder {
         lipSyncMath.recordDecodeMs(nowPerf - decodeStart);
       }
       const capInfo = frameCapturePerfTimes.get(decodedFrame.timestamp);
+      let capPerf = nowPerf;
+      let poppedDelayMs = delayQueue.getDelayMs();
       if (capInfo !== undefined) {
         frameCapturePerfTimes.delete(decodedFrame.timestamp);
-        lipSyncMath.recordVisualDelayMs(nowPerf - capInfo.capPerf + 30, capInfo.poppedDelayMs);
+        capPerf = capInfo.capPerf;
+        poppedDelayMs = capInfo.poppedDelayMs;
       }
-      decodedFrameQueue.push(decodedFrame);
+      const presentAtPerf = capInfo !== undefined ? capPerf + poppedDelayMs : nowPerf;
+      decodedFrameQueue.push({
+        frame: decodedFrame,
+        capPerf,
+        poppedDelayMs,
+        presentAtPerf,
+      });
       while (decodedFrameQueue.length > MAX_DECODED_QUEUE) {
         try {
-          decodedFrameQueue.shift()?.close();
+          decodedFrameQueue.shift()?.frame.close();
         } catch {
           // Ignore
         }
       }
     },
     error: (err) => {
-      console.error('[Sync] VideoDecoder error:', err);
-      nativeDecoderHasKeyFrame = false;
+      console.error('[Sync] VideoDecoder error (self-healing on next keyframe):', err);
+      decoderNeedsKeyFrame = true;
+      // Recreate immediately if still capturing so video never freezes permanently
+      if (state?.running && (nativeVideoActive || activeVideoStream)) {
+        queueMicrotask(() => {
+          if (state?.running && (nativeVideoActive || activeVideoStream)) {
+            reconfigureVideoDecoder(true);
+          }
+        });
+      }
     },
   });
 }
@@ -1490,21 +1977,28 @@ function extractAvcCodecFromAnnexB(data: Uint8Array): string | null {
   return null;
 }
 
-async function startNativeMacCursorFreeCapture(app: AppInfo): Promise<void> {
+async function startNativeMacCursorFreeCapture(
+  app: AppInfo,
+  preserveLipSync = false
+): Promise<void> {
   await stopVideoCapture(false);
-  lipSyncMath.resetForNewRun();
+  if (!preserveLipSync) {
+    lipSyncMath.resetForNewRun();
+    // Silence voice & BGM cleanly until Video Frame #0 renders so audio never leaks into "Buffering..."
+    audioEngine.setVideoBufferingGate(true);
+  }
+  updateDelayTarget(lipSyncMath.getBreakdown().targetQueueDelayMs);
   const runId = ++captureRunId;
 
   stageOverlay.classList.remove('hidden');
   bufferBarWrap.classList.remove('hidden');
   bufferBarFill.style.width = '0%';
-  overlayMessage.textContent = `Buffering ${(delayQueue.getDelayMs() / 1000).toFixed(2)}s cursor-free lip-sync delay…`;
-  syncStatusEl.textContent = 'Buffering…';
+  overlayMessage.textContent = `Buffering ${(delayQueue.getDelayMs() / 1000).toFixed(2)}s lip-sync delay…`;
 
   // Arm decoder & listener BEFORE startNativeVideo resolves so Keyframe #0 is NEVER dropped
   // (critical when starting capture on a paused/static window before playback begins!).
   nativeVideoActive = true;
-  nativeDecoderHasKeyFrame = false;
+  decoderNeedsKeyFrame = true;
   videoDecoder = createSharedVideoDecoder();
 
   try {
@@ -1512,13 +2006,17 @@ async function startNativeMacCursorFreeCapture(app: AppInfo): Promise<void> {
       pid: app.pid,
       windowId: app.windowIds?.[0],
     });
-    if (runId !== captureRunId || !state?.running) {
+    // If a newer capture run started while awaiting IPC, exit quietly without killing the newer run!
+    if (runId !== captureRunId) {
+      return;
+    }
+    if (!state?.running) {
       nativeVideoActive = false;
+      audioEngine.setVideoBufferingGate(false);
       await api.stopNativeVideo();
       return;
     }
 
-    cinemaWindowTitleEl.textContent = meta.windowTitle || app.name;
     encodedWidth = meta.width;
     encodedHeight = meta.height;
 
@@ -1526,9 +2024,9 @@ async function startNativeMacCursorFreeCapture(app: AppInfo): Promise<void> {
   } catch (err) {
     if (runId === captureRunId) {
       nativeVideoActive = false;
-      overlayMessage.textContent = `Cursor-free capture failed: ${err instanceof Error ? err.message : String(err)}.`;
+      audioEngine.setVideoBufferingGate(false);
+      overlayMessage.textContent = `Video capture failed: ${err instanceof Error ? err.message : String(err)}.`;
       bufferBarWrap.classList.add('hidden');
-      syncStatusEl.textContent = 'Error';
     }
   }
 }
@@ -1538,12 +2036,13 @@ api.onNativeVideoFrame((frame: NativeVideoFramePayload) => {
   if (frame.isKeyFrame && videoDecoder) {
     const codec = extractAvcCodecFromAnnexB(frame.data);
     if (videoDecoder.state === 'unconfigured') {
-      const resolvedCodec = codec ?? 'avc1.64002A';
+      const resolvedCodec = codec ?? 'avc1.42C032';
       lastNativeCodec = resolvedCodec;
       // Omit hardcoded codedWidth/codedHeight so Annex-B SPS seamlessly drives live resize/fullscreen!
+      // FFmpeg SIMD decodes Constrained Baseline 1080p60 @ 8Mbps in ~4ms with zero DPB reorder lag.
       videoDecoder.configure({
         codec: resolvedCodec,
-        hardwareAcceleration: 'prefer-hardware',
+        hardwareAcceleration: 'prefer-software',
         optimizeForLatency: true,
         avc: { format: 'annexb' },
       } as VideoDecoderConfig);
@@ -1566,7 +2065,32 @@ api.onNativeVideoFrame((frame: NativeVideoFramePayload) => {
   if (transitMs > 0) {
     lipSyncMath.recordVideoTransitMs(transitMs);
   }
-  delayQueue.push(chunk, arrivalNow - transitMs);
+  const rawCapPerf = arrivalNow - transitMs;
+  const ptsMs = frame.timestampUs / 1000;
+  let smoothCapPerf = rawCapPerf;
+  if (Number.isFinite(ptsMs) && ptsMs > 0) {
+    const measuredOffset = rawCapPerf - ptsMs;
+    if (
+      nativePtsOffsetMs === null ||
+      lastNativePtsMs < 0 ||
+      ptsMs < lastNativePtsMs ||
+      ptsMs - lastNativePtsMs > 500 ||
+      Math.abs(measuredOffset - nativePtsOffsetMs) > 250
+    ) {
+      nativePtsOffsetMs = measuredOffset;
+    } else {
+      // Smooth clock lock preserves exact sub-millisecond ScreenCaptureKit hardware frame spacing!
+      nativePtsOffsetMs = nativePtsOffsetMs * 0.98 + measuredOffset * 0.02;
+    }
+    lastNativePtsMs = ptsMs;
+    smoothCapPerf = ptsMs + nativePtsOffsetMs;
+  }
+  // Guarantee strictly monotonic presentation timestamps so clock-lock nudges never invert frame order
+  if (lastSmoothCapPerf > 0 && smoothCapPerf <= lastSmoothCapPerf) {
+    smoothCapPerf = lastSmoothCapPerf + 1;
+  }
+  lastSmoothCapPerf = smoothCapPerf;
+  delayQueue.push(chunk, smoothCapPerf);
 });
 
 async function configureVideoCodecs(width: number, height: number): Promise<void> {
@@ -1582,7 +2106,7 @@ async function configureVideoCodecs(width: number, height: number): Promise<void
     encodedHeight = h;
     while (decodedFrameQueue.length > 0) {
       try {
-        decodedFrameQueue.shift()?.close();
+        decodedFrameQueue.shift()?.frame.close();
       } catch {
         // Ignore
       }
@@ -1596,8 +2120,9 @@ async function configureVideoCodecs(width: number, height: number): Promise<void
     if (videoEncoder && videoEncoder.state !== 'closed') videoEncoder.close();
     if (videoDecoder && videoDecoder.state !== 'closed') videoDecoder.close();
 
-    // Cap at 1080p60 @ 12 Mbps for silky-smooth 60fps across all GPUs & IPC
-    const bitrate = 12_000_000;
+    const isLightTier = state?.hardwareTier === 'light';
+    const targetFps = isLightTier ? 30 : 60;
+    const h264Bitrate = isLightTier ? 4_000_000 : 8_000_000;
 
     // Prefer hardware H.264 (NVENC / QuickSync / AMF / VA-API) on Windows & Linux for minimal CPU usage
     let chosenH264: string | null = null;
@@ -1607,8 +2132,8 @@ async function configureVideoCodecs(width: number, height: number): Promise<void
           codec: candidate,
           width: w,
           height: h,
-          bitrate,
-          framerate: 60,
+          bitrate: h264Bitrate,
+          framerate: targetFps,
           hardwareAcceleration: 'prefer-hardware',
           latencyMode: 'realtime',
           avc: { format: 'annexb' },
@@ -1636,7 +2161,11 @@ async function configureVideoCodecs(width: number, height: number): Promise<void
         if (encStart !== undefined) encodeStartTimes.delete(chunk.timestamp);
         delayQueue.push(chunk, encStart ?? now);
       },
-      error: (err) => console.error('[Sync] VideoEncoder error:', err),
+      error: (err) => {
+        console.error('[Sync] VideoEncoder error (will reconfigure on next frame):', err);
+        encodedWidth = 0;
+        encodedHeight = 0;
+      },
     });
 
     if (chosenH264) {
@@ -1652,28 +2181,30 @@ async function configureVideoCodecs(width: number, height: number): Promise<void
         codec: chosenH264,
         width: w,
         height: h,
-        bitrate,
-        framerate: 60,
+        bitrate: h264Bitrate,
+        framerate: targetFps,
         hardwareAcceleration: 'prefer-hardware',
         latencyMode: 'realtime',
         avc: { format: 'annexb' },
       } as VideoEncoderConfig);
     } else {
+      // Software VP8 fallback on Windows/Linux without HW H.264: use lean 4 Mbps / no-preference
+      // so integrated/older GPUs never fail or peg CPU at 100%!
       webCodecsActiveCodec = 'vp8';
       videoDecoder.configure({
         codec: 'vp8',
         codedWidth: w,
         codedHeight: h,
-        hardwareAcceleration: 'prefer-hardware',
+        hardwareAcceleration: 'no-preference',
         optimizeForLatency: true,
       });
       videoEncoder.configure({
         codec: 'vp8',
         width: w,
         height: h,
-        bitrate,
-        framerate: 60,
-        hardwareAcceleration: 'prefer-hardware',
+        bitrate: 4_000_000,
+        framerate: 30,
+        hardwareAcceleration: 'no-preference',
         latencyMode: 'realtime',
       });
     }
@@ -1682,27 +2213,35 @@ async function configureVideoCodecs(width: number, height: number): Promise<void
   }
 }
 
-async function startVideoCaptureForWindow(sourceId: string): Promise<void> {
+async function startVideoCaptureForWindow(
+  sourceId: string,
+  preserveLipSync = false
+): Promise<void> {
   await stopVideoCapture(false);
   if (!sourceId) return;
+  if (!preserveLipSync) {
+    lipSyncMath.resetForNewRun();
+    audioEngine.setVideoBufferingGate(true);
+  }
+  updateDelayTarget(lipSyncMath.getBreakdown().targetQueueDelayMs);
 
   const runId = ++captureRunId;
   stageOverlay.classList.remove('hidden');
   bufferBarWrap.classList.remove('hidden');
   bufferBarFill.style.width = '0%';
   overlayMessage.textContent = `Buffering ${(delayQueue.getDelayMs() / 1000).toFixed(2)}s lip-sync delay…`;
-  syncStatusEl.textContent = 'Buffering…';
 
   try {
+    const isLightTier = state?.hardwareTier === 'light';
     const constraints = {
       audio: false,
       video: {
         mandatory: {
           chromeMediaSource: 'desktop',
           chromeMediaSourceId: sourceId,
-          maxWidth: 1920,
-          maxHeight: 1080,
-          maxFrameRate: 60,
+          maxWidth: isLightTier ? 1280 : 1920,
+          maxHeight: isLightTier ? 720 : 1080,
+          maxFrameRate: isLightTier ? 30 : 60,
         },
       },
     } as unknown as MediaStreamConstraints;
@@ -1739,10 +2278,18 @@ async function startVideoCaptureForWindow(sourceId: string): Promise<void> {
             frame.displayWidth || frame.codedWidth,
             frame.displayHeight || frame.codedHeight
           );
-          if (videoEncoder && videoEncoder.state === 'configured' && videoEncoder.encodeQueueSize < 12) {
+          if (videoEncoder && videoEncoder.state === 'configured' && videoEncoder.encodeQueueSize < 8) {
+            // If falling back to software VP8 on a 60fps desktop stream, drop alternate frames to ~30fps
+            // so laptops without HW H.264 encode stay smooth and cool.
+            if (webCodecsActiveCodec === 'vp8' && !isLightTier && frameCounter % 2 === 1) {
+              frameCounter++;
+              frame.close();
+              continue;
+            }
             encodeStartTimes.set(frame.timestamp, performance.now());
-            if (encodeStartTimes.size > 240) encodeStartTimes.clear();
-            const keyFrame = frameCounter % 30 === 0;
+            evictOldestMapEntries(encodeStartTimes, 240);
+            const keyInterval = isLightTier || webCodecsActiveCodec === 'vp8' ? 90 : 120;
+            const keyFrame = frameCounter % keyInterval === 0;
             frameCounter++;
             videoEncoder.encode(frame, { keyFrame });
           }
@@ -1754,14 +2301,14 @@ async function startVideoCaptureForWindow(sourceId: string): Promise<void> {
     })();
   } catch (err) {
     if (runId === captureRunId) {
+      audioEngine.setVideoBufferingGate(false);
       overlayMessage.textContent = `Capture failed: ${err instanceof Error ? err.message : String(err)}.`;
       bufferBarWrap.classList.add('hidden');
-      syncStatusEl.textContent = 'Error';
     }
   }
 }
 
-async function syncVideoToApp(app: AppInfo | null): Promise<void> {
+async function syncVideoToApp(app: AppInfo | null, preserveLipSync = false): Promise<void> {
   if (!cinemaOpen || !state?.running) return;
   if (!app) {
     await stopVideoCapture(true);
@@ -1770,7 +2317,7 @@ async function syncVideoToApp(app: AppInfo | null): Promise<void> {
 
   // On macOS, use native ScreenCaptureKit (`showsCursor = false`) + VideoToolbox H.264!
   if (state.platform === 'darwin') {
-    await startNativeMacCursorFreeCapture(app);
+    await startNativeMacCursorFreeCapture(app, preserveLipSync);
     return;
   }
 
@@ -1783,7 +2330,6 @@ async function syncVideoToApp(app: AppInfo | null): Promise<void> {
 
   if (!resolved) {
     currentVideoSourceId = null;
-    cinemaWindowTitleEl.textContent = `${app.name} (no visible window)`;
     await stopVideoCapture(false);
     stageOverlay.classList.remove('hidden');
     bufferBarWrap.classList.add('hidden');
@@ -1791,68 +2337,45 @@ async function syncVideoToApp(app: AppInfo | null): Promise<void> {
     return;
   }
 
-  cinemaWindowTitleEl.textContent = resolved.name;
   if (resolved.id === currentVideoSourceId && activeVideoStream) {
     return;
   }
   currentVideoSourceId = resolved.id;
-  await startVideoCaptureForWindow(resolved.id);
+  await startVideoCaptureForWindow(resolved.id, preserveLipSync);
 }
 
 async function toggleCinemaMode(open: boolean): Promise<void> {
   cinemaOpen = open;
-  mirrorBtn.classList.toggle('active', open);
+  videoRelayToggle.checked = open;
   cinemaPanel.classList.toggle('hidden', !open);
-  subtitlesPanel.classList.toggle('hidden', open);
+  syncCaptionsVisibility();
   await api.setSyncMode(open);
 
   if (open) {
     const b = lipSyncMath.getBreakdown();
-    updateDelayUI(b.targetQueueDelayMs);
-    audioEngine.setBackgroundDelayMs(Math.max(25, b.liveVisualDelayMs - 25 - b.hwOutMs));
-    setAutoSync(autoSyncEnabled);
+    updateDelayTarget(b.targetQueueDelayMs);
+    audioEngine.setBackgroundDelayMs(
+      Math.max(25, b.liveVisualDelayMs - 25 - audioEngine.getBgmHardwareOutputLatencyMs())
+    );
     if (state?.running && selectedApp) {
-      await syncVideoToApp(selectedApp);
+      // Preserve learned audio delay when toggling Cinema Mode ON mid-session!
+      await syncVideoToApp(selectedApp, true);
     } else {
       await stopVideoCapture(true);
     }
   } else {
     audioEngine.setBackgroundDelayMs(25);
     await stopVideoCapture(false);
+    updateSyncStatusTooltip();
   }
 }
 
-mirrorBtn.addEventListener('click', () => {
-  void toggleCinemaMode(!cinemaOpen);
-});
-
-delaySlider.addEventListener('input', () => {
-  setAutoSync(false);
-  updateDelayUI(Number(delaySlider.value));
-  updateSyncStatusTooltip();
-});
-
-delayMinusBtn.addEventListener('click', () => {
-  setAutoSync(false);
-  updateDelayUI(delayQueue.getDelayMs() - 100);
-  updateSyncStatusTooltip();
-});
-
-delayPlusBtn.addEventListener('click', () => {
-  setAutoSync(false);
-  updateDelayUI(delayQueue.getDelayMs() + 100);
-  updateSyncStatusTooltip();
-});
-
-autoSyncBtn.addEventListener('click', () => {
-  setAutoSync(!autoSyncEnabled);
-});
-
-captionsToggle.addEventListener('change', () => {
-  cinemaSubtitleOverlay.classList.toggle('hidden', !captionsToggle.checked);
-});
-
 window.addEventListener('beforeunload', () => {
+  clearMovieSubtitles();
+  if (idleAppPollTimer !== null) {
+    window.clearInterval(idleAppPollTimer);
+    idleAppPollTimer = null;
+  }
   void stopVideoCapture();
 });
 
@@ -1866,53 +2389,78 @@ api.onUsageChanged((usage) => {
   renderUsage(usage);
 });
 
-api.onTelemetry((telemetry) => {
-  if (state) {
-    updateTelemetryChip(state.providerLabel, telemetry, state.prewarmed);
-  }
-});
-
 api.onSubtitle((payload: SubtitlePayload) => {
   if (payload.latencyMs !== undefined) {
-    updateLatencyBadge(payload.latencyMs);
     lipSyncMath.recordTranslationLatency(payload.latencyMs);
     updateSyncStatusTooltip();
   }
 
-  if (payload.kind === 'source') {
-    if (payload.finalText) {
-      sourceTextBuffer = appendCaptionText(sourceTextBuffer, payload.finalText);
-    }
-    const display = trimCaptionWindow(sourceTextBuffer + (payload.interimText || ''));
-    sourceCaptionEl.textContent = display;
-    cinemaSourceCaptionEl.textContent = display;
-  } else {
-    if (payload.finalText) {
-      translatedTextBuffer = appendCaptionText(translatedTextBuffer, payload.finalText);
-    }
-    const display = trimCaptionWindow(translatedTextBuffer + (payload.interimText || ''));
-    translatedCaptionEl.textContent = display;
-    cinemaTranslatedCaptionEl.textContent = display;
+  const isSource = payload.kind === 'source';
+
+  // When translated voice is enabled, translated subtitles are locked directly to the spoken
+  // audio playout queue (via `audio:translated`) so text never appears early or disappears before audio plays!
+  // Exception: Cinema Mode same-target-language passthrough skips TTS, so allow those subtitles through
+  // delayed by `sourceCapturedAtMs` to match the speaker's real delayed voice!
+  const allowCinemaSameLangSub = cinemaOpen && payload.isSameTargetLang === true;
+  if (!isSource && state?.playback.playTranslatedVoice !== false && !allowCinemaSameLangSub) {
+    return;
   }
+
+  const track = isSource ? sourceCue : translatedCue;
+  const maxChars = isSource ? 64 : 84;
+
+  const incomingFinal = payload.finalText || '';
+  const incomingInterim = payload.interimText || '';
+
+  // Movie-subtitle cue replacement: as soon as new words begin after a finished sentence,
+  // discard the old finished sentence immediately so old text never lingers on screen!
+  if (track.sentenceDone && (incomingFinal.trim().length > 0 || incomingInterim.trim().length > 0)) {
+    track.finalBuf = '';
+    track.sentenceDone = false;
+  }
+
+  if (incomingFinal.length > 0) {
+    const combined = (track.finalBuf + incomingFinal).replace(/\s+/g, ' ');
+    const sentences = splitCompletedSentences(combined);
+    if (sentences.length > 1) {
+      // Keep only the newest sentence/fragment (drop all older finished sentences!)
+      track.finalBuf = sentences[sentences.length - 1];
+    } else {
+      track.finalBuf = combined;
+    }
+    // Page-flip cleanly if a long unpunctuated run-on sentence exceeds a 2-line movie cue
+    const effectiveMax = computeCueLimit(track.finalBuf, maxChars);
+    if (track.finalBuf.trim().length > effectiveMax) {
+      track.finalBuf = trimAtCleanBoundary(track.finalBuf.trim(), Math.round(effectiveMax * 0.72));
+    }
+    track.sentenceDone = SENTENCE_END_TAIL_RE.test(track.finalBuf.trim());
+  }
+
+  const displayRaw = (track.finalBuf + incomingInterim).replace(/\s+/g, ' ').trim();
+  const cueText = formatActiveCue(displayRaw, maxChars);
+  pushCinemaSubtitle(payload.kind, cueText, payload.sourceCapturedAtMs);
 });
 
 api.onTranslatedAudio((payload: TranslatedAudioPayload) => {
   let alignPadMs: number | undefined;
   if (payload.latencyMs !== undefined) {
-    updateLatencyBadge(payload.latencyMs);
     lipSyncMath.recordTranslationLatency(payload.latencyMs);
     const b = lipSyncMath.getBreakdown(delayQueue.getDelayMs());
-    // If a short phrase arrives earlier than live Cinema video while playout queue is nearly empty,
-    // pad the difference so the voice aligns right with the delayed speaker's lips on screen!
-    if (cinemaOpen && hasRenderedFirstFrame && payload.latencyMs >= 800) {
+    // If a startup or short phrase arrives earlier than Cinema video while playout queue is nearly empty,
+    // pad the difference (<= 550ms) so the voice aligns with lips without inserting jarring pauses under CPU jitter.
+    if (cinemaOpen && payload.latencyMs >= 600 && b.liveQueueMs < 120) {
+      const targetVisMs = hasRenderedFirstFrame
+        ? b.liveVisualDelayMs
+        : delayQueue.getDelayMs() + 30;
       const estPhraseAudMs = 25 + payload.latencyMs + Math.max(80, b.liveQueueMs) + b.hwOutMs;
-      const earlyByMs = b.liveVisualDelayMs - estPhraseAudMs;
+      const earlyByMs = targetVisMs - estPhraseAudMs;
       if (earlyByMs > 30) {
-        alignPadMs = Math.min(450, Math.round(earlyByMs));
+        alignPadMs = Math.min(550, Math.round(earlyByMs));
       }
     }
     updateSyncStatusTooltip();
   }
+  scheduleSpokenSubtitleForAudio(payload, alignPadMs);
   audioEngine.playTranslatedPcm24k(payload.pcm24k, payload.latencyMs, alignPadMs);
 });
 
@@ -1921,46 +2469,102 @@ api.onOutputRoute((info) => {
   updateSyncStatusTooltip();
 });
 
-api.onDuckingAudio((payload: DuckingAudioPayload) => {
-  audioEngine.playDuckingPcmFloat32(payload);
+api.onBgmAudio((payload: BgmAudioPayload) => {
+  audioEngine.playBgmPcmFloat32(payload);
+});
+
+api.onRawAudio((payload: RawPassthroughAudioPayload) => {
+  if (cinemaOpen && state?.running) {
+    audioEngine.playRawPcmForPassthrough(payload);
+  }
+});
+
+api.onRawPassWindow((payload: RawPassWindowPayload) => {
+  if (cinemaOpen && state?.running) {
+    audioEngine.addRawPassWindow(payload);
+  }
 });
 
 api.onInterrupted(() => {
   audioEngine.flushTranslated();
+  resetSpokenSubtitles();
+  resetCueTrack(translatedCue, cinemaTranslatedCaptionEl, translatedCaptionEl);
 });
 
 api.onAudioLevel((rms: number) => {
-  const pct = Math.min(100, Math.round(Math.pow(rms * 4.2, 0.7) * 100));
-  audioMeterFill.style.width = `${pct}%`;
+  const level = Math.max(0, Math.min(1, Math.pow(rms * 4.2, 0.7)));
+  audioMeterFill.style.transform = `scaleX(${level.toFixed(3)})`;
 });
 
 api.onToast((toast) => {
   showToast(toast.level, toast.text);
 });
 
-function trimCaptionWindow(text: string): string {
-  const clean = text.trim();
-  if (clean.length > 180) {
-    return '…' + clean.slice(clean.length - 179);
-  }
-  return clean;
+const SENTENCE_END_TAIL_RE = /[.!?。！？]["'”’»）)]*$/;
+
+function splitCompletedSentences(text: string): string[] {
+  return text
+    .split(/(?<=[。！？])|(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
-function appendCaptionText(existing: string, incoming: string): string {
-  return trimCaptionWindow(existing + incoming);
+function computeCueLimit(text: string, latinMaxChars: number): number {
+  const cjkCount = (text.match(/[\u3040-\u30ff\u3400-\u9fff]/g) || []).length;
+  return cjkCount > text.length * 0.3 ? Math.round(latinMaxChars * 0.48) : latinMaxChars;
+}
+
+/**
+ * Formats ONLY the active movie subtitle cue (never stacks older finished sentences):
+ * - Drops previous completed sentences as soon as a new sentence begins.
+ * - Page-flips cleanly on clause/word boundaries if a single run-on sentence exceeds 2 lines.
+ */
+function formatActiveCue(text: string, latinMaxChars: number): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+
+  const sentences = splitCompletedSentences(clean);
+  const current = sentences.length > 0 ? sentences[sentences.length - 1] : clean;
+  const maxChars = computeCueLimit(current, latinMaxChars);
+  if (current.length <= maxChars) return current;
+  return trimAtCleanBoundary(current, maxChars);
+}
+
+function trimAtCleanBoundary(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const tail = text.slice(text.length - maxChars);
+
+  // Prefer clause boundary (comma / semicolon) near the start of the window
+  const clauseMatch = tail.match(/^[^,，、;；]{1,24}[,，、;；]\s*(.+)$/);
+  if (clauseMatch && clauseMatch[1].length >= Math.round(maxChars * 0.45)) {
+    return clauseMatch[1].trim();
+  }
+
+  // Otherwise start cleanly on the next whole word (no mid-word chop)
+  const firstSpace = tail.indexOf(' ');
+  if (firstSpace > 0 && firstSpace < Math.round(maxChars * 0.35)) {
+    return tail.slice(firstSpace + 1).trim();
+  }
+  return tail.trim();
 }
 
 // MARK: - Bootstrap
 
 async function init(): Promise<void> {
-  updateDelayUI(lipSyncMath.getBreakdown().targetQueueDelayMs);
-  setAutoSync(true);
+  updateDelayTarget(lipSyncMath.getBreakdown().targetQueueDelayMs);
   const snapshot = await api.getState();
   renderState(snapshot);
   renderUsage(await api.getUsageSnapshot());
   await refreshApps();
   // Do NOT start video relay until the user clicks Start!
   await stopVideoCapture(true);
+
+  // Lightly auto-detect newly playing audio apps while idle so the user never needs a Refresh button
+  idleAppPollTimer = window.setInterval(() => {
+    if (!state?.running && !dropdownOpen && !selectedApp) {
+      void refreshApps();
+    }
+  }, 2500);
 }
 
 void init();

@@ -14,5 +14,5 @@
     "sourceMap": true
   },
   "include": ["src/**/*.ts"],
-  "exclude": ["node_modules", "dist", "tests", "src/ui/renderer.ts"]
+  "exclude": ["node_modules", "dist", "tests", "src/ui/renderer.ts", "src/ui/lipSyncMath.ts"]
 }
