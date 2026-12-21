@@ -1,7 +1,7 @@
-import { TranslationDirection } from '../config/constants';
+import { SupportedLanguage, TtsProvider } from '../config/constants';
 
-export type SonioxLanguageCode = 'zh' | 'en';
-export type SingleDirection = 'zh-to-en' | 'en-to-zh';
+export type SonioxLanguageCode = SupportedLanguage;
+export type SingleDirection = string;
 
 export type ConnectionState =
   | 'disconnected'
@@ -13,12 +13,22 @@ export type ConnectionState =
 
 export interface SonioxEndpointConfig {
   apiKey: string;
-  /** Soniox tts-rt-v2 speaking speed multiplier (0.7..1.3, default 1.0) */
+  /** Active TTS engine: 'soniox' (tts-rt-v2) or 'cartesia' (sonic-3) */
+  ttsProvider?: TtsProvider;
+  /** Optional Cartesia API key when ttsProvider === 'cartesia' */
+  cartesiaApiKey?: string;
+  /** Optional Cartesia multilingual voice UUID (defaults to Jacqueline) */
+  cartesiaVoiceId?: string;
+  /** Speaking speed multiplier (0.7..1.3, default 1.15) */
   ttsSpeed?: number;
+  /** Detect different speakers via Soniox diarization and assign pitch-matched distinct voices (default true) */
+  multiSpeakerVoices?: boolean;
   sttModel?: string;
   ttsModel?: string;
+  cartesiaModel?: string;
   sttWsUrl?: string;
   ttsWsUrl?: string;
+  cartesiaWsUrl?: string;
 }
 
 export interface HandshakeTelemetry {
@@ -36,16 +46,10 @@ export interface HandshakeTelemetry {
   perMessageDeflate: false;
 }
 
-export type SonioxTranslationConfig =
-  | {
-      type: 'one_way';
-      target_language: SonioxLanguageCode;
-    }
-  | {
-      type: 'two_way';
-      language_a: SonioxLanguageCode;
-      language_b: SonioxLanguageCode;
-    };
+export interface SonioxTranslationConfig {
+  type: 'one_way';
+  target_language: SonioxLanguageCode;
+}
 
 export interface SonioxSttConfigMessage {
   model: string;
@@ -53,6 +57,7 @@ export interface SonioxSttConfigMessage {
   sample_rate: number;
   num_channels: number;
   enable_endpoint_detection: boolean;
+  enable_speaker_diarization?: boolean;
   max_endpoint_delay_ms: number;
   endpoint_latency_adjustment_level: number;
   translation: SonioxTranslationConfig;
@@ -64,6 +69,7 @@ export interface SonioxSttToken {
   translation_status?: 'original' | 'translation' | 'none' | string;
   language?: string;
   source_language?: string;
+  speaker?: string;
   start_ms?: number;
   end_ms?: number;
   confidence?: number;
@@ -79,12 +85,28 @@ export interface SonioxSttResponseMessage {
   error_type?: string;
 }
 
+export interface SpeakerSegmentEvent {
+  speaker: string;
+  startMs: number;
+  endMs: number;
+}
+
 export interface TranslatedFinalChunkEvent {
   text: string;
   targetLanguage: SonioxLanguageCode;
   direction: SingleDirection;
+  /** Diarized speaker ID (e.g. "1", "2") when speaker diarization is enabled */
+  speaker?: string;
   /** Earliest source-audio stream timestamp (ms) of the original tokens finalized with this chunk */
   sourceStartMs?: number;
+  /** True when emitted via same-target-language passthrough (`translation_status === "none"`) */
+  isSameTargetLang?: boolean;
+}
+
+export interface SameLangWindowEvent {
+  startMs?: number;
+  endMs?: number;
+  isFinal: boolean;
 }
 
 export interface TranslatedAudioEvent {
@@ -93,6 +115,8 @@ export interface TranslatedAudioEvent {
   streamId?: string;
   /** True only for the first PCM chunk emitted for a TTS phrase/stream (false on continuation chunks) */
   isFirstChunk?: boolean;
+  /** Spoken sentence/clause text for this stream (attached on chunk 1 for audio-locked subtitles) */
+  text?: string;
   latencyMs?: number;
 }
 
@@ -105,13 +129,19 @@ export interface TranscriptEvent {
   text: string;
   direction: SingleDirection;
   isFinal: boolean;
+  /** Diarized speaker ID when speaker diarization is enabled */
+  speaker?: string;
   /** Exact audio stream timestamp (ms) of the earliest original token in this event */
   firstTokenStartMs?: number;
+  /** Estimated wall-clock epoch (ms) when those source words were spoken (for delayed Cinema subtitle sync) */
+  sourceCapturedAtMs?: number;
+  /** True when emitted from same-target-language passthrough (`translation_status === "none"`) */
+  isSameTargetLang?: boolean;
   latencyMs?: number;
 }
 
 export interface PoolStatusEvent {
-  mode: TranslationDirection;
+  targetLanguage: SupportedLanguage;
   state: ConnectionState;
   sttConnected: boolean;
   ttsConnected: boolean;

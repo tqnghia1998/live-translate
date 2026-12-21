@@ -89,21 +89,23 @@ describe('SonioxTtsClient (pipelined tts-rt-v2 WebSocket)', () => {
       text_end: true,
     });
 
-    // Update speed live and send a Chinese clause
+    // Update speed live and send clauses in ZH, ID, JA, VI -> verify official Soniox voices
     client.setSpeed(1.15);
     client.sendTextChunk('你好世界。', 'zh');
-    expect(ws.sent).toHaveLength(4);
+    client.sendTextChunk('Halo selamat datang!', 'id');
+    client.sendTextChunk('こんにちは。', 'ja');
+    client.sendTextChunk('Xin chào bạn!', 'vi');
+    expect(ws.sent).toHaveLength(10);
+
     const startZh = JSON.parse(ws.sent[2] as string);
-    const textZh = JSON.parse(ws.sent[3] as string);
-    expect(startZh.voice).toBe('Meilin');
-    expect(startZh.language).toBe('zh');
-    expect(startZh.speed).toBe(1.15);
-    expect(startZh.stream_id).toBe('tts-2');
-    expect(textZh).toEqual({
-      stream_id: 'tts-2',
-      text: '你好世界。',
-      text_end: true,
-    });
+    const startId = JSON.parse(ws.sent[4] as string);
+    const startJa = JSON.parse(ws.sent[6] as string);
+    const startVi = JSON.parse(ws.sent[8] as string);
+
+    expect(startZh).toMatchObject({ voice: 'Meilin', language: 'zh', speed: 1.15, stream_id: 'tts-2' });
+    expect(startId).toMatchObject({ voice: 'Sari', language: 'id', speed: 1.15, stream_id: 'tts-3' });
+    expect(startJa).toMatchObject({ voice: 'Rina', language: 'ja', speed: 1.15, stream_id: 'tts-4' });
+    expect(startVi).toMatchObject({ voice: 'Huong', language: 'vi', speed: 1.15, stream_id: 'tts-5' });
 
     client.close();
     expect(ws.closed).toBe(true);
@@ -232,8 +234,10 @@ describe('SonioxTtsClient (pipelined tts-rt-v2 WebSocket)', () => {
 
       const timeouts: string[] = [];
       const errors: Error[] = [];
+      const closes: Array<{ manual: boolean }> = [];
       client.on('idleTimeout', (msg: string) => timeouts.push(msg));
       client.on('error', (err: Error) => errors.push(err));
+      client.on('close', (info: { manual: boolean }) => closes.push(info));
 
       ws.receiveJson({
         error_code: 408,
@@ -243,6 +247,8 @@ describe('SonioxTtsClient (pipelined tts-rt-v2 WebSocket)', () => {
 
       expect(timeouts).toHaveLength(1);
       expect(errors).toHaveLength(0);
+      // 408 must close with manual:false so pipeline automatically reconnects TTS (never permanently bricked!)
+      expect(closes).toEqual([expect.objectContaining({ manual: false })]);
 
       client.close();
     } finally {

@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import WebSocket, { ClientOptions } from 'ws';
-import { AUDIO_CONFIG, SONIOX_CONFIG } from '../config/constants';
+import { AUDIO_CONFIG, LANGUAGE_VOICES, normalizeLanguageCode, SONIOX_CONFIG } from '../config/constants';
 import { SmartPhraseBuffer } from './phraseBuffer';
 import type { WebSocketFactory, WebSocketLike } from './sttClient';
 import { SingleDirection, SonioxLanguageCode, TranslatedAudioEvent } from './types';
@@ -13,9 +13,8 @@ const LEAD_FADE_SAMPLES = 96; // 4ms anti-click fade-in
 const TRAIL_KEEP_SAMPLES = 480; // 20ms natural trailing breath
 const TRAIL_FADE_SAMPLES = 144; // 6ms anti-click fade-out
 
-function trimLeadingSilencePcm16(pcm: Buffer): { out: Buffer | null; voiceStarted: boolean } {
+export function trimLeadingSilencePcm16(pcm: Buffer): { out: Buffer | null; voiceStarted: boolean } {
   const n = Math.floor(pcm.length / 2);
-  if (n < MIN_TRIM_SAMPLES) return { out: pcm, voiceStarted: true };
   let firstSound = -1;
   for (let i = 0; i < n; i++) {
     if (Math.abs(pcm.readInt16LE(i * 2)) > SILENCE_THRESHOLD_INT16) {
@@ -24,6 +23,7 @@ function trimLeadingSilencePcm16(pcm: Buffer): { out: Buffer | null; voiceStarte
     }
   }
   if (firstSound < 0) return { out: null, voiceStarted: false };
+  if (n < MIN_TRIM_SAMPLES) return { out: pcm, voiceStarted: true };
   const start = Math.max(0, firstSound - LEAD_KEEP_SAMPLES);
   if (start === 0) return { out: pcm, voiceStarted: true };
   const trimmed = Buffer.from(pcm.subarray(start * 2));
@@ -35,7 +35,7 @@ function trimLeadingSilencePcm16(pcm: Buffer): { out: Buffer | null; voiceStarte
   return { out: trimmed, voiceStarted: true };
 }
 
-function trimTrailingSilencePcm16(pcm: Buffer): Buffer | null {
+export function trimTrailingSilencePcm16(pcm: Buffer): Buffer | null {
   const n = Math.floor(pcm.length / 2);
   if (n < MIN_TRIM_SAMPLES) return pcm;
   let lastSound = -1;
@@ -68,9 +68,10 @@ export interface SonioxTtsClientOptions {
   model?: string;
   /** Override WebSocket URL */
   wsUrl?: string;
-  /** Override EN/ZH voice names */
-  enVoice?: string;
-  zhVoice?: string;
+  /** Override per-language voice names (defaults to LANGUAGE_VOICES) */
+  voices?: Partial<Record<SonioxLanguageCode, string>>;
+  /** Optional dynamic per-speaker voice name resolver (for multi-speaker dubbing) */
+  voiceResolver?: (speakerId: string, language: SonioxLanguageCode) => string | undefined;
   /** Override phrase debounce ms (default 220ms) */
   debounceMs?: number;
   /** Override keepalive interval ms (default 10s) */
@@ -82,7 +83,9 @@ export interface SonioxTtsClientOptions {
 interface ActiveTtsStream {
   streamId: string;
   direction: SingleDirection;
+  text: string;
   onsetWallMs?: number;
+  firstAudioReceivedWallMs?: number;
   bufferedChunks: Buffer[];
   ended: boolean;
   voiceStarted: boolean;
@@ -113,8 +116,11 @@ export class SonioxTtsClient extends EventEmitter {
   private readonly initialLanguage: SonioxLanguageCode;
   private readonly model: string;
   private readonly wsUrl: string;
-  private readonly enVoice: string;
-  private readonly zhVoice: string;
+  private readonly voices: Record<SonioxLanguageCode, string>;
+  private readonly voiceResolver?: (
+    speakerId: string,
+    language: SonioxLanguageCode
+  ) => string | undefined;
   private readonly keepaliveIntervalMs: number;
   private readonly wsFactory: WebSocketFactory;
   private readonly phraseBuffer: SmartPhraseBuffer;
@@ -123,6 +129,7 @@ export class SonioxTtsClient extends EventEmitter {
   private ws: WebSocketLike | null = null;
   private ready = false;
   private closedManually = false;
+  private cancelPendingConnect: (() => void) | null = null;
   private lastActivityAt = 0;
   private keepaliveTimer: NodeJS.Timeout | null = null;
   private streamSeq = 0;
@@ -136,20 +143,23 @@ export class SonioxTtsClient extends EventEmitter {
     this.speed = this.clampSpeed(options.speed);
     this.model = options.model || SONIOX_CONFIG.TTS_MODEL;
     this.wsUrl = options.wsUrl || SONIOX_CONFIG.TTS_WS_URL;
-    this.enVoice = options.enVoice || SONIOX_CONFIG.TTS_VOICE_EN;
-    this.zhVoice = options.zhVoice || SONIOX_CONFIG.TTS_VOICE_ZH;
+    this.voices = { ...LANGUAGE_VOICES, ...options.voices };
+    this.voiceResolver = options.voiceResolver;
     this.keepaliveIntervalMs = options.keepaliveIntervalMs ?? SONIOX_CONFIG.KEEPALIVE_INTERVAL_MS;
     this.wsFactory = options.wsFactory ?? ((url, opts) => new WebSocket(url, opts));
 
+    // Quality-first full-sentence / grammatical-clause buffering:
+    // keeps short phrases ("Oh,", "In my opinion,") intact while splitting long run-on sentences
+    // cleanly at full clauses (>= 4 words) so prosody is natural and lip-sync stays tight.
     this.phraseBuffer = new SmartPhraseBuffer({
-      maxWords: 5,
-      maxCjkChars: 18,
-      minClauseWords: 3,
-      minClauseCjkChars: 6,
-      debounceMs: options.debounceMs ?? 160,
-      onFlush: (phrase, lang, onsetWallMs) => {
-        const targetLang: SonioxLanguageCode = lang === 'zh' ? 'zh' : 'en';
-        this.dispatchPhrase(phrase, targetLang, onsetWallMs);
+      maxWords: 8,
+      maxCjkChars: 24,
+      minClauseWords: 4,
+      minClauseCjkChars: 10,
+      debounceMs: options.debounceMs ?? 220,
+      onFlush: (phrase, lang, onsetWallMs, speaker) => {
+        const targetLang = normalizeLanguageCode(lang, this.initialLanguage);
+        this.dispatchPhrase(phrase, targetLang, onsetWallMs, speaker);
       },
     });
   }
@@ -158,9 +168,9 @@ export class SonioxTtsClient extends EventEmitter {
     return this.ready && !this.closedManually && this.ws?.readyState === WS_OPEN;
   }
 
-  async connect(): Promise<{ handshakeMs: number; tcpNoDelayApplied: boolean }> {
+  async connect(timeoutMs = 12_000): Promise<{ handshakeMs: number; tcpNoDelayApplied: boolean }> {
     this.closedManually = false;
-    this.cleanupSocket();
+    this.cleanupSocket(true);
 
     const startMs = performance.now();
     const wsOptions: ClientOptions = {
@@ -168,7 +178,7 @@ export class SonioxTtsClient extends EventEmitter {
         Authorization: `Bearer ${this.apiKey}`,
       },
       perMessageDeflate: false,
-      handshakeTimeout: 15000,
+      handshakeTimeout: timeoutMs,
     };
 
     return new Promise((resolve, reject) => {
@@ -176,11 +186,41 @@ export class SonioxTtsClient extends EventEmitter {
       const ws = this.wsFactory(this.wsUrl, wsOptions);
       this.ws = ws;
 
+      const connectTimer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          this.cancelPendingConnect = null;
+          this.cleanupSocket(true);
+          reject(new Error(`Timed out connecting to Soniox TTS WebSocket (${this.wsUrl})`));
+        }
+      }, timeoutMs);
+
+      this.cancelPendingConnect = () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(connectTimer);
+          this.cancelPendingConnect = null;
+          reject(new Error('Soniox TTS WebSocket closed during setup.'));
+        }
+      };
+
       ws.on('open', () => {
-        if (this.closedManually) {
-          ws.close();
+        if (this.ws !== ws || this.closedManually) {
+          try {
+            ws.close();
+          } catch {
+            // Ignore
+          }
+          if (!settled) {
+            settled = true;
+            clearTimeout(connectTimer);
+            this.cancelPendingConnect = null;
+            reject(new Error('Soniox TTS WebSocket closed during setup.'));
+          }
           return;
         }
+        clearTimeout(connectTimer);
+        this.cancelPendingConnect = null;
         const handshakeMs = Math.max(1, Math.round(performance.now() - startMs));
         let tcpNoDelayApplied = false;
         try {
@@ -210,7 +250,6 @@ export class SonioxTtsClient extends EventEmitter {
         if (this.ws !== ws) return;
         this.lastActivityAt = Date.now();
         if (isBinary) {
-          // Fallback if server ever sends raw binary frames directly
           const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
           if (buf.length > 0 && this.streamOrder.length > 0) {
             this.handleStreamChunk(this.streamOrder[0], buf, false);
@@ -235,17 +274,26 @@ export class SonioxTtsClient extends EventEmitter {
         if (this.ws !== ws) return;
         if (!settled) {
           settled = true;
-          this.cleanupSocket();
+          clearTimeout(connectTimer);
+          this.cancelPendingConnect = null;
+          this.cleanupSocket(true);
           reject(err);
           return;
         }
-        this.emit('error', err);
+        if (!this.closedManually) {
+          this.emit('error', err);
+        }
       });
 
       ws.on('close', (code: number, reasonBuf: Buffer) => {
         if (this.ws !== ws) return;
+        clearTimeout(connectTimer);
+        this.cancelPendingConnect = null;
         const reason = reasonBuf ? reasonBuf.toString('utf8') : '';
-        this.cleanupSocket();
+        this.ready = false;
+        this.stopKeepalive();
+        this.clearActiveStreams();
+        this.ws = null;
         if (!settled) {
           settled = true;
           reject(
@@ -263,16 +311,22 @@ export class SonioxTtsClient extends EventEmitter {
   sendTextChunk(
     text: string,
     language: SonioxLanguageCode = this.initialLanguage,
-    onsetWallMs?: number
+    onsetWallMs?: number,
+    speaker?: string
   ): boolean {
     if (!this.isReady() || !text) return false;
-    this.phraseBuffer.push(text, language, onsetWallMs);
+    this.phraseBuffer.push(text, language, onsetWallMs, speaker);
     return true;
   }
 
   flushPendingBuffer(): void {
     if (!this.isReady()) return;
     this.phraseBuffer.flushNow();
+  }
+
+  /** Discard only un-dispatched pending phrase fragments (keeps active audio streams finishing smoothly) */
+  clearPendingBuffer(): void {
+    this.phraseBuffer.clear();
   }
 
   setSpeed(speed: number): void {
@@ -288,7 +342,10 @@ export class SonioxTtsClient extends EventEmitter {
     this.closedManually = true;
     this.phraseBuffer.destroy();
     this.clearActiveStreams();
-    this.cleanupSocket();
+    const cancel = this.cancelPendingConnect;
+    this.cancelPendingConnect = null;
+    if (cancel) cancel();
+    this.cleanupSocket(true);
   }
 
   private clampSpeed(speed: number | undefined): number {
@@ -301,13 +358,17 @@ export class SonioxTtsClient extends EventEmitter {
   private dispatchPhrase(
     phrase: string,
     language: SonioxLanguageCode,
-    onsetWallMs?: number
+    onsetWallMs?: number,
+    speaker?: string
   ): void {
     if (!this.isReady() || !this.ws || !phrase.trim()) return;
 
     const streamId = `tts-${++this.streamSeq}`;
-    const direction: SingleDirection = language === 'zh' ? 'en-to-zh' : 'zh-to-en';
-    const voice = language === 'zh' ? this.zhVoice : this.enVoice;
+    const direction: SingleDirection = `to-${language}`;
+    const voice =
+      (speaker && this.voiceResolver?.(speaker, language)) ||
+      this.voices[language] ||
+      LANGUAGE_VOICES.en;
 
     // Guard against a wedged stream stalling later pipelined clauses
     const timeoutHandle = setTimeout(() => {
@@ -321,6 +382,7 @@ export class SonioxTtsClient extends EventEmitter {
     const stream: ActiveTtsStream = {
       streamId,
       direction,
+      text: phrase.trim(),
       onsetWallMs,
       bufferedChunks: [],
       ended: false,
@@ -361,11 +423,23 @@ export class SonioxTtsClient extends EventEmitter {
     }
   }
 
+  private resetStreamTimeout(stream: ActiveTtsStream): void {
+    clearTimeout(stream.timeoutHandle);
+    stream.timeoutHandle = setTimeout(() => {
+      const stale = this.activeStreams.get(stream.streamId);
+      if (stale) {
+        stale.ended = true;
+        this.flushOrderedStreams();
+      }
+    }, 15_000);
+  }
+
   private handleServerMessage(msg: SonioxTtsResponseMessage): void {
     if (msg.error_message || msg.error_code) {
       if (msg.error_code === 408 || msg.error_type === 'request_timeout') {
         this.emit('idleTimeout', msg.error_message || 'TTS request timeout.');
-        this.cleanupSocket();
+        // Keep listeners attached so ws 'close' fires and triggers silent pipeline reconnect!
+        this.closeForReconnect();
         return;
       }
       // If a specific stream errored, mark it ended so subsequent clauses aren't blocked
@@ -395,6 +469,8 @@ export class SonioxTtsClient extends EventEmitter {
     const stream = this.activeStreams.get(streamId);
     if (!stream) return;
 
+    this.resetStreamTimeout(stream);
+
     if (pcm && pcm.length > 0) {
       let processed: Buffer | null = pcm;
       if (!stream.voiceStarted) {
@@ -406,6 +482,9 @@ export class SonioxTtsClient extends EventEmitter {
         processed = trimTrailingSilencePcm16(processed);
       }
       if (processed && processed.length > 0) {
+        if (stream.firstAudioReceivedWallMs === undefined) {
+          stream.firstAudioReceivedWallMs = Date.now();
+        }
         stream.bufferedChunks.push(processed);
       }
     }
@@ -432,7 +511,9 @@ export class SonioxTtsClient extends EventEmitter {
         if (isFirstChunk) {
           head.firstEmitted = true;
           if (typeof head.onsetWallMs === 'number') {
-            const elapsed = Math.max(0, Date.now() - head.onsetWallMs);
+            // Measure true STT+TTS latency at chunk arrival (never double-count FIFO head-of-line wait!)
+            const recvWallMs = head.firstAudioReceivedWallMs ?? Date.now();
+            const elapsed = Math.max(0, recvWallMs - head.onsetWallMs);
             if (elapsed >= 350 && elapsed <= 8000) {
               latencyMs = elapsed;
             }
@@ -443,6 +524,7 @@ export class SonioxTtsClient extends EventEmitter {
           direction: head.direction,
           streamId: head.streamId,
           isFirstChunk,
+          text: isFirstChunk ? head.text : undefined,
           latencyMs,
         };
         this.emit('audio', evt);
@@ -493,7 +575,21 @@ export class SonioxTtsClient extends EventEmitter {
     this.streamOrder = [];
   }
 
-  private cleanupSocket(): void {
+  private closeForReconnect(): void {
+    this.stopKeepalive();
+    this.ready = false;
+    this.clearActiveStreams();
+    const ws = this.ws;
+    if (!ws) return;
+    try {
+      ws.close(1000, 'Idle timeout reconnect');
+    } catch {
+      this.ws = null;
+      this.emit('close', { code: 1006, reason: 'Idle timeout reconnect', manual: false });
+    }
+  }
+
+  private cleanupSocket(detachListeners = false): void {
     this.stopKeepalive();
     this.ready = false;
     this.clearActiveStreams();
@@ -501,8 +597,10 @@ export class SonioxTtsClient extends EventEmitter {
     this.ws = null;
     if (ws) {
       try {
-        ws.removeAllListeners();
-        if (ws.readyState === WS_OPEN) {
+        if (detachListeners) {
+          ws.removeAllListeners();
+        }
+        if (ws.readyState === 0 || ws.readyState === WS_OPEN) {
           ws.close();
         }
       } catch {

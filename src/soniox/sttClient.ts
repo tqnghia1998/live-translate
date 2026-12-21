@@ -1,13 +1,20 @@
 import { EventEmitter } from 'node:events';
 import type { Socket } from 'node:net';
 import WebSocket, { ClientOptions } from 'ws';
-import { AUDIO_CONFIG, SONIOX_CONFIG, TranslationDirection } from '../config/constants';
 import {
+  AUDIO_CONFIG,
+  normalizeLanguageCode,
+  SONIOX_CONFIG,
+  SupportedLanguage,
+} from '../config/constants';
+import {
+  SameLangWindowEvent,
   SingleDirection,
   SonioxLanguageCode,
   SonioxSttConfigMessage,
   SonioxSttResponseMessage,
   SonioxTranslationConfig,
+  SpeakerSegmentEvent,
   TranslatedFinalChunkEvent,
   TranscriptEvent,
 } from './types';
@@ -23,7 +30,8 @@ export type WebSocketFactory = (url: string, options: ClientOptions) => WebSocke
 
 export interface SonioxSttClientOptions {
   apiKey: string;
-  direction: TranslationDirection;
+  targetLanguage: SupportedLanguage;
+  enableSpeakerDiarization?: boolean;
   model?: string;
   wsUrl?: string;
   keepaliveIntervalMs?: number;
@@ -39,19 +47,9 @@ function isControlToken(text: string): boolean {
 }
 
 export function buildSonioxTranslationConfig(
-  direction: TranslationDirection
+  targetLanguage: SupportedLanguage
 ): SonioxTranslationConfig {
-  if (direction === 'zh-to-en') {
-    return { type: 'one_way', target_language: SONIOX_CONFIG.LANG_EN };
-  }
-  if (direction === 'en-to-zh') {
-    return { type: 'one_way', target_language: SONIOX_CONFIG.LANG_ZH };
-  }
-  return {
-    type: 'two_way',
-    language_a: SONIOX_CONFIG.LANG_ZH,
-    language_b: SONIOX_CONFIG.LANG_EN,
-  };
+  return { type: 'one_way', target_language: targetLanguage };
 }
 
 /**
@@ -66,7 +64,8 @@ export function buildSonioxTranslationConfig(
  */
 export class SonioxSttClient extends EventEmitter {
   private readonly apiKey: string;
-  private readonly direction: TranslationDirection;
+  private readonly targetLanguage: SupportedLanguage;
+  private readonly enableSpeakerDiarization: boolean;
   private readonly model: string;
   private readonly wsUrl: string;
   private readonly keepaliveIntervalMs: number;
@@ -77,11 +76,14 @@ export class SonioxSttClient extends EventEmitter {
   private closedManually = false;
   private keepaliveTimer: NodeJS.Timeout | null = null;
   private lastAudioSentAt = 0;
+  private lastKnownSpeaker: string | undefined;
+  private cancelPendingConnect: (() => void) | null = null;
 
   constructor(options: SonioxSttClientOptions) {
     super();
     this.apiKey = options.apiKey.trim();
-    this.direction = options.direction;
+    this.targetLanguage = options.targetLanguage;
+    this.enableSpeakerDiarization = options.enableSpeakerDiarization ?? true;
     this.model = options.model || SONIOX_CONFIG.STT_MODEL;
     this.wsUrl = options.wsUrl || SONIOX_CONFIG.STT_WS_URL;
     this.keepaliveIntervalMs = options.keepaliveIntervalMs ?? SONIOX_CONFIG.KEEPALIVE_INTERVAL_MS;
@@ -91,12 +93,16 @@ export class SonioxSttClient extends EventEmitter {
         new WebSocket(url, wsOptions) as unknown as WebSocketLike);
   }
 
+  resetSpeakerState(): void {
+    this.lastKnownSpeaker = undefined;
+  }
+
   isReady(): boolean {
     return this.ready && this.ws !== null && this.ws.readyState === WS_OPEN;
   }
 
   buildConfigMessage(): SonioxSttConfigMessage {
-    return {
+    const cfg: SonioxSttConfigMessage = {
       model: this.model,
       audio_format: 'pcm_s16le',
       sample_rate: AUDIO_CONFIG.INPUT_SAMPLE_RATE,
@@ -104,8 +110,12 @@ export class SonioxSttClient extends EventEmitter {
       enable_endpoint_detection: true,
       max_endpoint_delay_ms: SONIOX_CONFIG.MAX_ENDPOINT_DELAY_MS,
       endpoint_latency_adjustment_level: SONIOX_CONFIG.ENDPOINT_LATENCY_ADJUSTMENT_LEVEL,
-      translation: buildSonioxTranslationConfig(this.direction),
+      translation: buildSonioxTranslationConfig(this.targetLanguage),
     };
+    if (this.enableSpeakerDiarization) {
+      cfg.enable_speaker_diarization = true;
+    }
+    return cfg;
   }
 
   async connect(timeoutMs = 12000): Promise<{ handshakeMs: number; tcpNoDelayApplied: boolean }> {
@@ -115,6 +125,8 @@ export class SonioxSttClient extends EventEmitter {
 
     this.closedManually = false;
     this.ready = false;
+    this.lastKnownSpeaker = undefined;
+    this.cleanupSocket(true);
 
     const connectStartMs = performance.now();
     let tcpNoDelayApplied = false;
@@ -135,12 +147,36 @@ export class SonioxSttClient extends EventEmitter {
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true;
-          this.cleanupSocket();
+          this.cancelPendingConnect = null;
+          this.cleanupSocket(true);
           reject(new Error(`Timed out connecting to Soniox STT WebSocket (${this.wsUrl})`));
         }
       }, timeoutMs);
 
+      this.cancelPendingConnect = () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          this.cancelPendingConnect = null;
+          reject(new Error('Soniox STT WebSocket closed during setup.'));
+        }
+      };
+
       ws.on('open', () => {
+        if (this.ws !== ws || this.closedManually) {
+          try {
+            ws.close();
+          } catch {
+            // Ignore
+          }
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            this.cancelPendingConnect = null;
+            reject(new Error('Soniox STT WebSocket closed during setup.'));
+          }
+          return;
+        }
         const handshakeMs = Math.round(performance.now() - connectStartMs);
         const rawSocket = ws._socket;
         if (rawSocket && typeof rawSocket.setNoDelay === 'function') {
@@ -160,19 +196,22 @@ export class SonioxSttClient extends EventEmitter {
           if (!settled) {
             settled = true;
             clearTimeout(timer);
+            this.cancelPendingConnect = null;
             resolve({ handshakeMs, tcpNoDelayApplied });
           }
         } catch (err) {
           if (!settled) {
             settled = true;
             clearTimeout(timer);
-            this.cleanupSocket();
+            this.cancelPendingConnect = null;
+            this.cleanupSocket(true);
             reject(err);
           }
         }
       });
 
       ws.on('message', (raw: WebSocket.RawData | string | Buffer) => {
+        if (this.ws !== ws) return;
         const text = typeof raw === 'string' ? raw : Buffer.from(raw as Buffer).toString('utf8');
         let msg: SonioxSttResponseMessage;
         try {
@@ -184,16 +223,22 @@ export class SonioxSttClient extends EventEmitter {
       });
 
       ws.on('error', (err: Error) => {
-        this.emit('error', err);
+        if (this.ws !== ws) return;
         if (!settled) {
           settled = true;
           clearTimeout(timer);
+          this.cancelPendingConnect = null;
+          this.cleanupSocket(true);
           reject(err);
+        } else if (!this.closedManually) {
+          this.emit('error', err);
         }
       });
 
       ws.on('close', (code: number, reasonBuf?: Buffer | string) => {
+        if (this.ws !== ws) return;
         clearTimeout(timer);
+        this.cancelPendingConnect = null;
         this.stopKeepalive();
         const reason =
           typeof reasonBuf === 'string'
@@ -237,6 +282,9 @@ export class SonioxSttClient extends EventEmitter {
   close(): void {
     this.closedManually = true;
     this.stopKeepalive();
+    const cancel = this.cancelPendingConnect;
+    this.cancelPendingConnect = null;
+    if (cancel) cancel();
     if (this.ws && this.ws.readyState === WS_OPEN) {
       try {
         // Send empty buffer per Soniox protocol to flush gracefully before closing
@@ -245,7 +293,7 @@ export class SonioxSttClient extends EventEmitter {
         // Ignore
       }
     }
-    this.cleanupSocket();
+    this.cleanupSocket(true);
   }
 
   private handleServerMessage(msg: SonioxSttResponseMessage): void {
@@ -254,7 +302,7 @@ export class SonioxSttClient extends EventEmitter {
       // reconnect silently instead of flashing a scary error toast.
       if (msg.error_code === 408 || msg.error_type === 'request_timeout') {
         this.emit('idleTimeout', msg.error_message || 'Request timeout.');
-        this.cleanupSocket();
+        this.closeForReconnect();
         return;
       }
       const errText = msg.error_message || msg.error_type || `STT error ${msg.error_code ?? ''}`;
@@ -274,10 +322,65 @@ export class SonioxSttClient extends EventEmitter {
     let origInterim = '';
     let firstOrigStartMs: number | undefined;
     let firstFinalOrigStartMs: number | undefined;
-    let transFinalByLang: Record<SonioxLanguageCode, string> = { en: '', zh: '' };
+    let transFinal = '';
     let transInterim = '';
-    let detectedTargetLang: SonioxLanguageCode = this.defaultTargetLanguage();
     let endpointReached = false;
+    let lastFinalOrigSpeaker: string | undefined;
+    let lastOrigSpeaker: string | undefined;
+    let lastTransSpeaker: string | undefined;
+
+    // Group finalized translated tokens by speaker (and split same-target-language passthrough on
+    // terminal sentence punctuation) so each clause keeps its own exact `sourceStartMs`.
+    const transFinalSegments: Array<{
+      text: string;
+      speaker?: string;
+      startMs?: number;
+      isSameTargetLang?: boolean;
+    }> = [];
+    const speakerSpans: Array<{ speaker: string; startMs: number; endMs: number }> = [];
+    const firstFinalOrigStartBySpeaker = new Map<string, number>();
+
+    const appendTransFinal = (
+      text: string,
+      speaker?: string,
+      tokenStartMs?: number,
+      forceNewSegment = false,
+      isSameTargetLang = false
+    ) => {
+      const effectiveSpeaker =
+        speaker ?? lastTransSpeaker ?? lastFinalOrigSpeaker ?? this.lastKnownSpeaker;
+      if (effectiveSpeaker) {
+        lastTransSpeaker = effectiveSpeaker;
+        this.lastKnownSpeaker = effectiveSpeaker;
+      }
+      transFinal += text;
+      const tail = transFinalSegments[transFinalSegments.length - 1];
+      if (
+        !forceNewSegment &&
+        tail &&
+        tail.speaker === effectiveSpeaker &&
+        Boolean(tail.isSameTargetLang) === isSameTargetLang
+      ) {
+        tail.text += text;
+        if (tail.startMs === undefined && typeof tokenStartMs === 'number') {
+          tail.startMs = tokenStartMs;
+        }
+      } else {
+        transFinalSegments.push({
+          text,
+          speaker: effectiveSpeaker,
+          startMs: tokenStartMs,
+          isSameTargetLang,
+        });
+      }
+    };
+
+    const nonMatchingFallback: SonioxLanguageCode = this.targetLanguage === 'en' ? 'zh' : 'en';
+    let nextPassthroughStartsNewSentence = false;
+    let sameLangSawToken = false;
+    let sameLangSawFinal = false;
+    let sameLangStartMs: number | undefined;
+    let sameLangEndMs: number | undefined;
 
     for (const tok of tokens) {
       if (!tok || typeof tok.text !== 'string') continue;
@@ -289,21 +392,29 @@ export class SonioxSttClient extends EventEmitter {
 
       const status = tok.translation_status || 'original';
       const isFinal = tok.is_final === true;
+      const tokSpeaker =
+        this.enableSpeakerDiarization && typeof tok.speaker === 'string' && tok.speaker.trim()
+          ? tok.speaker.trim()
+          : undefined;
 
       if (status === 'translation') {
-        const lang = this.resolveTargetLanguage(tok.language);
-        detectedTargetLang = lang;
         if (isFinal) {
-          transFinalByLang[lang] += tok.text;
+          appendTransFinal(tok.text, tokSpeaker);
         } else {
           transInterim += tok.text;
         }
       } else {
-        // Original source speech token (for live source captions only — NEVER sent to TTS)
-        if (
-          typeof tok.start_ms === 'number' &&
-          Number.isFinite(tok.start_ms)
-        ) {
+        // Only update persistent/fallback speaker state on FINAL tokens so speculative interims
+        // from Speaker B never overwrite Speaker A's finalized translation voice!
+        if (tokSpeaker) {
+          lastOrigSpeaker = tokSpeaker;
+          if (isFinal) {
+            lastFinalOrigSpeaker = tokSpeaker;
+            this.lastKnownSpeaker = tokSpeaker;
+          }
+        }
+        // Record source speech timing (used for lip-sync latency telemetry & per-speaker pitch estimation)
+        if (typeof tok.start_ms === 'number' && Number.isFinite(tok.start_ms)) {
           if (firstOrigStartMs === undefined || tok.start_ms < firstOrigStartMs) {
             firstOrigStartMs = tok.start_ms;
           }
@@ -313,16 +424,101 @@ export class SonioxSttClient extends EventEmitter {
           ) {
             firstFinalOrigStartMs = tok.start_ms;
           }
+          if (isFinal && tokSpeaker) {
+            const existingStart = firstFinalOrigStartBySpeaker.get(tokSpeaker);
+            if (existingStart === undefined || tok.start_ms < existingStart) {
+              firstFinalOrigStartBySpeaker.set(tokSpeaker, tok.start_ms);
+            }
+            const endMs =
+              typeof tok.end_ms === 'number' && Number.isFinite(tok.end_ms) && tok.end_ms > tok.start_ms
+                ? tok.end_ms
+                : tok.start_ms + 120;
+            const prev = speakerSpans[speakerSpans.length - 1];
+            if (prev && prev.speaker === tokSpeaker && tok.start_ms - prev.endMs <= 450) {
+              prev.startMs = Math.min(prev.startMs, tok.start_ms);
+              prev.endMs = Math.max(prev.endMs, endMs);
+            } else {
+              speakerSpans.push({ speaker: tokSpeaker, startMs: tok.start_ms, endMs });
+            }
+          }
         }
         if (isFinal) {
           origFinal += tok.text;
         } else {
           origInterim += tok.text;
         }
+
+        const hasLangMatch =
+          typeof tok.language === 'string' &&
+          tok.language.trim().length > 0 &&
+          normalizeLanguageCode(tok.language, nonMatchingFallback) === this.targetLanguage;
+        const isTrailingPunctOnActivePassthrough =
+          (!tok.language || !tok.language.trim()) &&
+          transFinalSegments.length > 0 &&
+          transFinalSegments[transFinalSegments.length - 1]?.isSameTargetLang === true &&
+          /^[\s.,!?;:，。！？；：、'"”’»）)]+$/.test(tok.text);
+        const isSameTargetLangPassthrough =
+          status === 'none' && (hasLangMatch || isTrailingPunctOnActivePassthrough);
+
+        if (isSameTargetLangPassthrough) {
+          sameLangSawToken = true;
+          if (isFinal) sameLangSawFinal = true;
+          if (typeof tok.start_ms === 'number' && Number.isFinite(tok.start_ms)) {
+            if (sameLangStartMs === undefined || tok.start_ms < sameLangStartMs) {
+              sameLangStartMs = tok.start_ms;
+            }
+            const tEnd =
+              typeof tok.end_ms === 'number' && Number.isFinite(tok.end_ms) && tok.end_ms > tok.start_ms
+                ? tok.end_ms
+                : tok.start_ms + 160;
+            if (sameLangEndMs === undefined || tEnd > sameLangEndMs) {
+              sameLangEndMs = tEnd;
+            }
+          }
+          if (isFinal) {
+            const tokStart =
+              typeof tok.start_ms === 'number' && Number.isFinite(tok.start_ms)
+                ? tok.start_ms
+                : undefined;
+            const startsNew =
+              nextPassthroughStartsNewSentence && /[\p{L}\p{N}]/u.test(tok.text);
+            if (startsNew) {
+              nextPassthroughStartsNewSentence = false;
+            }
+            appendTransFinal(tok.text, tokSpeaker, tokStart, startsNew, true);
+            if (/[.!?。！？]["'”’»）)]*\s*$/.test(tok.text)) {
+              nextPassthroughStartsNewSentence = true;
+            }
+          } else {
+            transInterim += tok.text;
+          }
+        }
       }
     }
 
-    const activeDir: SingleDirection = detectedTargetLang === 'zh' ? 'en-to-zh' : 'zh-to-en';
+    const activeDir: SingleDirection = `to-${this.targetLanguage}`;
+
+    // 0. Emit contiguous per-speaker finalized audio timing spans BEFORE translatedFinalChunk so
+    //    pitch/formant gender detection updates before TTS sentences for that speaker are dispatched!
+    for (const span of speakerSpans) {
+      const segEvt: SpeakerSegmentEvent = {
+        speaker: span.speaker,
+        startMs: span.startMs,
+        endMs: span.endMs,
+      };
+      this.emit('speakerSegment', segEvt);
+    }
+
+    // 0b. Emit real-time same-target-language speech window (interim + final) so Cinema Mode
+    //     can crossfade cleanly to the speaker's real delayed voice at 0ms lip-sync!
+    if (sameLangSawToken) {
+      const winEvt: SameLangWindowEvent = {
+        startMs: sameLangStartMs,
+        endMs: sameLangEndMs,
+        isFinal: sameLangSawFinal,
+      };
+      this.emit('sameLangWindow', winEvt);
+    }
 
     // 1. Emit live source captions (original tokens)
     if (origFinal.length > 0 || origInterim.length > 0) {
@@ -332,36 +528,45 @@ export class SonioxSttClient extends EventEmitter {
         text: origFinal || origInterim,
         direction: activeDir,
         isFinal: origFinal.length > 0 && origInterim.length === 0,
+        speaker: lastFinalOrigSpeaker ?? lastOrigSpeaker,
         firstTokenStartMs: firstFinalOrigStartMs ?? firstOrigStartMs,
       };
       this.emit('inputTranscript', evt);
     }
 
     // 2. CRITICAL LOW-LATENCY RULE: Immediately forward finalized translated tokens to TTS
-    //    without waiting for full sentence pauses or endpoint events!
-    for (const lang of ['en', 'zh'] as SonioxLanguageCode[]) {
-      const chunk = transFinalByLang[lang];
-      if (chunk.length > 0) {
-        const dir: SingleDirection = lang === 'zh' ? 'en-to-zh' : 'zh-to-en';
-        const ttsEvt: TranslatedFinalChunkEvent = {
-          text: chunk,
-          targetLanguage: lang,
-          direction: dir,
-          sourceStartMs: firstFinalOrigStartMs,
-        };
-        this.emit('translatedFinalChunk', ttsEvt);
-      }
+    //    grouped cleanly by speaker/sentence with each segment's own sourceStartMs!
+    for (const seg of transFinalSegments) {
+      if (seg.text.length === 0) continue;
+      const speakerStartMs =
+        seg.startMs ??
+        (seg.speaker ? firstFinalOrigStartBySpeaker.get(seg.speaker) : undefined) ??
+        firstFinalOrigStartMs;
+      const ttsEvt: TranslatedFinalChunkEvent = {
+        text: seg.text,
+        targetLanguage: this.targetLanguage,
+        direction: activeDir,
+        speaker: seg.speaker,
+        sourceStartMs: speakerStartMs,
+        isSameTargetLang: seg.isSameTargetLang === true ? true : undefined,
+      };
+      this.emit('translatedFinalChunk', ttsEvt);
     }
 
     // 3. Emit live translated captions (final + interim)
-    const combinedFinalTrans = transFinalByLang.en + transFinalByLang.zh;
-    if (combinedFinalTrans.length > 0 || transInterim.length > 0) {
+    if (transFinal.length > 0 || transInterim.length > 0) {
+      const onlySameLang =
+        sameLangSawToken &&
+        transFinalSegments.every((seg) => seg.isSameTargetLang === true);
       const evt: TranscriptEvent = {
-        finalText: combinedFinalTrans,
+        finalText: transFinal,
         interimText: transInterim,
-        text: combinedFinalTrans || transInterim,
+        text: transFinal || transInterim,
         direction: activeDir,
-        isFinal: combinedFinalTrans.length > 0 && transInterim.length === 0,
+        isFinal: transFinal.length > 0 && transInterim.length === 0,
+        speaker: lastTransSpeaker,
+        firstTokenStartMs: onlySameLang ? sameLangStartMs : undefined,
+        isSameTargetLang: onlySameLang ? true : undefined,
       };
       this.emit('outputTranscript', evt);
     }
@@ -372,21 +577,6 @@ export class SonioxSttClient extends EventEmitter {
     if (msg.finished) {
       this.emit('finished');
     }
-  }
-
-  private defaultTargetLanguage(): SonioxLanguageCode {
-    return this.direction === 'en-to-zh' ? 'zh' : 'en';
-  }
-
-  private resolveTargetLanguage(rawLang?: string): SonioxLanguageCode {
-    if (this.direction === 'zh-to-en') return 'en';
-    if (this.direction === 'en-to-zh') return 'zh';
-    if (typeof rawLang === 'string') {
-      const lower = rawLang.toLowerCase();
-      if (lower.startsWith('zh') || lower.startsWith('cmn')) return 'zh';
-      if (lower.startsWith('en')) return 'en';
-    }
-    return 'en';
   }
 
   private startKeepalive(): void {
@@ -415,13 +605,39 @@ export class SonioxSttClient extends EventEmitter {
     }
   }
 
-  private cleanupSocket(): void {
+  /**
+   * Close the socket for a recoverable server timeout (e.g. 408) while keeping `this.ws`
+   * intact until the 'close' listener fires so pipeline reconnect logic runs reliably.
+   */
+  private closeForReconnect(): void {
+    this.stopKeepalive();
     this.ready = false;
+    this.lastKnownSpeaker = undefined;
+    const ws = this.ws;
+    if (ws) {
+      try {
+        if (ws.readyState === 0 || ws.readyState === WS_OPEN) {
+          ws.close(1000, 'Idle timeout reconnect');
+        }
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  private cleanupSocket(detachListeners = false): void {
+    this.ready = false;
+    this.lastKnownSpeaker = undefined;
     const ws = this.ws;
     this.ws = null;
     if (ws) {
       try {
-        ws.close(1000, 'Client closing');
+        if (detachListeners) {
+          ws.removeAllListeners();
+        }
+        if (ws.readyState === 0 || ws.readyState === WS_OPEN) {
+          ws.close(1000, 'Client closing');
+        }
       } catch {
         // Ignore
       }
