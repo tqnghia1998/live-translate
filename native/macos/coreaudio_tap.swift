@@ -266,7 +266,7 @@ func listAppsCommand(includeIcons: Bool) {
         let matchingAudio = audioProcesses.filter { proc in
             if proc.pid == pid { return true }
             if getAncestorPids(of: proc.pid).contains(pid) { return true }
-            if !bundleId.isEmpty && !proc.bundleId.isEmpty {
+            if !bundleId.isEmpty && !proc.bundleId.isEmpty && bundleId != "com.github.Electron" {
                 if proc.bundleId == bundleId || proc.bundleId.hasPrefix(bundleId + ".") {
                     return true
                 }
@@ -298,7 +298,8 @@ func listAppsCommand(includeIcons: Bool) {
                 isProducingAudio: isProducing,
                 audioChildPids: childPids,
                 windowIds: windowsByPid[pid] ?? [],
-                iconDataUrl: includeIcons ? iconToPngDataUrl(app.icon) : nil
+                // Only PNG-encode icons for active audio-producing apps (avoids 40x wasted encodes per poll)
+                iconDataUrl: (includeIcons && isProducing) ? iconToPngDataUrl(app.icon) : nil
             )
         )
     }
@@ -441,7 +442,11 @@ final class ProcessTapController: @unchecked Sendable {
     private var isNonInterleaved: Bool = false
     private var isStopped: Bool = false
     private let stateLock = NSLock()
-    private let writeQueue = DispatchQueue(label: "com.universal.translator.pcm-stdout")
+    private let cleanupLock = NSLock()
+    private let writeQueue = DispatchQueue(
+        label: "com.universal.translator.pcm-stdout",
+        qos: .userInteractive
+    )
     private var lastTappedObjectIDs: [AudioObjectID] = []
     private var emptyPollTimer: DispatchSourceTimer?
 
@@ -763,11 +768,21 @@ final class ProcessTapController: @unchecked Sendable {
         )
         let objectIDs = matched.map { $0.objectID }.sorted()
         guard !objectIDs.isEmpty else { return }
+        let prevSampleRate = currentSampleRate
+        let prevChannels = currentChannels
         lastTappedObjectIDs = objectIDs
         stopEmptyProcessPollLocked()
         teardownTapAndAggregateDeviceLocked()
         do {
             try buildTapAndAggregateDeviceLocked(objectIDs: objectIDs)
+            if currentSampleRate != prevSampleRate || currentChannels != prevChannels {
+                emitEvent([
+                    "type": "format_changed",
+                    "sampleRate": Int(currentSampleRate),
+                    "channels": currentChannels,
+                    "format": "f32le",
+                ])
+            }
             emitEvent([
                 "type": "processes_updated",
                 "tappedPids": matched.map { Int($0.pid) },
@@ -800,11 +815,21 @@ final class ProcessTapController: @unchecked Sendable {
         //    mute the newly added process! Rebuilding cleanly guarantees mute engages on every new process,
         //    while closing background tabs (subset of existing IDs) skips rebuild to avoid glitches.
         if (wasEmpty || hasNewProcess) && !newObjectIDs.isEmpty {
+            let prevSampleRate = currentSampleRate
+            let prevChannels = currentChannels
             lastTappedObjectIDs = newObjectIDs
             stopEmptyProcessPollLocked()
             teardownTapAndAggregateDeviceLocked()
             do {
                 try buildTapAndAggregateDeviceLocked(objectIDs: newObjectIDs)
+                if currentSampleRate != prevSampleRate || currentChannels != prevChannels {
+                    emitEvent([
+                        "type": "format_changed",
+                        "sampleRate": Int(currentSampleRate),
+                        "channels": currentChannels,
+                        "format": "f32le",
+                    ])
+                }
                 emitEvent([
                     "type": "processes_updated",
                     "tappedPids": matched.map { Int($0.pid) },
@@ -879,8 +904,24 @@ final class ProcessTapController: @unchecked Sendable {
         }
     }
 
+    private let pendingWriteLock = NSLock()
+    private var pendingWriteChunks: Int = 0
+
     private func writePCMToStdout(_ data: Data) {
+        pendingWriteLock.lock()
+        if pendingWriteChunks >= 40 {
+            pendingWriteLock.unlock()
+            return
+        }
+        pendingWriteChunks += 1
+        pendingWriteLock.unlock()
+
         writeQueue.async {
+            defer {
+                self.pendingWriteLock.lock()
+                self.pendingWriteChunks = max(0, self.pendingWriteChunks - 1)
+                self.pendingWriteLock.unlock()
+            }
             data.withUnsafeBytes { rawBuf in
                 guard let base = rawBuf.baseAddress else { return }
                 var remaining = rawBuf.count
@@ -901,6 +942,12 @@ final class ProcessTapController: @unchecked Sendable {
     }
 
     func cleanup() {
+        // Serialize concurrent SIGTERM/stdin/stdout callers with cleanupLock so no thread exits
+        // early before CoreAudio unmute finishes, while removing CoreAudio property listeners
+        // OUTSIDE stateLock to prevent deadlock with an in-flight processListListenerBlock!
+        cleanupLock.lock()
+        defer { cleanupLock.unlock() }
+
         stateLock.lock()
         if isStopped {
             stateLock.unlock()
@@ -908,40 +955,13 @@ final class ProcessTapController: @unchecked Sendable {
         }
         isStopped = true
         stopEmptyProcessPollLocked()
-        stateLock.unlock()
 
-        // Remove process list listener
-        if let block = processListListenerBlock {
-            var address = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyProcessObjectList,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            AudioObjectRemovePropertyListenerBlock(
-                AudioObjectID(kAudioObjectSystemObject),
-                &address,
-                DispatchQueue.global(qos: .utility),
-                block
-            )
-            processListListenerBlock = nil
-        }
+        let procListener = processListListenerBlock
+        processListListenerBlock = nil
+        let outListener = defaultOutputListenerBlock
+        defaultOutputListenerBlock = nil
 
-        if let block = defaultOutputListenerBlock {
-            var address = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            AudioObjectRemovePropertyListenerBlock(
-                AudioObjectID(kAudioObjectSystemObject),
-                &address,
-                DispatchQueue.global(qos: .utility),
-                block
-            )
-            defaultOutputListenerBlock = nil
-        }
-
-        // Fail-safe: explicitly unmute before destroying tap
+        // Fail-safe: explicitly unmute BEFORE destroying tap or waiting on property listeners
         if tapID != kAudioObjectUnknown, let desc = tapDescription {
             desc.muteBehavior = .unmuted
             var address = AudioObjectPropertyAddress(
@@ -968,6 +988,37 @@ final class ProcessTapController: @unchecked Sendable {
         if tapID != kAudioObjectUnknown {
             _ = AudioHardwareDestroyProcessTap(tapID)
             tapID = kAudioObjectUnknown
+        }
+        tapDescription = nil
+        stateLock.unlock()
+
+        // Remove CoreAudio property listeners outside stateLock (safe if callback awaits stateLock)
+        if let block = procListener {
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyProcessObjectList,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &address,
+                DispatchQueue.global(qos: .utility),
+                block
+            )
+        }
+
+        if let block = outListener {
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &address,
+                DispatchQueue.global(qos: .utility),
+                block
+            )
         }
     }
 

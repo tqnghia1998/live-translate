@@ -3,34 +3,29 @@ export interface PlaybackSettings {
   originalMuted: boolean;
   /** AI Neural Vocal Separator (UVR-MDX-NET): remove human speech while keeping full-quality BGM & SFX */
   removeVoiceOnly: boolean;
-  originalVolume: number; // 0.0 (mute) .. 0.15 (duck) .. 1.0 (full native)
+  originalVolume: number; // 0.0 (mute) .. 1.0 (full BGM / native)
   continuousStream: boolean; // Bypass local energy VAD (only suppress pure digital silence)
 }
 
 /**
- * Coordinates translated audio playback state and original-app mute/ducking/vocal-removal mode.
+ * Coordinates translated audio playback state and original-app Mute vs AI BGM Vocal Removal mode.
  *
  * Audio routing architecture:
- * - `removeVoiceOnly === true` (and `!originalMuted` and `originalVolume > 0.01`):
+ * - `removeVoiceOnly === true` (default; `!originalMuted && originalVolume > 0.01`):
  *     Native OS tap uses `.muted`; main-process `AiVocalSeparator` worker (`UVR-MDX-NET-Inst_HQ_4.onnx`)
  *     separates clean instrumental BGM/SFX and streams timestamped stereo PCM to the renderer
  *     `bg-audio-worklet.js` (synced to Cinema Vis delay) scaled by `originalVolume`.
- * - `originalVolume >= 0.99` (and `!originalMuted` and `!removeVoiceOnly`):
- *     Native OS tap uses `.unmuted`; original app plays directly to speakers at 100%,
- *     renderer passthrough gain = 0.
  * - `originalMuted || originalVolume <= 0.01`:
- *     Native OS tap uses `.muted`; original app is completely silent in speakers,
- *     renderer passthrough gain = 0.
- * - `0.01 < originalVolume < 0.99` (e.g., 0.15 = 15% ducking):
- *     Native OS tap uses `.muted`; renderer plays attenuated passthrough copy
- *     scaled by `originalVolume` underneath the translated voice.
+ *     Native OS tap uses `.muted`; original app is completely silent in speakers, BGM gain = 0.
+ * - `!originalMuted && !removeVoiceOnly`:
+ *     Native OS tap uses `.unmuted`; original app plays directly to speakers, BGM gain = 0.
  */
 export class PlaybackController {
   private settings: PlaybackSettings = {
     playTranslatedVoice: true,
-    originalMuted: true,
-    removeVoiceOnly: false,
-    originalVolume: 0.0,
+    originalMuted: false,
+    removeVoiceOnly: true,
+    originalVolume: 1.0,
     continuousStream: true,
   };
 
@@ -67,8 +62,35 @@ export class PlaybackController {
     return this.getSettings();
   }
 
+  /**
+   * Atomically switch between Mute and AI BGM mode (prevents 2-IPC races where a
+   * trailing volume update could unmute raw original speakers while UI shows Mute).
+   */
+  setSoundMode(mode: 'mute' | 'bgm', bgmVolume?: number): PlaybackSettings {
+    if (mode === 'mute') {
+      this.settings.originalMuted = true;
+      this.settings.removeVoiceOnly = false;
+      this.settings.originalVolume = 0;
+    } else {
+      this.settings.removeVoiceOnly = true;
+      this.settings.originalMuted = false;
+      const vol =
+        typeof bgmVolume === 'number' && Number.isFinite(bgmVolume)
+          ? Math.max(0.1, Math.min(1, bgmVolume))
+          : this.settings.originalVolume > 0.01
+            ? this.settings.originalVolume
+            : 1.0;
+      this.settings.originalVolume = vol;
+    }
+    return this.getSettings();
+  }
+
   setOriginalVolume(volume: number): PlaybackSettings {
     const clamped = Math.max(0, Math.min(1, volume));
+    // Never unmute raw original speakers if the user is in Mute mode (removeVoiceOnly === false && originalMuted === true)
+    if (this.settings.originalMuted && !this.settings.removeVoiceOnly && clamped > 0.01) {
+      return this.getSettings();
+    }
     this.settings.originalVolume = clamped;
     this.settings.originalMuted = clamped <= 0.01;
     if (this.settings.originalMuted) {
@@ -79,22 +101,16 @@ export class PlaybackController {
 
   /** Whether the native OS tap should mute the original app's direct speaker output */
   shouldNativeTapMute(): boolean {
-    return (
-      this.settings.originalMuted ||
-      this.settings.removeVoiceOnly ||
-      this.settings.originalVolume < 0.99
-    );
+    return this.settings.originalMuted || this.settings.removeVoiceOnly;
   }
 
-  /** Effective passthrough/BGM gain in [0, 1] to mix in the renderer audio engine */
-  getDuckingPassthroughGain(): number {
-    if (this.settings.originalMuted || this.settings.originalVolume <= 0.01) {
-      return 0;
-    }
-    if (this.settings.removeVoiceOnly) {
-      return this.settings.originalVolume;
-    }
-    if (this.settings.originalVolume >= 0.99) {
+  /** Effective AI-separated BGM gain in [0, 1] to mix in the renderer audio engine */
+  getBgmGain(): number {
+    if (
+      !this.settings.removeVoiceOnly ||
+      this.settings.originalMuted ||
+      this.settings.originalVolume <= 0.01
+    ) {
       return 0;
     }
     return this.settings.originalVolume;

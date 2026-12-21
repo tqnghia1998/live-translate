@@ -48,6 +48,7 @@ export class ProcessTap extends EventEmitter implements ProcessAudioTap {
   private format: TapFormat | null = null;
   private stderrBuffer = '';
   private stopping = false;
+  private startSeq = 0;
 
   async listAudioApps(options?: { includeIcons?: boolean }): Promise<AppInfo[]> {
     return listAudioApps(options);
@@ -57,8 +58,12 @@ export class ProcessTap extends EventEmitter implements ProcessAudioTap {
    * Start capturing raw PCM audio from the target app (including its entire process tree).
    */
   async startCapture(pid: number, options?: { muted?: boolean }): Promise<TapFormat> {
+    const seq = ++this.startSeq;
     if (this.child) {
       await this.stopCapture();
+    }
+    if (seq !== this.startSeq) {
+      throw new Error('Audio tap start superseded by a newer capture request.');
     }
 
     const binPath = resolveNativeBinaryPath();
@@ -88,10 +93,26 @@ export class ProcessTap extends EventEmitter implements ProcessAudioTap {
       });
       this.child = proc;
 
+      const killStaleProc = () => {
+        try {
+          if (proc.stdin && !proc.stdin.destroyed) {
+            proc.stdin.write(process.platform === 'darwin' ? 'STOP\n' : 'MUTE 0\nSTOP\n');
+            proc.stdin.end();
+          }
+          proc.kill('SIGTERM');
+        } catch {
+          // Ignore
+        }
+      };
+
       const startupTimeout = setTimeout(() => {
         if (!settled) {
           settled = true;
-          void this.stopCapture();
+          if (this.child === proc) {
+            void this.stopCapture();
+          } else {
+            killStaleProc();
+          }
           reject(
             new Error(
               'Timed out waiting for native audio tap to initialize. Check macOS System Audio Recording permissions.'
@@ -101,13 +122,16 @@ export class ProcessTap extends EventEmitter implements ProcessAudioTap {
       }, 10000);
 
       proc.stdout?.on('data', (chunk: Buffer) => {
-        if (!this.stopping && chunk.length > 0) {
-          this.emit('pcm', chunk);
-        }
+        if (this.child !== proc || this.stopping || chunk.length === 0) return;
+        this.emit('pcm', chunk);
       });
 
       proc.stderr?.on('data', (chunk: Buffer) => {
+        if (this.child !== proc) return;
         this.stderrBuffer += chunk.toString('utf8');
+        if (this.stderrBuffer.length > 8192) {
+          this.stderrBuffer = this.stderrBuffer.slice(-4096);
+        }
         let newlineIdx: number;
         while ((newlineIdx = this.stderrBuffer.indexOf('\n')) !== -1) {
           const line = this.stderrBuffer.slice(0, newlineIdx).trim();
@@ -147,6 +171,20 @@ export class ProcessTap extends EventEmitter implements ProcessAudioTap {
                 clearTimeout(startupTimeout);
                 resolve(tapFormat);
               }
+            } else if (evt.type === 'format_changed') {
+              const nextSr = Number(evt.sampleRate) || this.format?.sampleRate || 48000;
+              const nextCh = Number(evt.channels) || this.format?.channels || 2;
+              const nextFmt: 'f32le' | 's16le' = evt.format === 's16le' ? 's16le' : 'f32le';
+              if (this.format) {
+                this.format.sampleRate = nextSr;
+                this.format.channels = nextCh;
+                this.format.format = nextFmt;
+              }
+              this.emit('formatChanged', {
+                sampleRate: nextSr,
+                channels: nextCh,
+                format: nextFmt,
+              });
             } else if (evt.type === 'mute_changed') {
               this.originalMuted = Boolean(evt.muted);
               this.emit(
@@ -190,21 +228,26 @@ export class ProcessTap extends EventEmitter implements ProcessAudioTap {
 
       proc.on('error', (err) => {
         clearTimeout(startupTimeout);
-        this.child = null;
+        const isCurrent = this.child === proc;
+        if (isCurrent) {
+          this.child = null;
+        }
         if (!settled) {
           settled = true;
           reject(err);
-        } else {
+        } else if (isCurrent) {
           this.emit('error', err);
         }
       });
 
       proc.on('close', (code) => {
         clearTimeout(startupTimeout);
-        const wasSettled = settled;
-        this.child = null;
-        this.format = null;
-        if (!wasSettled) {
+        const isCurrent = this.child === proc;
+        if (isCurrent) {
+          this.child = null;
+          this.format = null;
+        }
+        if (!settled) {
           settled = true;
           reject(
             new Error(
@@ -212,7 +255,9 @@ export class ProcessTap extends EventEmitter implements ProcessAudioTap {
             )
           );
         }
-        this.emit('close', code);
+        if (isCurrent) {
+          this.emit('close', code);
+        }
       });
     });
   }
@@ -220,7 +265,7 @@ export class ProcessTap extends EventEmitter implements ProcessAudioTap {
   /**
    * Set original app volume in [0.0 .. 1.0]:
    * - 1.0 (unmuted): native hardware playback unmuted
-   * - 0.0 (muted) or (0.01..0.98) (ducked): native hardware playback muted so ducked copy can play cleanly
+   * - Muted or AI BGM mode: native hardware playback muted while renderer plays translated voice (+ optional AI BGM)
    */
   setOriginalVolume(volume: number): void {
     const clamped = Math.max(0, Math.min(1, volume));
@@ -257,7 +302,9 @@ export class ProcessTap extends EventEmitter implements ProcessAudioTap {
 
     try {
       if (proc.stdin && !proc.stdin.destroyed) {
-        proc.stdin.write('MUTE 0\nSTOP\n');
+        // On macOS, coreaudio_tap's STOP handler explicitly unmutes inside cleanup() without
+        // forcing an unnecessary full CoreAudio tap rebuild right before destruction.
+        proc.stdin.write(process.platform === 'darwin' ? 'STOP\n' : 'MUTE 0\nSTOP\n');
         proc.stdin.end();
       }
     } catch {
@@ -280,9 +327,11 @@ export class ProcessTap extends EventEmitter implements ProcessAudioTap {
       });
     });
 
-    this.child = null;
-    this.targetPid = null;
-    this.format = null;
+    if (this.child === proc) {
+      this.child = null;
+      this.targetPid = null;
+      this.format = null;
+    }
   }
 
   /**
@@ -295,7 +344,7 @@ export class ProcessTap extends EventEmitter implements ProcessAudioTap {
     this.originalMuted = false;
     try {
       if (proc.stdin && !proc.stdin.destroyed) {
-        proc.stdin.write('MUTE 0\nSTOP\n');
+        proc.stdin.write(process.platform === 'darwin' ? 'STOP\n' : 'MUTE 0\nSTOP\n');
         proc.stdin.end();
       }
     } catch {

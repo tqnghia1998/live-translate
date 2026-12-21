@@ -405,14 +405,22 @@ export class MdxStreamingStft {
       }
     }
 
-    // Output slice starts at tStart = DIM_T - RIGHT_MARGIN_FRAMES - HOP_FRAMES (= 200).
-    // Sample 0 of our extracted slice aligns with the start of frame `tStart` (4 hops = 4096 samples
-    // before frame `tStart`'s end timestamp).
+    // Output slice starts at tStart = DIM_T - RIGHT_MARGIN_FRAMES - HOP_FRAMES (= 182).
+    // Sample 0 of our extracted slice aligns with the start of frame `tStart` (5120 samples = ~116ms
+    // before frame `tStart`'s end timestamp). On Hop #1, `oldestFrame + tStart` is negative
+    // (`-RIGHT_MARGIN_FRAMES` leading zero-padded frames before frame 0), so subtract those
+    // leading zero hops so Hop #1's end aligns seamlessly with Hop #2's start.
     const tStart = DIM_T - MDX_CONFIG.RIGHT_MARGIN_FRAMES - MDX_CONFIG.HOP_FRAMES;
-    const sliceFrameIdx = Math.max(0, oldestFrame + tStart);
+    const rawSliceFrameIdx = oldestFrame + tStart;
+    const sliceFrameIdx = Math.max(0, rawSliceFrameIdx);
     const frameEndMs = this.frameWallMs[sliceFrameIdx % DIM_T];
     const windowMs = (MDX_CONFIG.N_FFT / MDX_CONFIG.SAMPLE_RATE) * 1000;
-    const sliceCapturedAtMs = frameEndMs > 0 ? frameEndMs - windowMs : Date.now() - 1400;
+    const leadingZeroMs =
+      rawSliceFrameIdx < 0
+        ? ((-rawSliceFrameIdx * MDX_CONFIG.HOP) / MDX_CONFIG.SAMPLE_RATE) * 1000
+        : 0;
+    const sliceCapturedAtMs =
+      frameEndMs > 0 ? frameEndMs - windowMs - leadingZeroMs : Date.now() - 1400;
 
     return { tensorData: out, sliceCapturedAtMs };
   }
@@ -511,6 +519,13 @@ export class MdxStreamingStft {
     this.hasPrevTail = true;
 
     return { left: outL, right: outR };
+  }
+
+  /** Clear cached 16ms crossfade tail when synthetic silence bypasses iSTFT synthesis. */
+  clearPrevTail(): void {
+    this.hasPrevTail = false;
+    this.prevTailL.fill(0);
+    this.prevTailR.fill(0);
   }
 
   private computeOneStftFrame(frameEndWallMs: number): void {

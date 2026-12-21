@@ -92,7 +92,8 @@ export class AudioResampler {
       for (let ch = 0; ch < this.inputChannels; ch++) {
         const offset = baseOffset + ch * bytesPerSample;
         if (this.inputFormat === 'f32le') {
-          sum += combined.readFloatLE(offset);
+          const val = combined.readFloatLE(offset);
+          sum += Number.isFinite(val) ? val : 0;
         } else {
           sum += combined.readInt16LE(offset) / 32768;
         }

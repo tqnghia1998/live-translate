@@ -34,13 +34,18 @@ export class NativeWindowCapture extends EventEmitter {
   private stdoutRemainder: Buffer = Buffer.alloc(0);
   private stderrBuffer = '';
   private stopping = false;
+  private startSeq = 0;
 
   async startCapture(
     pid: number,
-    options?: { windowId?: number; fps?: number }
+    options?: { windowId?: number; fps?: number; maxWidth?: number; maxHeight?: number }
   ): Promise<NativeVideoMeta> {
+    const seq = ++this.startSeq;
     if (this.child) {
       await this.stopCapture();
+    }
+    if (seq !== this.startSeq) {
+      throw new Error('Window capture start superseded by a newer capture request.');
     }
 
     const binPath = resolveWindowCaptureBinaryPath();
@@ -56,6 +61,12 @@ export class NativeWindowCapture extends EventEmitter {
     if (typeof options?.windowId === 'number' && options.windowId > 0) {
       args.push('--window-id', String(options.windowId));
     }
+    if (typeof options?.maxWidth === 'number' && options.maxWidth >= 640) {
+      args.push('--max-width', String(Math.round(options.maxWidth)));
+    }
+    if (typeof options?.maxHeight === 'number' && options.maxHeight >= 360) {
+      args.push('--max-height', String(Math.round(options.maxHeight)));
+    }
 
     return new Promise<NativeVideoMeta>((resolve, reject) => {
       let settled = false;
@@ -65,18 +76,31 @@ export class NativeWindowCapture extends EventEmitter {
       const startupTimer = setTimeout(() => {
         if (!settled) {
           settled = true;
-          void this.stopCapture();
+          if (this.child === proc) {
+            void this.stopCapture();
+          } else {
+            try {
+              proc.stdin?.end();
+              proc.kill('SIGTERM');
+            } catch {
+              // Ignore
+            }
+          }
           reject(new Error('Timed out waiting for ScreenCaptureKit window capture to start.'));
         }
       }, 8000);
 
       proc.stdout?.on('data', (chunk: Buffer) => {
-        if (this.stopping || chunk.length === 0) return;
+        if (this.child !== proc || this.stopping || chunk.length === 0) return;
         this.parseFramedStream(chunk);
       });
 
       proc.stderr?.on('data', (chunk: Buffer) => {
+        if (this.child !== proc) return;
         this.stderrBuffer += chunk.toString('utf8');
+        if (this.stderrBuffer.length > 8192) {
+          this.stderrBuffer = this.stderrBuffer.slice(-4096);
+        }
         let idx: number;
         while ((idx = this.stderrBuffer.indexOf('\n')) !== -1) {
           const line = this.stderrBuffer.slice(0, idx).trim();
@@ -116,18 +140,24 @@ export class NativeWindowCapture extends EventEmitter {
 
       proc.on('error', (err) => {
         clearTimeout(startupTimer);
-        this.child = null;
+        const isCurrent = this.child === proc;
+        if (isCurrent) {
+          this.child = null;
+        }
         if (!settled) {
           settled = true;
           reject(err);
-        } else {
+        } else if (isCurrent) {
           this.emit('error', err);
         }
       });
 
       proc.on('close', (code) => {
         clearTimeout(startupTimer);
-        this.child = null;
+        const isCurrent = this.child === proc;
+        if (isCurrent) {
+          this.child = null;
+        }
         if (!settled) {
           settled = true;
           reject(
@@ -136,7 +166,9 @@ export class NativeWindowCapture extends EventEmitter {
             )
           );
         }
-        this.emit('close', code);
+        if (isCurrent) {
+          this.emit('close', code);
+        }
       });
     });
   }
@@ -214,7 +246,9 @@ export class NativeWindowCapture extends EventEmitter {
       });
     });
 
-    this.child = null;
+    if (this.child === proc) {
+      this.child = null;
+    }
   }
 
   emergencyStopSync(): void {

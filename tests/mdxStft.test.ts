@@ -42,6 +42,7 @@ describe('UVR-MDX-NET STFT / iSTFT & Stereo Resampler', () => {
 
     const outputsL: Float32Array[] = [];
     const outputsR: Float32Array[] = [];
+    const hopTimestamps: number[] = [];
     const chunk = 1024;
     const t0 = 1_700_000_000_000;
 
@@ -50,7 +51,9 @@ describe('UVR-MDX-NET STFT / iSTFT & Stereo Resampler', () => {
       const ready = stft.push44k(srcL.subarray(off, off + chunk), srcR.subarray(off, off + chunk), endWallMs);
       if (ready) {
         const { tensorData, sliceCapturedAtMs } = stft.consumeModelInput();
-        expect(sliceCapturedAtMs).toBeGreaterThanOrEqual(t0 - 200);
+        // Account for 5120-sample window (~116ms) + Hop #1's 10-frame right-margin zero prefix (~232ms)
+        expect(sliceCapturedAtMs).toBeGreaterThanOrEqual(t0 - 400);
+        hopTimestamps.push(sliceCapturedAtMs);
         // Identity pass-through (compensate = 1.0) should match input sine cleanly with zero seam clicks
         const synth = stft.synthesizeHopOutput(tensorData, 1.0);
         outputsL.push(synth.left);
@@ -59,6 +62,10 @@ describe('UVR-MDX-NET STFT / iSTFT & Stereo Resampler', () => {
     }
 
     expect(outputsL.length).toBeGreaterThanOrEqual(3);
+    // Hop #1 -> Hop #2 -> Hop #3 timestamps must advance by exact hop duration (no 232ms Hop #1 jump)
+    const hopDurationMs = ((MDX_CONFIG.HOP_FRAMES * MDX_CONFIG.HOP) / sr) * 1000;
+    expect(Math.abs(hopTimestamps[1] - hopTimestamps[0] - hopDurationMs)).toBeLessThan(2);
+    expect(Math.abs(hopTimestamps[2] - hopTimestamps[1] - hopDurationMs)).toBeLessThan(2);
     // Verify steady-state hop #2 matches original RMS and has zero discontinuity at the crossfade seam
     const hop2L = outputsL[1];
     const hop3L = outputsL[2];

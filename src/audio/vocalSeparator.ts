@@ -69,15 +69,37 @@ export class AiVocalSeparator extends EventEmitter {
   private child: ChildProcess | null = null;
   private ready = false;
   private startingPromise: Promise<{ provider: string; loadMs: number }> | null = null;
+  private startEpoch = 0;
+  private cancelStarting: (() => void) | null = null;
+  private idleUnloadTimer: NodeJS.Timeout | null = null;
 
   isReady(): boolean {
     return this.ready && this.child !== null && this.child.connected;
+  }
+
+  /** Reclaim ~400-500 MB ONNX worker RAM automatically if Mute mode stays active for >delayMs. */
+  scheduleIdleUnload(delayMs = 30_000): void {
+    this.cancelIdleUnload();
+    if (!this.child && !this.startingPromise) return;
+    this.idleUnloadTimer = setTimeout(() => {
+      this.idleUnloadTimer = null;
+      this.stop();
+    }, delayMs);
+    this.idleUnloadTimer.unref?.();
+  }
+
+  cancelIdleUnload(): void {
+    if (this.idleUnloadTimer) {
+      clearTimeout(this.idleUnloadTimer);
+      this.idleUnloadTimer = null;
+    }
   }
 
   async ensureStarted(onDownloadProgress?: (pct: number) => void): Promise<{
     provider: string;
     loadMs: number;
   }> {
+    this.cancelIdleUnload();
     if (this.isReady()) {
       return { provider: 'ready', loadMs: 0 };
     }
@@ -85,8 +107,12 @@ export class AiVocalSeparator extends EventEmitter {
       return this.startingPromise;
     }
 
+    const epoch = ++this.startEpoch;
     this.startingPromise = (async () => {
       const modelPath = await ensureVocalModelDownloaded(onDownloadProgress);
+      if (epoch !== this.startEpoch) {
+        throw new Error('AI vocal separator start cancelled.');
+      }
       const workerScript = path.join(__dirname, 'vocalSeparatorWorker.js');
 
       return await new Promise<{ provider: string; loadMs: number }>((resolve, reject) => {
@@ -111,18 +137,38 @@ export class AiVocalSeparator extends EventEmitter {
         });
         this.child = child;
 
+        // Continuously drain child.stderr so ONNX/CoreML native logs can NEVER fill the OS pipe buffer & deadlock!
+        let lastStderr = '';
+        child.stderr?.on('data', (chunk: Buffer) => {
+          lastStderr += chunk.toString('utf8');
+          if (lastStderr.length > 2048) {
+            lastStderr = lastStderr.slice(-1024);
+          }
+        });
+
         const timer = setTimeout(() => {
           if (!settled) {
             settled = true;
+            this.cancelStarting = null;
             this.stop();
             reject(new Error('AI vocal separator worker timed out during initialization.'));
           }
         }, 30_000);
 
+        this.cancelStarting = () => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            this.cancelStarting = null;
+            reject(new Error('AI vocal separator stopped during initialization.'));
+          }
+        };
+
         child.on('message', (msg: Record<string, unknown>) => {
           if (this.child !== child) return;
           if (msg.type === 'ready') {
             clearTimeout(timer);
+            this.cancelStarting = null;
             this.ready = true;
             const info = {
               provider: String(msg.provider || 'cpu'),
@@ -146,11 +192,14 @@ export class AiVocalSeparator extends EventEmitter {
               inferMs: Number(msg.inferMs || 0),
             };
             this.emit('instrumental', evt);
+          } else if (msg.type === 'overloaded') {
+            this.emit('overloaded', { avgInferMs: Number(msg.avgInferMs || 0) });
           } else if (msg.type === 'error') {
             const err = new Error(String(msg.message || 'AI vocal separator error'));
             if (!settled) {
               settled = true;
               clearTimeout(timer);
+              this.cancelStarting = null;
               this.stop();
               reject(err);
               return;
@@ -164,6 +213,7 @@ export class AiVocalSeparator extends EventEmitter {
           if (!settled) {
             settled = true;
             clearTimeout(timer);
+            this.cancelStarting = null;
             this.stop();
             reject(err);
             return;
@@ -175,19 +225,23 @@ export class AiVocalSeparator extends EventEmitter {
           if (this.child !== child) return;
           this.child = null;
           this.ready = false;
-          if (!settled && code !== 0) {
+          if (!settled) {
             settled = true;
             clearTimeout(timer);
+            this.cancelStarting = null;
+            const detail = lastStderr.trim() ? ` (${lastStderr.trim().slice(-200)})` : '';
             reject(
               new Error(
-                `AI vocal separator worker exited unexpectedly (code=${code}, signal=${signal ?? 'none'})`
+                `AI vocal separator worker exited unexpectedly (code=${code}, signal=${signal ?? 'none'})${detail}`
               )
             );
           }
         });
       });
     })().finally(() => {
-      this.startingPromise = null;
+      if (epoch === this.startEpoch) {
+        this.startingPromise = null;
+      }
     });
 
     return this.startingPromise;
@@ -219,7 +273,13 @@ export class AiVocalSeparator extends EventEmitter {
   }
 
   stop(): void {
+    this.cancelIdleUnload();
+    this.startEpoch++;
     this.ready = false;
+    this.startingPromise = null;
+    const cancel = this.cancelStarting;
+    this.cancelStarting = null;
+    if (cancel) cancel();
     const c = this.child;
     this.child = null;
     if (c) {

@@ -1,3 +1,4 @@
+import os from 'node:os';
 import { MDX_CONFIG, MdxStreamingStft, StereoCubicResampler } from './mdxStft';
 
 interface WorkerPcmMessage {
@@ -31,7 +32,21 @@ let byteRemainder = new Uint8Array(0);
 
 // Serialize ONNX inference passes without blocking incoming STFT accumulation
 let inferenceBusy = false;
-let pendingHops: Array<{ tensorCopy: Float32Array; sliceCapturedAtMs: number; outRate: number }> = [];
+let resetEpoch = 0;
+let pendingHops: Array<{
+  tensorCopy: Float32Array;
+  sliceCapturedAtMs: number;
+  outRate: number;
+  epoch: number;
+  silent: boolean;
+}> = [];
+let currentHopPeak = 0;
+let consecutiveSilentHops = 0;
+let consecutiveSlowHops = 0;
+let slowHopInferSumMs = 0;
+const HOP_REALTIME_BUDGET_MS = Math.round(
+  ((MDX_CONFIG.HOP_FRAMES * MDX_CONFIG.HOP) / MDX_CONFIG.SAMPLE_RATE) * 1000
+);
 
 function sendToParent(msg: Record<string, unknown>): void {
   if (typeof process.send === 'function' && process.connected) {
@@ -49,10 +64,13 @@ async function loadSession(filePath: string): Promise<void> {
     eps: import('onnxruntime-node').InferenceSession.ExecutionProviderConfig[];
   }> = [];
   if (process.platform === 'darwin') {
+    // Apple Silicon (arm64): pin CoreML to Neural Engine + CPU so GPU stays 100% free for video compositing.
+    // Intel Mac (x64): no Neural Engine exists, so use 'ALL' to leverage Metal GPU acceleration!
+    const computeUnits = process.arch === 'arm64' ? 'CPU_AND_NEURAL_ENGINE' : 'ALL';
     candidates.push({
       label: 'coreml',
       eps: [
-        { name: 'coreml', modelFormat: 'MLProgram', computeUnits: 'ALL' } as unknown as string,
+        { name: 'coreml', modelFormat: 'MLProgram', computeUnits } as unknown as string,
         'cpu',
       ],
     });
@@ -65,6 +83,10 @@ async function loadSession(filePath: string): Promise<void> {
   candidates.push({ label: 'cpu', eps: ['cpu'] });
 
   const useArena = process.env.VOCAL_USE_ARENA === '1';
+  // Cap ONNX CPU thread pool to <= half of system cores (1..4) so 4-core Windows / Intel laptops
+  // never starve Electron, Chrome/YouTube, or the AudioWorklet when CPU ops execute!
+  const cpuCount = Math.max(1, os.cpus().length);
+  const intraOpNumThreads = Math.max(1, Math.min(4, Math.floor(cpuCount / 2)));
   let lastErr: unknown = null;
   for (const cand of candidates) {
     try {
@@ -74,6 +96,8 @@ async function loadSession(filePath: string): Promise<void> {
         // Enable fast BFCArena (~300ms CoreML) under standalone Node; disable under Electron PartitionAlloc
         enableCpuMemArena: useArena,
         enableMemPattern: useArena,
+        intraOpNumThreads,
+        interOpNumThreads: 1,
       });
       inputName = session.inputNames[0] || 'input';
       outputName = session.outputNames[0] || 'output';
@@ -102,11 +126,16 @@ async function loadSession(filePath: string): Promise<void> {
 }
 
 function resetStreamingState(): void {
+  resetEpoch++;
   stft.reset();
   downResampler.reset();
   upResampler.reset();
   byteRemainder = new Uint8Array(0);
-  pendingHops = [];
+  pendingHops.length = 0;
+  currentHopPeak = 0;
+  consecutiveSilentHops = 0;
+  consecutiveSlowHops = 0;
+  slowHopInferSumMs = 0;
 }
 
 async function drainInferenceQueue(): Promise<void> {
@@ -114,18 +143,40 @@ async function drainInferenceQueue(): Promise<void> {
   inferenceBusy = true;
   try {
     while (pendingHops.length > 0 && session) {
-      // Keep max 2 hops queued so slower CPUs never build unbounded lag
-      if (pendingHops.length > 2) {
-        pendingHops = pendingHops.slice(-2);
+      // Keep max 1 queued hop so sudden CPU spikes never stack multi-second stale inference debt
+      if (pendingHops.length > 1) {
+        pendingHops.splice(0, pendingHops.length - 1);
       }
       const job = pendingHops.shift()!;
+      if (job.epoch !== resetEpoch) continue;
       const t0 = performance.now();
+
+      // Silence short-circuit: skip neural inference completely on pure silence (< -56 dBFS) -> 0% CPU/ANE!
+      if (job.silent) {
+        stft.clearPrevTail();
+        const silentFrames = Math.round(
+          ((MDX_CONFIG.HOP_FRAMES * MDX_CONFIG.HOP) / MDX_CONFIG.SAMPLE_RATE) * job.outRate
+        );
+        const silentInterleaved = new Float32Array(silentFrames * 2);
+        sendToParent({
+          type: 'instrumental',
+          pcmFloat32: new Uint8Array(silentInterleaved.buffer),
+          sampleRate: job.outRate,
+          channels: 2,
+          capturedAtMs: job.sliceCapturedAtMs,
+          inferMs: 0,
+        });
+        continue;
+      }
+
       const tensor = new ort.Tensor(
         'float32',
         job.tensorCopy,
         [1, 4, MDX_CONFIG.DIM_F, MDX_CONFIG.DIM_T]
       );
       const result = await session.run({ [inputName]: tensor });
+      // Drop stale result if a reset or sample-rate change occurred mid-inference!
+      if (job.epoch !== resetEpoch) continue;
       const outData = result[outputName].data as Float32Array;
       const synth = stft.synthesizeHopOutput(outData);
       const up = upResampler.process(synth.left, synth.right);
@@ -149,6 +200,23 @@ async function drainInferenceQueue(): Promise<void> {
         capturedAtMs: job.sliceCapturedAtMs,
         inferMs,
       });
+
+      // Self-protection for low-spec PCs / older Intel Macs without fast GPU/ANE:
+      // if 4 consecutive hops exceed real-time budget (>1400ms for a 1486ms hop), notify parent
+      // to gracefully fall back to Mute mode instead of pegging CPU at 100% with stuttering BGM!
+      if (inferMs > HOP_REALTIME_BUDGET_MS - 80) {
+        consecutiveSlowHops++;
+        slowHopInferSumMs += inferMs;
+        if (consecutiveSlowHops >= 4) {
+          const avgInferMs = Math.round(slowHopInferSumMs / consecutiveSlowHops);
+          consecutiveSlowHops = 0;
+          slowHopInferSumMs = 0;
+          sendToParent({ type: 'overloaded', avgInferMs });
+        }
+      } else {
+        consecutiveSlowHops = 0;
+        slowHopInferSumMs = 0;
+      }
     }
   } catch (err) {
     sendToParent({
@@ -165,12 +233,15 @@ function handlePcm(msg: WorkerPcmMessage): void {
 
   const sr = msg.sampleRate > 0 ? msg.sampleRate : 48000;
   if (sr !== inputRate) {
+    resetEpoch++;
     inputRate = sr;
     downResampler = new StereoCubicResampler(sr, MDX_CONFIG.SAMPLE_RATE);
     upResampler = new StereoCubicResampler(MDX_CONFIG.SAMPLE_RATE, sr);
     stft.reset();
     byteRemainder = new Uint8Array(0);
-    pendingHops = [];
+    pendingHops.length = 0;
+    currentHopPeak = 0;
+    consecutiveSilentHops = 0;
   }
 
   const channels = Math.max(1, msg.channels);
@@ -200,14 +271,22 @@ function handlePcm(msg: WorkerPcmMessage): void {
   if (channels >= 2) {
     for (let f = 0; f < frames; f++) {
       const base = f * channels * 4;
-      inL[f] = view.getFloat32(base, true);
-      inR[f] = view.getFloat32(base + 4, true);
+      const l = view.getFloat32(base, true);
+      const r = view.getFloat32(base + 4, true);
+      inL[f] = l;
+      inR[f] = r;
+      const al = l < 0 ? -l : l;
+      const ar = r < 0 ? -r : r;
+      if (al > currentHopPeak) currentHopPeak = al;
+      if (ar > currentHopPeak) currentHopPeak = ar;
     }
   } else {
     for (let f = 0; f < frames; f++) {
       const s = view.getFloat32(f * 4, true);
       inL[f] = s;
       inR[f] = s;
+      const a = s < 0 ? -s : s;
+      if (a > currentHopPeak) currentHopPeak = a;
     }
   }
 
@@ -215,10 +294,18 @@ function handlePcm(msg: WorkerPcmMessage): void {
   const hopReady = stft.push44k(down.left, down.right, msg.capturedAtMs);
   if (hopReady) {
     const { tensorData, sliceCapturedAtMs } = stft.consumeModelInput();
+    const rawSilent = currentHopPeak < 0.0015;
+    currentHopPeak = 0;
+    // Keep 1-hop silence hangover so the 10-frame (~232ms) right-margin BGM tail finishes cleanly
+    // before short-circuiting ONNX inference on sustained silence!
+    consecutiveSilentHops = rawSilent ? consecutiveSilentHops + 1 : 0;
+    const isSilentHop = consecutiveSilentHops >= 2;
     pendingHops.push({
-      tensorCopy: Float32Array.from(tensorData),
+      tensorCopy: isSilentHop ? new Float32Array(0) : Float32Array.from(tensorData),
       sliceCapturedAtMs,
       outRate: inputRate,
+      epoch: resetEpoch,
+      silent: isSilentHop,
     });
     void drainInferenceQueue();
   }
