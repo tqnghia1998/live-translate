@@ -92,6 +92,7 @@ export class SonioxTranslationPipeline extends EventEmitter {
   private sentAudioStreamMs = 0;
   private lastAudioFrameWallMs = 0;
   private audioClockSamples: Array<{ streamMs: number; wallMs: number }> = [];
+  private runtimeSpeedOverride: number | null = null;
 
   constructor(options: SonioxPipelineOptions) {
     super();
@@ -192,6 +193,7 @@ export class SonioxTranslationPipeline extends EventEmitter {
     }
 
     if (patch.ttsSpeed !== undefined) {
+      this.runtimeSpeedOverride = null;
       this.ttsClient?.setSpeed?.(patch.ttsSpeed);
     }
 
@@ -220,6 +222,20 @@ export class SonioxTranslationPipeline extends EventEmitter {
 
   setCinemaRawPassthrough(enabled: boolean): void {
     this.cinemaRawPassthrough = enabled;
+  }
+
+  /**
+   * Temporarily override TTS synthesis speed without mutating persisted settings
+   * (used to smoothly drain >1.1s live playout backlogs with 0ms interruption).
+   */
+  setRuntimeSpeedOverride(speed: number | null): void {
+    this.runtimeSpeedOverride =
+      typeof speed === 'number' && Number.isFinite(speed)
+        ? Math.max(0.7, Math.min(1.3, speed))
+        : null;
+    const effective =
+      this.runtimeSpeedOverride ?? this.config.ttsSpeed ?? SONIOX_CONFIG.DEFAULT_TTS_SPEED;
+    this.ttsClient?.setSpeed?.(effective);
   }
 
   async prewarm(): Promise<HandshakeTelemetry> {
@@ -346,6 +362,7 @@ export class SonioxTranslationPipeline extends EventEmitter {
     this.sentAudioStreamMs = 0;
     this.lastAudioFrameWallMs = 0;
     this.audioClockSamples = [];
+    this.runtimeSpeedOverride = null;
     this.speakerAssigner.reset();
     this.clearSttReconnectTimer();
     this.sttReconnectAttempts = 0;
@@ -422,11 +439,14 @@ export class SonioxTranslationPipeline extends EventEmitter {
   }
 
   private createTtsClient(): TtsClientLike {
+    const effectiveSpeed =
+      this.runtimeSpeedOverride ?? this.config.ttsSpeed ?? SONIOX_CONFIG.DEFAULT_TTS_SPEED;
+
     if (this.customTtsClientFactory) {
       return this.customTtsClientFactory({
         apiKey: this.config.apiKey,
         initialLanguage: this.targetLanguage,
-        speed: this.config.ttsSpeed,
+        speed: effectiveSpeed,
         model: this.config.ttsModel,
         wsUrl: this.config.ttsWsUrl,
         keepaliveIntervalMs: this.keepaliveIntervalMs,
@@ -438,7 +458,7 @@ export class SonioxTranslationPipeline extends EventEmitter {
       return new CartesiaTtsClient({
         apiKey: (this.config.cartesiaApiKey || '').trim(),
         initialLanguage: this.targetLanguage,
-        speed: this.config.ttsSpeed,
+        speed: effectiveSpeed,
         model: this.config.cartesiaModel,
         voiceId: this.config.cartesiaVoiceId,
         voiceResolver: (speakerId) => {
@@ -456,7 +476,7 @@ export class SonioxTranslationPipeline extends EventEmitter {
     return new SonioxTtsClient({
       apiKey: this.config.apiKey,
       initialLanguage: this.targetLanguage,
-      speed: this.config.ttsSpeed,
+      speed: effectiveSpeed,
       model: this.config.ttsModel,
       voiceResolver: (speakerId, lang) => {
         const slot = this.speakerAssigner.resolveSlot(speakerId);

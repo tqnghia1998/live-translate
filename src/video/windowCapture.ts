@@ -160,11 +160,15 @@ export class NativeWindowCapture extends EventEmitter {
         }
         if (!settled) {
           settled = true;
-          reject(
-            new Error(
-              `Native window_capture exited prematurely (code=${code ?? 'unknown'}): ${this.stderrBuffer.trim()}`
-            )
-          );
+          if (this.stopping || seq !== this.startSeq) {
+            reject(new Error('Native video start cancelled.'));
+          } else {
+            reject(
+              new Error(
+                `Native window_capture exited prematurely (code=${code ?? 'unknown'}): ${this.stderrBuffer.trim()}`
+              )
+            );
+          }
         }
         if (isCurrent) {
           this.emit('close', code);

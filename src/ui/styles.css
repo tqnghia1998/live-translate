@@ -321,12 +321,43 @@ body.platform-win32 .header-right {
   color: #ffffff;
   font-size: 12px;
   font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
   cursor: pointer;
-  transition: filter 0.15s, background 0.15s;
+  transition: filter 0.15s, background 0.15s, opacity 0.15s;
 }
 
-.primary-btn:hover {
+.primary-btn:hover:not(:disabled) {
   filter: brightness(1.1);
+}
+
+.primary-btn:disabled {
+  opacity: 0.7;
+  cursor: not-allowed;
+}
+
+.primary-btn.loading {
+  cursor: wait;
+}
+
+.primary-btn.loading::before {
+  content: '';
+  width: 11px;
+  height: 11px;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-top-color: #ffffff;
+  border-radius: 50%;
+  animation: btn-spin 0.75s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes btn-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .primary-btn.stop {
@@ -444,6 +475,7 @@ body.platform-win32 .header-right {
 
 /* Header Live Sync Status Pill */
 .aud-pill {
+  position: relative;
   height: 28px;
   padding: 0 9px;
   display: inline-flex;
@@ -458,6 +490,26 @@ body.platform-win32 .header-right {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   flex-shrink: 0;
+  cursor: default;
+}
+
+.aud-pill[data-tooltip]:hover::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  z-index: 9999;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(15, 19, 28, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+  color: #e2e8f0;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.45;
+  white-space: pre;
+  pointer-events: none;
 }
 
 .aud-pill::before {

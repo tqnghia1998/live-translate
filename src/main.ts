@@ -973,13 +973,13 @@ function registerIpcHandlers(): void {
         mainWindow && !mainWindow.isDestroyed()
           ? screen.getDisplayMatching(mainWindow.getBounds()).displayFrequency
           : screen.getPrimaryDisplay().displayFrequency;
-      // Standard machines: crisp 1080p60; low-capacity / Intel / 8GB laptops: smooth 720p30
+      // Standard machines: crisp native Retina up to 4K@60; low-capacity / Intel / 8GB laptops: smooth 720p30
       const targetFps =
         HARDWARE_TIER === 'light'
           ? 30
           : Math.max(30, Math.min(60, Math.round(displayFreq || 60)));
-      const maxWidth = HARDWARE_TIER === 'light' ? 1280 : 1920;
-      const maxHeight = HARDWARE_TIER === 'light' ? 720 : 1080;
+      const maxWidth = HARDWARE_TIER === 'light' ? 1280 : 3840;
+      const maxHeight = HARDWARE_TIER === 'light' ? 720 : 2160;
 
       const meta = await nativeVideoCapture.startCapture(params.pid, {
         windowId: params.windowId,
@@ -1152,6 +1152,16 @@ function registerIpcHandlers(): void {
     }
     broadcastState();
     return settings;
+  });
+
+  ipcMain.on('audio:setBacklogSpeedBoost', (_e, boost: boolean) => {
+    if (!pipeline || !isRunning) return;
+    if (boost) {
+      const base = sonioxConfig.ttsSpeed ?? SONIOX_CONFIG.DEFAULT_TTS_SPEED;
+      pipeline.setRuntimeSpeedOverride(Math.min(1.3, Math.max(base, 1.28)));
+    } else {
+      pipeline.setRuntimeSpeedOverride(null);
+    }
   });
 
   ipcMain.handle('audio:setMultiSpeakerVoices', async (_e, enabled: boolean) => {

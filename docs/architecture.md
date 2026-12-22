@@ -26,7 +26,7 @@ Target App Window (optional Lip-Sync Cinema mode)
        ├─ stdout: 21-byte framed H.264 packets ──► src/video/windowCapture.ts ──► IPC video:nativeFrame
        │    └─ Renderer EncodedDelayQueue + LiveLipSyncMath ──► WebCodecs VideoDecoder ──► <canvas>
        └─ stderr: NDJSON events (ready, error)
-  (Fallback when native capture is unavailable: Electron desktopCapturer via video:resolveWindowForApp)
+  (Fallback when native capture is unavailable: Electron desktopCapturer via video:resolveWindowForApp, capped at 3840×2160@60 on standard tier / 1280×720@30 on light tier)
 ```
 
 ---
@@ -62,7 +62,7 @@ Target App Window (optional Lip-Sync Cinema mode)
 - **macOS out-of-tree audio routing (`coreaudio_tap.swift`):** Beyond ancestor/descendant PID matching, `com.apple.Safari` maps to `com.apple.WebKit.GPU` / `com.apple.WebKit.WebContent`, `com.apple.FaceTime` maps to `com.apple.avconferenced` (`ppid=1`), and Chrome PWAs (`com.google.Chrome.app.*`) map to `com.google.Chrome` / `com.google.Chrome.helper*`.
 
 ### 2. Cursor-Free Window Video Capture (`window_capture`, macOS)
-- **CLI:** `--pid <pid> [--window-id <id>] [--fps <15..60>] [--max-width <640..1920>] [--max-height <360..1080>]` (default `60` fps, `1920×1080` @ `8 Mbps` on standard systems; `30` fps, `1280×720` @ `4 Mbps` on `light` hardware tier: ≤8 GB RAM, ≤4 cores, or Intel Mac)
+- **CLI:** `--pid <pid> [--window-id <id>] [--fps <15..60>] [--max-width <640..3840>] [--max-height <360..2160>]` (default `60` fps, native Retina up to `3840×2160` @ `18 Mbps` on standard systems, `10 Mbps` for `1080p60` (`width <= 1920`), and `30` fps / `1280×720` @ `4 Mbps` on `light` hardware tier: ≤8 GB RAM, ≤4 cores, or Intel Mac)
 - **`stdin` commands:** `STOP\n` (or EOF).
 - **`stderr` NDJSON events** (parsed in `src/video/windowCapture.ts`):
   - `{"type":"ready","width":number,"height":number,"fps":number,"windowId":number,"windowTitle":string,"showsCursor":false}`
@@ -108,7 +108,7 @@ avDeltaMs = liveAudioDelayMs - liveVisualDelayMs   (>0: audio behind visual; <0:
 
 - Transit time (`Date.now() - frame.capturedAtMs`) is subtracted when stamping each frame's `effCapPerf` on arrival so IPC/encode transit isn't double-counted.
 - Pairing each phrase's own `phraseSynthLatencyMs` (`>= 600ms`) with its own un-padded `phrasePrePushWaitMs` eliminates double-counting when pipelined TTS chunks arrive behind a queued utterance.
-- Early phrases (arriving faster than live Cinema `Vis` while worklet queue `< 120 ms`) receive bounded alignment silence (`≤ 550 ms`) inside `src/ui/pcm-worklet.js` so voice lands on the delayed speaker's lips without ratcheting `Vis` upward; conversely, queues `> 120 ms` losslessly compress internal dead pauses (`< -46 dBFS`) at 5:1 (or 7:1 when `> 600 ms`).
+- Early phrases (arriving faster than live Cinema `Vis` while worklet queue `< 120 ms`) receive bounded alignment silence (`≤ 550 ms`) inside `src/ui/pcm-worklet.js` so voice lands on the delayed speaker's lips without ratcheting `Vis` upward; conversely, queues `> 120 ms` losslessly compress internal dead pauses (`< -46 dBFS`) at 5:1 (or 7:1 when `> 600 ms`). For sustained playout backlogs (`queueMs >= 1100 ms` for `500 ms`), the renderer sends `audio:setBacklogSpeedBoost(true)` to temporarily boost TTS speed via `SonioxTranslationPipeline.setRuntimeSpeedOverride(min(1.3, max(base, 1.28)))` (0 ms interruption, no persisted-setting mutation, `2.5 s` toggle cooldown) and clears it once `queueMs <= 450 ms`.
 - `visualBiasMsEma` measures the exact residual `(drawnFrameAge - (poppedTargetDelay + 30))` per drawn frame (zero overshoot) and subtracts it from `targetVideoDelayMs` with a `35 ms` deadband and `45–260 ms/s` steady slew (up to `420 ms/s` during early warmup), never snapping once the first video frame is visible.
 
 ---
@@ -118,6 +118,7 @@ avDeltaMs = liveAudioDelayMs - liveVisualDelayMs   (>0: audio behind visual; <0:
 `BrowserWindow` runs with `contextIsolation: true`, `nodeIntegration: false`, exposing `window.translatorAPI`:
 
 - **Invoke (`ipcMain.handle`):** `translator:getState`, `translator:prewarm`, `translator:switchApp`, `translator:start`, `translator:stop`, `translator:setTargetLanguage`, `apps:list` (filtered to apps with `isProducingAudio === true`, plus the active tapped app while recording), `video:resolveWindowForApp`, `video:startNative`, `video:stopNative`, `window:setSyncMode`, `window:togglePin`, `audio:setSoundMode`, `audio:setOriginalMuted`, `audio:setRemoveVoiceOnly`, `audio:setOriginalVolume`, `audio:setPlayTranslatedVoice`, `audio:setMultiSpeakerVoices`, `config:setCredentials`, `usage:getSnapshot`, `usage:resetAll`, `usage:openBilling`.
+- **Send (`ipcMain.on`):** `audio:setBacklogSpeedBoost`.
 - **Push events (`webContents.send`):** `translator:state`, `translator:usage`, `translator:subtitle`, `translator:telemetry`, `translator:toast`, `audio:translated`, `audio:bgm`, `audio:rawPcm`, `audio:rawPassWindow`, `audio:interrupted`, `audio:level`, `audio:outputRoute`, `video:nativeFrame`.
 
 ---

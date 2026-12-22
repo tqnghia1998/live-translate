@@ -79,8 +79,15 @@ final class AnnexBH264Encoder: @unchecked Sendable {
         let keyInterval = max(60, fps * 3)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: keyInterval))
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 3.0))
-        // Scale bitrate cleanly: 8 Mbps for 1080p60, 4 Mbps for 720p/30fps low-spec mode
-        let targetBitrate = (self.width <= 1280 || fps <= 30) ? 4_000_000 : 8_000_000
+        // Scale bitrate cleanly: 18 Mbps for Retina/QHD/4K, 10 Mbps for 1080p60, 4 Mbps for 720p/30fps low-spec mode
+        let targetBitrate: Int
+        if self.width <= 1280 || fps <= 30 {
+            targetBitrate = 4_000_000
+        } else if self.width <= 1920 {
+            targetBitrate = 10_000_000
+        } else {
+            targetBitrate = 18_000_000
+        }
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: targetBitrate))
 
         // Explicit BT.709 colorimetry tags for accurate colors in WebCodecs VideoDecoder
@@ -278,12 +285,12 @@ final class WindowCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
     private var isReconfiguring = false
     private var stopped = false
 
-    init(targetPid: pid_t, targetWindowId: CGWindowID?, fps: Int32, maxWidth: Int32 = 1920, maxHeight: Int32 = 1080) {
+    init(targetPid: pid_t, targetWindowId: CGWindowID?, fps: Int32, maxWidth: Int32 = 3840, maxHeight: Int32 = 2160) {
         self.targetPid = targetPid
         self.targetWindowId = targetWindowId
         self.targetFps = fps
-        self.maxOutWidth = Double(max(640, min(1920, maxWidth)))
-        self.maxOutHeight = Double(max(360, min(1080, maxHeight)))
+        self.maxOutWidth = Double(max(640, min(3840, maxWidth)))
+        self.maxOutHeight = Double(max(360, min(2160, maxHeight)))
     }
 
     private static func displayScaleForRect(_ frame: CGRect) -> Double {
@@ -312,8 +319,8 @@ final class WindowCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
         pointWidth: Double,
         pointHeight: Double,
         scaleFactor: Double,
-        maxWidth: Double = 1920.0,
-        maxHeight: Double = 1080.0
+        maxWidth: Double = 3840.0,
+        maxHeight: Double = 2160.0
     ) -> (Int32, Int32) {
         let clampedScale = max(1.0, min(2.0, scaleFactor))
         let srcW = max(160.0, pointWidth * clampedScale)
@@ -542,16 +549,16 @@ struct WindowCaptureCLI {
             fps = min(60, parsed)
         }
 
-        var maxWidth: Int32 = 1920
+        var maxWidth: Int32 = 3840
         if let wIdx = args.firstIndex(of: "--max-width"), wIdx + 1 < args.count,
-           let parsed = Int32(args[wIdx + 1]), parsed >= 640, parsed <= 1920
+           let parsed = Int32(args[wIdx + 1]), parsed >= 640, parsed <= 3840
         {
             maxWidth = parsed
         }
 
-        var maxHeight: Int32 = 1080
+        var maxHeight: Int32 = 2160
         if let hIdx = args.firstIndex(of: "--max-height"), hIdx + 1 < args.count,
-           let parsed = Int32(args[hIdx + 1]), parsed >= 360, parsed <= 1080
+           let parsed = Int32(args[hIdx + 1]), parsed >= 360, parsed <= 2160
         {
             maxHeight = parsed
         }

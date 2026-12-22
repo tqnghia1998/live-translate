@@ -117,6 +117,7 @@ export interface TranslatorAPI {
   setOriginalVolume(volume: number): Promise<PlaybackSettings>;
   setPlayTranslatedVoice(enabled: boolean): Promise<PlaybackSettings>;
   setMultiSpeakerVoices(enabled: boolean): Promise<boolean>;
+  setBacklogSpeedBoost(boost: boolean): void;
   setCredentials(params: {
     apiKey?: string;
     ttsProvider?: TtsProvider;
@@ -170,6 +171,7 @@ const api: TranslatorAPI = {
   setOriginalVolume: (volume) => ipcRenderer.invoke('audio:setOriginalVolume', volume),
   setPlayTranslatedVoice: (enabled) => ipcRenderer.invoke('audio:setPlayTranslatedVoice', enabled),
   setMultiSpeakerVoices: (enabled) => ipcRenderer.invoke('audio:setMultiSpeakerVoices', enabled),
+  setBacklogSpeedBoost: (boost) => ipcRenderer.send('audio:setBacklogSpeedBoost', boost),
   setCredentials: (params) => ipcRenderer.invoke('config:setCredentials', params),
   togglePin: () => ipcRenderer.invoke('window:togglePin'),
   getUsageSnapshot: () => ipcRenderer.invoke('usage:getSnapshot'),

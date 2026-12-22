@@ -911,8 +911,7 @@ function renderState(snapshot: TranslatorStateSnapshot): void {
       : 'CARTESIA_API_KEY';
   }
 
-  startStopBtn.textContent = snapshot.running ? 'Stop' : 'Start';
-  startStopBtn.classList.toggle('stop', snapshot.running);
+  renderStartStopButton(snapshot.running);
 
   targetLangSelect.value = snapshot.targetLanguage;
 
@@ -965,6 +964,9 @@ function renderState(snapshot: TranslatorStateSnapshot): void {
   lastRunningState = snapshot.running;
 
   if (!snapshot.running) {
+    backlogBoostActive = false;
+    backlogHighSincePerf = 0;
+    lastBacklogTogglePerf = 0;
     audioEngine.flushAll();
     clearMovieSubtitles();
     audPill.className = 'aud-pill hidden';
@@ -1212,14 +1214,42 @@ usageBillingBtn.addEventListener('click', () => {
   void api.openBillingPage();
 });
 
-startStopBtn.addEventListener('click', async () => {
-  if (!state || startStopBtn.disabled) return;
-  if (state.running) {
+type StartStopPending = 'starting' | 'stopping' | null;
+let startStopPending: StartStopPending = null;
+
+function renderStartStopButton(running: boolean): void {
+  if (startStopPending === 'starting') {
     startStopBtn.disabled = true;
+    startStopBtn.classList.add('loading');
+    startStopBtn.classList.remove('stop');
+    startStopBtn.textContent = 'Starting…';
+    startStopBtn.setAttribute('aria-busy', 'true');
+    return;
+  }
+  if (startStopPending === 'stopping') {
+    startStopBtn.disabled = true;
+    startStopBtn.classList.add('loading', 'stop');
+    startStopBtn.textContent = 'Stopping…';
+    startStopBtn.setAttribute('aria-busy', 'true');
+    return;
+  }
+  startStopBtn.disabled = false;
+  startStopBtn.classList.remove('loading');
+  startStopBtn.classList.toggle('stop', running);
+  startStopBtn.textContent = running ? 'Stop' : 'Start';
+  startStopBtn.removeAttribute('aria-busy');
+}
+
+startStopBtn.addEventListener('click', async () => {
+  if (!state || startStopBtn.disabled || startStopPending !== null) return;
+  if (state.running) {
+    startStopPending = 'stopping';
+    renderStartStopButton(true);
     try {
       await api.stopTranslation();
     } finally {
-      startStopBtn.disabled = false;
+      startStopPending = null;
+      renderStartStopButton(Boolean(state?.running));
     }
     return;
   }
@@ -1245,7 +1275,8 @@ startStopBtn.addEventListener('click', async () => {
     : `Connecting to ${targetApp.name}…`;
   translatedCaptionEl.textContent = 'Listening for speech…';
 
-  startStopBtn.disabled = true;
+  startStopPending = 'starting';
+  renderStartStopButton(false);
   try {
     await api.startTranslation({
       pid: targetApp.pid,
@@ -1258,7 +1289,8 @@ startStopBtn.addEventListener('click', async () => {
   } catch (err) {
     showToast('error', err instanceof Error ? err.message : String(err));
   } finally {
-    startStopBtn.disabled = false;
+    startStopPending = null;
+    renderStartStopButton(Boolean(state?.running));
   }
 });
 
@@ -1504,6 +1536,10 @@ function evictOldestMapEntries<K, V>(map: Map<K, V>, maxSize: number): void {
   }
 }
 
+let backlogBoostActive = false;
+let backlogHighSincePerf = 0;
+let lastBacklogTogglePerf = 0;
+
 function isVideoRelayActive(): boolean {
   return nativeVideoActive || activeVideoStream !== null || renderRafId !== null;
 }
@@ -1514,6 +1550,30 @@ audioEngine.setQueueDepthCallback((info) => {
     workletPrimed = primed;
   }
   lipSyncMath.recordAudioPlayoutQueue(queueMs, hwOutMs, prePushWaitMs, synthLatencyMs);
+
+  // Smooth backlog catchup via 0ms-interruption TTS speed boost (no worklet chopping)
+  if (state?.running) {
+    const nowPerf = performance.now();
+    if (!backlogBoostActive) {
+      if (queueMs >= 1100) {
+        if (backlogHighSincePerf === 0) backlogHighSincePerf = nowPerf;
+        if (nowPerf - backlogHighSincePerf >= 500 && nowPerf - lastBacklogTogglePerf >= 2500) {
+          backlogBoostActive = true;
+          lastBacklogTogglePerf = nowPerf;
+          api.setBacklogSpeedBoost(true);
+        }
+      } else {
+        backlogHighSincePerf = 0;
+      }
+    } else {
+      backlogHighSincePerf = 0;
+      if (queueMs <= 450 && nowPerf - lastBacklogTogglePerf >= 2500) {
+        backlogBoostActive = false;
+        lastBacklogTogglePerf = nowPerf;
+        api.setBacklogSpeedBoost(false);
+      }
+    }
+  }
 
   // Compensate scheduled subtitle timestamps whenever 5:1 pause trimming removes silence from the worklet!
   if (typeof trimmedMs === 'number' && trimmedMs > 0) {
@@ -1621,11 +1681,13 @@ function updateSyncStatusTooltip(): void {
           ? `audio ${b.avDeltaMs}ms behind video`
           : `audio ${absDelta}ms ahead of video`;
     const biasTag = b.visualBiasMs !== 0 ? ` + ${b.visualBiasMs}ms bias` : '';
-    audPill.title =
+    const tooltipText =
       `${audSec}s behind live · ${offsetDesc} · ${currentFps}fps\n` +
       `Video delay: ${visSec}s (${Math.round(delayQueue.getDelayMs())}ms queue + 30ms display${biasTag}; ${b.decodeMs}ms decode pre-absorbed)\n` +
       `Audio delay: ${audSec}s (25ms tap + ${b.translationMs}ms translate + ${b.playoutMs}ms buffer + ${b.hwOutMs}ms output${hwTag}${backlogTag})\n` +
       `Sync offset: ${sign}${b.avDeltaMs}ms`;
+    audPill.dataset.tooltip = tooltipText;
+    audPill.removeAttribute('title');
 
     audioEngine.setBackgroundDelayMs(
       Math.max(25, b.liveVisualDelayMs - 25 - audioEngine.getBgmHardwareOutputLatencyMs())
@@ -1634,9 +1696,10 @@ function updateSyncStatusTooltip(): void {
     audValueEl.textContent = `${delayShortSec}s delay`;
     audFpsEl.textContent = '';
     audPill.className = 'aud-pill';
-    audPill.title =
+    audPill.dataset.tooltip =
       `${audSec}s behind live\n` +
       `25ms tap + ${b.translationMs}ms translate + ${b.playoutMs}ms buffer + ${b.hwOutMs}ms output${hwTag}${backlogTag}`;
+    audPill.removeAttribute('title');
   }
 }
 
@@ -2239,8 +2302,8 @@ async function startVideoCaptureForWindow(
         mandatory: {
           chromeMediaSource: 'desktop',
           chromeMediaSourceId: sourceId,
-          maxWidth: isLightTier ? 1280 : 1920,
-          maxHeight: isLightTier ? 720 : 1080,
+          maxWidth: isLightTier ? 1280 : 3840,
+          maxHeight: isLightTier ? 720 : 2160,
           maxFrameRate: isLightTier ? 30 : 60,
         },
       },
