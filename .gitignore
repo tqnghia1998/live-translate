@@ -4,3 +4,4 @@ native/bin/
 .env
 *.log
 .DS_Store
+.tmp/
