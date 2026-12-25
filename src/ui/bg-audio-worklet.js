@@ -59,6 +59,7 @@ class BgAudioProcessor extends AudioWorkletBase {
     this.rawRightRing = new Float32Array(this.cap);
     this.rawTotalWritten = 0;
     this.rawTotalRead = 0;
+    this.rawPlayedThrough = 0;
     this.rawPrimed = false;
     this.rawEndWallMs = 0;
     this.rawStep = 1.0;
@@ -115,6 +116,8 @@ class BgAudioProcessor extends AudioWorkletBase {
         }
       } else if (msg.type === 'flush') {
         this.flushAll();
+      } else if (msg.type === 'flushRaw') {
+        this.flushRaw();
       }
     };
   }
@@ -134,8 +137,13 @@ class BgAudioProcessor extends AudioWorkletBase {
     this.xfadeRemaining = 0;
     this.fadeInRemaining = 0;
     this.startupDelaySamples = 0;
+    this.flushRaw();
+  }
+
+  flushRaw() {
     this.rawTotalWritten = 0;
     this.rawTotalRead = 0;
+    this.rawPlayedThrough = 0;
     this.rawPrimed = false;
     this.rawEndWallMs = 0;
     this.rawStep = 1.0;
@@ -218,10 +226,11 @@ class BgAudioProcessor extends AudioWorkletBase {
     if (lag > maxLag) {
       this.rawTotalRead = this.rawTotalWritten - desiredLag;
       this.rawStep = 1.0;
-    } else if (Math.abs(err) > this.sr * 0.3 && this.rawMix < 0.01) {
-      // Silent snap while raw voice is muted (zero audible artifact!)
-      this.rawTotalRead = Math.max(0, this.rawTotalWritten - desiredLag);
-      this.rawStep = 1.0;
+    } else if (Math.abs(err) > this.sr * 0.3 && this.rawMix === 0) {
+      // Seek through unheard audio only. Build any remaining delay by slowing down.
+      const desiredRead = this.rawTotalWritten - desiredLag;
+      this.rawTotalRead = Math.max(this.rawPlayedThrough, desiredRead);
+      this.rawStep = this.rawTotalRead > desiredRead ? 0.98 : 1.0;
     } else if (err > this.sr * 0.05) {
       this.rawStep = err > this.sr * 0.2 ? 1.02 : 1.005;
     } else if (err < -this.sr * 0.05) {
@@ -425,6 +434,9 @@ class BgAudioProcessor extends AudioWorkletBase {
       }
 
       const rm = this.rawMix;
+      if (rm > 0 && rawAvailable) {
+        this.rawPlayedThrough = this.rawTotalRead;
+      }
       outL[i] = bgmL * (1 - rm) + rawL * rm;
       outR[i] = bgmR * (1 - rm) + rawR * rm;
     }

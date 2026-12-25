@@ -104,6 +104,10 @@ export class PlaybackController {
     return this.settings.originalMuted || this.settings.removeVoiceOnly;
   }
 
+  shouldPlayCinemaOriginalVoice(cinema: boolean): boolean {
+    return cinema && this.getBgmGain() > 0;
+  }
+
   /** Effective AI-separated BGM gain in [0, 1] to mix in the renderer audio engine */
   getBgmGain(): number {
     if (

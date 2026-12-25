@@ -2,10 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { PlaybackController } from '../src/audio/playback';
 
 describe('PlaybackController (AI BGM Vocal Removal + Mute Original)', () => {
-  it('defaults to BGM vocal removal and toggles cleanly between BGM and Mute with adjustable BGM volume', () => {
+  it('defaults to BGM and toggles cleanly between BGM and Mute', () => {
     const ctrl = new PlaybackController();
 
-    // Default: AI Neural Vocal Removal (BGM) -> native tap muted, BGM gain 1.0
     expect(ctrl.getSettings().removeVoiceOnly).toBe(true);
     expect(ctrl.getSettings().originalMuted).toBe(false);
     expect(ctrl.shouldNativeTapMute()).toBe(true);
@@ -31,5 +30,13 @@ describe('PlaybackController (AI BGM Vocal Removal + Mute Original)', () => {
     expect(ctrl.getSettings().originalMuted).toBe(false);
     expect(ctrl.shouldNativeTapMute()).toBe(true);
     expect(ctrl.getBgmGain()).toBeCloseTo(1.0, 5);
+  });
+
+  it('allows Cinema original voice only in BGM mode', () => {
+    const ctrl = new PlaybackController();
+    expect(ctrl.shouldPlayCinemaOriginalVoice(false)).toBe(false);
+    expect(ctrl.shouldPlayCinemaOriginalVoice(true)).toBe(true);
+    ctrl.setSoundMode('mute');
+    expect(ctrl.shouldPlayCinemaOriginalVoice(true)).toBe(false);
   });
 });

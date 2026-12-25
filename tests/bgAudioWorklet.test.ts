@@ -116,9 +116,9 @@ describe('BgAudioProcessor (Vis-Synced AI BGM Playback)', () => {
     expect(proc.playbackStep).toBeGreaterThanOrEqual(1.0);
   });
 
-  it('crossfades cleanly to Ring B raw stereo audio inside same-language passWindows (in both BGM and Mute modes)', () => {
+  it('crossfades cleanly to Ring B raw stereo audio inside same-language passWindows', () => {
     const proc = new BgAudioProcessor({ processorOptions: { sampleRate: SR } });
-    // Mute mode: targetGain = 0, delayMs = 200ms
+    // Isolate the raw ring from the separated background mix.
     proc.port.onmessage?.({
       data: { type: 'config', delayMs: 200, gain: 0.0 },
     });
@@ -177,5 +177,51 @@ describe('BgAudioProcessor (Vis-Synced AI BGM Playback)', () => {
       startWallMs: 3000,
       endWallMs: 4200,
     });
+  });
+
+  it('silences buffered original voice immediately when playback is flushed', () => {
+    const proc = new BgAudioProcessor({ processorOptions: { sampleRate: SR } });
+    proc.addPassWindow(1000, 1250);
+    const speech = new Float32Array(12000).fill(0.6);
+    proc.pushRawStereo(speech, speech, 1250, 0);
+    const outL = new Float32Array(128);
+    const outR = new Float32Array(128);
+    proc.process([], [[outL, outR]]);
+    expect(rms(outL)).toBeGreaterThan(0);
+
+    proc.port.onmessage?.({ data: { type: 'flush' } });
+    proc.process([], [[outL, outR]]);
+    expect(rms(outL)).toBe(0);
+  });
+
+  it('does not replay a finished same-language passage when Cinema increases its delay', () => {
+    const proc = new BgAudioProcessor({ processorOptions: { sampleRate: SR } });
+    proc.port.onmessage?.({ data: { type: 'config', delayMs: 200, gain: 0 } });
+    proc.addPassWindow(1000, 1400);
+
+    const speech = new Float32Array(2400).fill(0.6);
+    const silence = new Float32Array(2400);
+    const outL = new Float32Array(120);
+    const outR = new Float32Array(120);
+    let endWallMs = 1000;
+    const pushAndRender = (chunk: Float32Array) => {
+      endWallMs += 50;
+      proc.pushRawStereo(chunk, chunk, endWallMs, 0);
+      let peakRms = 0;
+      for (let i = 0; i < 20; i++) {
+        proc.process([], [[outL, outR]]);
+        peakRms = Math.max(peakRms, rms(outL));
+      }
+      return peakRms;
+    };
+
+    let heardSpeech = 0;
+    for (let i = 0; i < 8; i++) heardSpeech = Math.max(heardSpeech, pushAndRender(speech));
+    expect(heardSpeech).toBeGreaterThan(0.5);
+    for (let i = 0; i < 6; i++) pushAndRender(silence);
+    expect(rms(outL)).toBe(0);
+
+    proc.port.onmessage?.({ data: { type: 'config', delayMs: 600 } });
+    for (let i = 0; i < 8; i++) expect(pushAndRender(silence)).toBe(0);
   });
 });
