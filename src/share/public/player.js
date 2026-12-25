@@ -5,7 +5,7 @@ let language = invite.get('language');
 const token = invite.get('token');
 const room = invite.get('room') || undefined;
 const languages = new Map([
-  ['en', 'English'], ['zh', 'Chinese'], ['id', 'Indonesian'], ['ja', 'Japanese'], ['vi', 'Vietnamese'],
+  ['en', 'English'], ['zh', 'Chinese'], ['id', 'Indonesian'], ['vi', 'Vietnamese'],
 ]);
 const listen = document.getElementById('listen');
 const volume = document.getElementById('volume');

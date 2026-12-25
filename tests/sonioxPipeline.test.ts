@@ -284,13 +284,13 @@ describe('Soniox Dual-WebSocket Pipeline (stt-rt-v6 + tts-rt-v2)', () => {
     pipeline.stop();
   });
 
-  it('supports Japanese/Indonesian/Vietnamese target languages, sends 10s ping keepalive, and silently recovers from 408 timeout', async () => {
+  it('supports Indonesian/Vietnamese/Chinese target languages, sends 10s ping keepalive, and silently recovers from 408 timeout', async () => {
     vi.useFakeTimers();
     try {
       const sockets: FakeWebSocket[] = [];
       const pipeline = new SonioxTranslationPipeline({
         apiKey: 'snx-keepalive-key',
-        targetLanguage: 'ja',
+        targetLanguage: 'id',
         wsFactory: (url, opts) => {
           const ws = new FakeWebSocket(url, opts);
           sockets.push(ws);
@@ -308,7 +308,7 @@ describe('Soniox Dual-WebSocket Pipeline (stt-rt-v6 + tts-rt-v2)', () => {
       const sttConfig = JSON.parse(sttWs.sent[0] as string);
       expect(sttConfig.translation).toEqual({
         type: 'one_way',
-        target_language: 'ja',
+        target_language: 'id',
       });
 
       await vi.advanceTimersByTimeAsync(13_000);

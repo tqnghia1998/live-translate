@@ -28,7 +28,6 @@ export const LANG_DISPLAY_NAMES: Record<SupportedLanguage, string> = {
   en: 'English',
   zh: 'Chinese',
   id: 'Indonesian',
-  ja: 'Japanese',
   vi: 'Vietnamese',
 };
 
@@ -295,7 +294,6 @@ export class MediaController {
   // Direct DOM refs for 60Hz zero-rerender rendering
   private videoCanvas: HTMLCanvasElement | null = null;
   private videoCtx: CanvasRenderingContext2D | null = null;
-  private audioMeterEl: HTMLElement | null = null;
 
   // State fields
   private state: TranslatorStateSnapshot | null = null;
@@ -513,10 +511,6 @@ export class MediaController {
   attachCanvas(canvas: HTMLCanvasElement | null): void {
     this.videoCanvas = canvas;
     this.videoCtx = canvas ? canvas.getContext('2d', { alpha: false, desynchronized: true }) : null;
-  }
-
-  attachAudioMeterEl(el: HTMLElement | null): void {
-    this.audioMeterEl = el;
   }
 
   // MARK: - Helpers
@@ -1286,11 +1280,6 @@ export class MediaController {
         this.resetSpokenSubtitles();
         this.resetCueTrack('translated');
       }),
-      this.api.onAudioLevel((rms: number) => {
-        if (!this.audioMeterEl) return;
-        const level = Math.max(0, Math.min(1, Math.pow(rms * 4.2, 0.7)));
-        this.audioMeterEl.style.transform = `scaleX(${level.toFixed(3)})`;
-      }),
       this.api.onToast((toast) => this.showToast(toast.level, toast.text)),
       this.api.onBrowserTabs((tabState) => this.applyBrowserTabsState(tabState)),
       this.api.onLockedWindowClosed((windowId) => this.handleLockedWindowClosed(windowId)),
@@ -1375,9 +1364,6 @@ export class MediaController {
         fpsLabel: '',
         tooltip: '',
       };
-      if (this.audioMeterEl) {
-        this.audioMeterEl.style.transform = 'scaleX(0)';
-      }
       if (wasRunning || this.isVideoRelayActive()) {
         void this.stopVideoCapture(true);
       }

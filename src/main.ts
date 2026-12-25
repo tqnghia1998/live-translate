@@ -26,6 +26,7 @@ import {
   isSupportedLanguage,
   normalizeLanguageCode,
   SONIOX_CONFIG,
+  SUPPORTED_LANGUAGES,
   SupportedLanguage,
   TtsProvider,
 } from './config/constants';
@@ -283,7 +284,6 @@ let selectedAppName: string | null = null;
 let connectionState = 'disconnected';
 let currentTapFormat: TapFormat | null = null;
 let latestTelemetry: HandshakeTelemetry | null = null;
-let lastLevelEmitAt = 0;
 
 function hasValidCredentials(): boolean {
   const key = (sonioxConfig.apiKey || '').trim();
@@ -719,11 +719,9 @@ async function attachAudioTapToApp(pid: number, appName: string): Promise<void> 
     }
 
     const frames = resampler.process(rawChunk);
-    let maxRms = 0;
 
     for (const frame640 of frames) {
       const vad = silenceGate.processFrame(frame640);
-      if (vad.rms > maxRms) maxRms = vad.rms;
 
       if (vad.speechStarted || vad.utteranceStarted) {
         pipeline.markSpeechOnset();
@@ -732,12 +730,6 @@ async function attachAudioTapToApp(pid: number, appName: string): Promise<void> 
       for (const outFrame of vad.framesToSend) {
         pipeline.sendAudioFrame(outFrame);
       }
-    }
-
-    const now = Date.now();
-    if (now - lastLevelEmitAt >= 60) {
-      lastLevelEmitAt = now;
-      sendToUI('audio:level', maxRms);
     }
   });
 
@@ -939,7 +931,6 @@ async function stopPipeline(closeSockets = true): Promise<void> {
   await processTap.stopCapture();
   await nativeVideoCapture.stopCapture();
   sendToUI('audio:interrupted');
-  sendToUI('audio:level', 0);
   broadcastState();
 }
 
@@ -1067,7 +1058,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('rooms:create', async (_e, languages: unknown) => {
     requirePersonalStopped();
     if (!serverCredentials) throw new Error('Configure translation server access first.');
-    if (!Array.isArray(languages) || !languages.length || languages.length > 5 || !languages.every(isSupportedLanguage)) {
+    if (!Array.isArray(languages) || !languages.length || languages.length > SUPPORTED_LANGUAGES.length || !languages.every(isSupportedLanguage)) {
       throw new Error('Select at least one supported language.');
     }
     await rooms.create(serverCredentials, languages, () => !isRunning && !startingPersonal);

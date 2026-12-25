@@ -13,7 +13,7 @@ Single UI library, single design system, one guiding principle: **Simple to use.
   appearance="dark"
   accentColor="teal"
   grayColor="slate"
-  radius="medium"
+  radius="large"
   scaling="100%"
   panelBackground="solid"
 >
@@ -25,7 +25,6 @@ Single UI library, single design system, one guiding principle: **Simple to use.
    - **Left:** Source Picker (`Popover`) + compact live Sync Status (`Badge` + `Tooltip`, hidden when idle).
    - **Center:** Target Language (`Select`) + Start / Stop (`Button`).
    - **Right:** Quiet icon triggers for Rooms (`Dialog`) and Settings & Usage (`Dialog` with `Audio & View`, `Engine & Keys`, `Usage` tabs).
-   - Live audio activity renders as a subtle 2px hairline bar along the top bar's bottom edge rather than a wide toolbar widget.
 2. **Cinema-First Stage (`src/ui/components/Stage.tsx`):**
    - Idle state shows a calm, centered hero with a single obvious primary action (`Start Translating` or `Choose Source`).
    - Active Cinema Mode stays unobstructed full-bleed video with cinema-legible dual-line subtitles.

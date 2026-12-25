@@ -26,7 +26,7 @@ import {
   Server,
   X,
 } from 'lucide-react';
-import type { SupportedLanguage } from '../../config/constants';
+import { SUPPORTED_LANGUAGES, type SupportedLanguage } from '../../config/constants';
 import type { Speaking } from '../../share/protocol';
 import type { MediaController, UISnapshot } from '../mediaController';
 import { LANG_DISPLAY_NAMES } from '../mediaController';
@@ -39,7 +39,7 @@ interface RoomsDialogProps {
   focusServerSeq: number;
 }
 
-const ALL_LANGUAGES: SupportedLanguage[] = ['en', 'zh', 'id', 'ja', 'vi'];
+const ALL_LANGUAGES: SupportedLanguage[] = SUPPORTED_LANGUAGES.map((l) => l.code);
 
 export const RoomsDialog: React.FC<RoomsDialogProps> = ({
   controller,
@@ -211,7 +211,7 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
                           value={resumeLang}
                           onValueChange={(val) => setResumeLang(val as SupportedLanguage)}
                         >
-                          <Select.Trigger />
+                          <Select.Trigger variant="soft" color="gray" />
                           <Select.Content position="popper">
                             {roomState.ownedLanguages.map((code) => (
                               <Select.Item key={code} value={code}>
@@ -336,7 +336,7 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
                               handleSelectChannel(val as SupportedLanguage)
                             }
                           >
-                            <Select.Trigger aria-label="Room channel" />
+                            <Select.Trigger variant="soft" color="gray" aria-label="Room channel" />
                             <Select.Content position="popper">
                               {roomState.languages.map((code) => (
                                 <Select.Item key={code} value={code}>
@@ -432,7 +432,7 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
                       <Box
                         p="2"
                         style={{
-                          borderRadius: 'var(--radius-2)',
+                          borderRadius: 'var(--radius-3)',
                           background: 'var(--gray-a3)',
                         }}
                       >
@@ -459,7 +459,7 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
                           value={speaking}
                           onValueChange={(v) => setSpeaking(v as Speaking)}
                         >
-                          <Select.Trigger />
+                          <Select.Trigger variant="soft" color="gray" />
                           <Select.Content position="popper">
                             <Select.Item value="listen-only">Listen only</Select.Item>
                             <Select.Item value="target-language">

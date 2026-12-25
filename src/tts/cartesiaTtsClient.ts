@@ -85,7 +85,7 @@ function normalizeCartesiaTranscript(text: string, language: SonioxLanguageCode)
   const cleaned = text.trim();
   if (!cleaned) return '';
   if (TERMINAL_PUNCT_RE.test(cleaned)) return cleaned;
-  const period = language === 'zh' || language === 'ja' ? '。' : '.';
+  const period = language === 'zh' ? '。' : '.';
   if (DANGLING_CLAUSE_PUNCT_RE.test(cleaned)) {
     return cleaned.replace(DANGLING_CLAUSE_PUNCT_RE, period);
   }

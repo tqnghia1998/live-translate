@@ -317,25 +317,33 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
     <Popover.Root open={open} onOpenChange={onOpenChange}>
       <Popover.Trigger>
         <Button
-          variant="surface"
+          variant="soft"
           color="gray"
           size="2"
           className="no-drag"
-          style={{ maxWidth: 260, cursor: 'pointer' }}
+          style={{
+            width: 260,
+            maxWidth: '100%',
+            minWidth: 0,
+            justifyContent: 'space-between',
+            cursor: 'pointer',
+          }}
           title={
             selectedSourceSubtitle
               ? `${primaryLabel} — ${selectedSourceSubtitle}`
               : `${primaryLabel} (switches live while running)`
           }
         >
-          {selectedApp?.iconDataUrl ? (
-            <img src={selectedApp.iconDataUrl} alt="" className="app-icon-sm" />
-          ) : (
-            <AppWindow size={15} strokeWidth={1.75} aria-hidden="true" style={{ flexShrink: 0 }} />
-          )}
-          <Text size="2" weight="medium" truncate>
-            {selectedSourceSubtitle ? `${primaryLabel} · ${selectedSourceSubtitle}` : primaryLabel}
-          </Text>
+          <Flex align="center" gap="2" minWidth="0" style={{ flex: 1 }}>
+            {selectedApp?.iconDataUrl ? (
+              <img src={selectedApp.iconDataUrl} alt="" className="app-icon-sm" />
+            ) : (
+              <AppWindow size={15} strokeWidth={1.75} aria-hidden="true" style={{ flexShrink: 0 }} />
+            )}
+            <Text size="2" weight="medium" truncate>
+              {selectedSourceSubtitle ? `${primaryLabel} · ${selectedSourceSubtitle}` : primaryLabel}
+            </Text>
+          </Flex>
           <ChevronDown
             size={14}
             strokeWidth={1.75}
@@ -352,7 +360,14 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
         style={{ padding: 0, overflow: 'hidden', maxWidth: 'calc(100vw - 24px)' }}
       >
         <Flex align="stretch">
-          <Flex direction="column" style={{ width: 265, flexShrink: 0 }}>
+          <Flex
+            direction="column"
+            style={{
+              width: 'var(--radix-popover-trigger-width)',
+              minWidth: 'var(--radix-popover-trigger-width)',
+              flexShrink: 0,
+            }}
+          >
             <Flex
               align="center"
               justify="between"

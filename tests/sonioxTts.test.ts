@@ -89,23 +89,20 @@ describe('SonioxTtsClient (pipelined tts-rt-v2 WebSocket)', () => {
       text_end: true,
     });
 
-    // Update speed live and send clauses in ZH, ID, JA, VI -> verify official Soniox voices
+    // Update speed live and send clauses in ZH, ID, VI -> verify official Soniox voices
     client.setSpeed(1.15);
     client.sendTextChunk('你好世界。', 'zh');
     client.sendTextChunk('Halo selamat datang!', 'id');
-    client.sendTextChunk('こんにちは。', 'ja');
     client.sendTextChunk('Xin chào bạn!', 'vi');
-    expect(ws.sent).toHaveLength(10);
+    expect(ws.sent).toHaveLength(8);
 
     const startZh = JSON.parse(ws.sent[2] as string);
     const startId = JSON.parse(ws.sent[4] as string);
-    const startJa = JSON.parse(ws.sent[6] as string);
-    const startVi = JSON.parse(ws.sent[8] as string);
+    const startVi = JSON.parse(ws.sent[6] as string);
 
     expect(startZh).toMatchObject({ voice: 'Meilin', language: 'zh', speed: 1.15, stream_id: 'tts-2' });
     expect(startId).toMatchObject({ voice: 'Sari', language: 'id', speed: 1.15, stream_id: 'tts-3' });
-    expect(startJa).toMatchObject({ voice: 'Rina', language: 'ja', speed: 1.15, stream_id: 'tts-4' });
-    expect(startVi).toMatchObject({ voice: 'Huong', language: 'vi', speed: 1.15, stream_id: 'tts-5' });
+    expect(startVi).toMatchObject({ voice: 'Huong', language: 'vi', speed: 1.15, stream_id: 'tts-4' });
 
     client.close();
     expect(ws.closed).toBe(true);

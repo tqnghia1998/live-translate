@@ -193,7 +193,6 @@ export interface TranslatorAPI {
   onRawAudio(cb: (payload: RawPassthroughAudioPayload) => void): () => void;
   onRawPassWindow(cb: (payload: RawPassWindowPayload) => void): () => void;
   onInterrupted(cb: () => void): () => void;
-  onAudioLevel(cb: (rms: number) => void): () => void;
   onTelemetry(cb: (telemetry: HandshakeTelemetry) => void): () => void;
   onOutputRoute(
     cb: (info: { outputHwLatencyMs: number; outputTransport: string; outputDeviceName: string }) => void
@@ -268,7 +267,6 @@ const api: TranslatorAPI = {
   onRawAudio: (cb) => subscribe('audio:rawPcm', cb),
   onRawPassWindow: (cb) => subscribe('audio:rawPassWindow', cb),
   onInterrupted: (cb) => subscribe('audio:interrupted', () => cb()),
-  onAudioLevel: (cb) => subscribe('audio:level', cb),
   onTelemetry: (cb) => subscribe('translator:telemetry', cb),
   onOutputRoute: (cb) => subscribe('audio:outputRoute', cb),
   onNativeVideoFrame: (cb) => subscribe('video:nativeFrame', cb),

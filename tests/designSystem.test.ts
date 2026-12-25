@@ -28,7 +28,7 @@ describe('Live Translator Design System Contract', () => {
     expect(appSource).toContain('appearance="dark"');
     expect(appSource).toContain('accentColor="teal"');
     expect(appSource).toContain('grayColor="slate"');
-    expect(appSource).toContain('radius="medium"');
+    expect(appSource).toContain('radius="large"');
     expect(appSource).toContain('panelBackground="solid"');
   });
 
@@ -52,6 +52,14 @@ describe('Live Translator Design System Contract', () => {
       expect(file.content, `${file.name} should use Radix theme tokens instead of raw hex`).not.toMatch(
         hexColor
       );
+    }
+  });
+
+  it('never styles the bare .radix-themes class (it is also applied to every portal: tooltips, menus, dialogs)', () => {
+    const css = fs.readFileSync(path.join(UI_DIR, 'app.css'), 'utf8');
+    const selectors = css.replace(/\/\*[\s\S]*?\*\//g, '').match(/[^{}]+(?=\{)/g) ?? [];
+    for (const selector of selectors) {
+      expect(selector).not.toMatch(/(^|[\s,])\.radix-themes(?![\w-])/);
     }
   });
 

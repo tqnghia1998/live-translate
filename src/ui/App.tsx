@@ -66,10 +66,11 @@ export const App: React.FC<AppProps> = ({ controller }) => {
 
   return (
     <Theme
+      className="app-theme-root"
       appearance="dark"
       accentColor="teal"
       grayColor="slate"
-      radius="medium"
+      radius="large"
       scaling="100%"
       panelBackground="solid"
     >

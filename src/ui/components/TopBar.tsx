@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useState } from 'react';
 import {
   Badge,
   Box,
@@ -17,7 +17,7 @@ import {
   Square,
   Users,
 } from 'lucide-react';
-import type { SupportedLanguage } from '../../config/constants';
+import { SUPPORTED_LANGUAGES, type SupportedLanguage } from '../../config/constants';
 import type { MediaController, UISnapshot } from '../mediaController';
 import { LANG_DISPLAY_NAMES } from '../mediaController';
 import { SourcePicker } from './SourcePicker';
@@ -31,7 +31,7 @@ interface TopBarProps {
   onOpenRooms: () => void;
 }
 
-const LANGUAGES: SupportedLanguage[] = ['en', 'zh', 'id', 'ja', 'vi'];
+const LANGUAGES: SupportedLanguage[] = SUPPORTED_LANGUAGES.map((l) => l.code);
 
 export const TopBar: React.FC<TopBarProps> = ({
   controller,
@@ -42,12 +42,6 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenRooms,
 }) => {
   const [langBusy, setLangBusy] = useState(false);
-  const audioMeterRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    controller.attachAudioMeterEl(audioMeterRef.current);
-    return () => controller.attachAudioMeterEl(null);
-  }, [controller]);
 
   const { state, startStopPending, syncStatus, roomState } = snapshot;
   const running = Boolean(state?.running);
@@ -127,7 +121,8 @@ export const TopBar: React.FC<TopBarProps> = ({
           disabled={langBusy}
         >
           <Select.Trigger
-            variant="surface"
+            variant="soft"
+            color="gray"
             aria-label="Target language"
             style={{ minWidth: 132, cursor: 'pointer' }}
           >
@@ -213,11 +208,6 @@ export const TopBar: React.FC<TopBarProps> = ({
           </IconButton>
         </Tooltip>
       </Flex>
-
-      {/* Subtle hairline live audio activity indicator along bottom edge */}
-      <div className="audio-meter-line" aria-hidden="true">
-        <div ref={audioMeterRef} className="audio-meter-line-fill" />
-      </div>
     </header>
   );
 };

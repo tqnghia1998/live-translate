@@ -1,4 +1,4 @@
-export type SupportedLanguage = 'en' | 'zh' | 'id' | 'ja' | 'vi';
+export type SupportedLanguage = 'en' | 'zh' | 'id' | 'vi';
 export type TtsProvider = 'soniox' | 'cartesia';
 
 export interface LanguageOption {
@@ -12,7 +12,6 @@ export const SUPPORTED_LANGUAGES: readonly LanguageOption[] = [
   { code: 'en', label: 'English', shortLabel: 'EN', ttsVoice: 'Brooke' },
   { code: 'zh', label: 'Chinese', shortLabel: 'ZH', ttsVoice: 'Meilin' },
   { code: 'id', label: 'Indonesian', shortLabel: 'ID', ttsVoice: 'Sari' },
-  { code: 'ja', label: 'Japanese', shortLabel: 'JA', ttsVoice: 'Rina' },
   { code: 'vi', label: 'Vietnamese', shortLabel: 'VI', ttsVoice: 'Huong' },
 ] as const;
 
@@ -20,7 +19,6 @@ export const LANGUAGE_VOICES: Record<SupportedLanguage, string> = {
   en: 'Brooke',
   zh: 'Meilin',
   id: 'Sari',
-  ja: 'Rina',
   vi: 'Huong',
 };
 
@@ -41,17 +39,13 @@ export const SONIOX_VOICE_POOLS: Record<
     female: ['Sari', 'Colleen', 'Grace'],
     male: ['Bayu', 'Rizky', 'Wahyu', 'Gilang'],
   },
-  ja: {
-    female: ['Rina', 'Aoi', 'Yuki', 'Nanami'],
-    male: ['Kenji', 'Haruto', 'Sota', 'Riku'],
-  },
   vi: {
     female: ['Huong', 'Linh', 'Mai'],
     male: ['Logan', 'Daniel', 'Wei'],
   },
 };
 
-/** API-verified multilingual male & female Cartesia `sonic-3.6` voice pools (EN/ZH/ID/JA/VI) */
+/** API-verified multilingual male & female Cartesia `sonic-3.6` voice pools (EN/ZH/ID/VI) */
 export const CARTESIA_VOICE_POOLS = {
   female: [
     '86faee7e-bf54-4293-bd90-076138544609', // Paige
@@ -70,9 +64,7 @@ export const CARTESIA_VOICE_POOLS = {
 export const DEFAULT_TARGET_LANGUAGE: SupportedLanguage = 'en';
 
 export function isSupportedLanguage(code: unknown): code is SupportedLanguage {
-  return (
-    code === 'en' || code === 'zh' || code === 'id' || code === 'ja' || code === 'vi'
-  );
+  return code === 'en' || code === 'zh' || code === 'id' || code === 'vi';
 }
 
 export function normalizeLanguageCode(
@@ -86,7 +78,6 @@ export function normalizeLanguageCode(
   }
   if (lower === 'en' || lower.startsWith('en-')) return 'en';
   if (lower === 'id' || lower.startsWith('id-') || lower === 'in') return 'id';
-  if (lower === 'ja' || lower.startsWith('ja-') || lower === 'jp') return 'ja';
   if (lower === 'vi' || lower.startsWith('vi-') || lower === 'vn') return 'vi';
   return fallback;
 }
@@ -98,7 +89,7 @@ export const CARTESIA_CONFIG = {
   API_VERSION: '2026-08-14',
   /** Latest ultra-low-latency multilingual expressive model (44+ languages) */
   TTS_MODEL: 'sonic-3.6',
-  /** Featured expressive multilingual Cartesia library voice (Paige — supports en/zh/id/ja/vi) */
+  /** Featured expressive multilingual Cartesia library voice (Paige — supports en/zh/id/vi) */
   DEFAULT_VOICE_ID: '86faee7e-bf54-4293-bd90-076138544609',
   /** WebSocket ping keepalive interval when idle */
   KEEPALIVE_INTERVAL_MS: 15 * 1000,
