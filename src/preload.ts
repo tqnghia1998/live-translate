@@ -2,8 +2,25 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type { AppInfo } from './audio/appDiscovery';
 import type { PlaybackSettings } from './audio/playback';
 import type { SupportedLanguage, TtsProvider } from './config/constants';
+import type {
+  CapturePreferences,
+  RememberedApp,
+  SupportedBrowserBundleId,
+  VideoPreset,
+  ZoomPreset,
+} from './config/capturePreferences';
 import type { HandshakeTelemetry, SingleDirection } from './soniox/types';
 import type { UsageSnapshot } from './soniox/usageTracker';
+import type { RoomAudio, RoomSnapshot } from './share/desktopRooms';
+import type { ServerCredentials, Speaking } from './share/protocol';
+import type { AppWindowInfo } from './video/windowCapture';
+import type { BrowserTabInfo, BrowserTabState, YoutubeTabState, YoutubeVideoStatus } from './video/youtubeCapture';
+export type { AppWindowInfo, BrowserTabInfo, BrowserTabState, SupportedBrowserBundleId, YoutubeTabState, ZoomPreset };
+
+export interface ZoomWindowsSnapshot {
+  windows: AppWindowInfo[];
+  sharedScreenWindowId: number | null;
+}
 
 export interface TranslatorStateSnapshot {
   running: boolean;
@@ -18,6 +35,9 @@ export interface TranslatorStateSnapshot {
   ttsSpeed: number;
   multiSpeakerVoices: boolean;
   hasApiKey: boolean;
+  serverOrigin: string;
+  useServer: boolean;
+  capturePreferences: CapturePreferences;
   playback: PlaybackSettings;
   connectionState: string;
   tappedPids: number[];
@@ -92,15 +112,51 @@ export interface NativeVideoFramePayload {
 }
 
 export interface TranslatorAPI {
+  setTranslationServer(params: ServerCredentials & { enabled: boolean }): Promise<void>;
+  rooms: {
+    getState(): Promise<RoomSnapshot>;
+    create(languages: SupportedLanguage[]): Promise<void>;
+    join(invite: string): Promise<void>;
+    select(language: SupportedLanguage): Promise<void>;
+    leave(): Promise<void>;
+    copy(role: 'listen' | 'publish'): Promise<void>;
+    volunteer(params: { pid: number; speaking: Speaking; consent: boolean }): Promise<void>;
+    withdraw(): Promise<void>;
+    command(action: 'handoff' | 'end'): Promise<void>;
+    onState(cb: (state: RoomSnapshot) => void): () => void;
+    onAudio(cb: (event: RoomAudio) => void): () => void;
+    onReset(cb: () => void): () => void;
+  };
   getState(): Promise<TranslatorStateSnapshot>;
-  listApps(): Promise<AppInfo[]>;
+  listApps(): Promise<{ apps: AppInfo[]; remembered: AppInfo | null }>;
+  rememberCapture(update: {
+    app?: RememberedApp;
+    chromePreset?: VideoPreset;
+    zoomPreset?: ZoomPreset;
+    browserTabUrl?: { browser: SupportedBrowserBundleId; url: string };
+  }): Promise<void>;
   resolveWindowForApp(params: {
     pid: number;
     appName: string;
     windowIds?: number[];
   }): Promise<WindowCaptureSource | null>;
-  startNativeVideo(params: { pid: number; windowId?: number }): Promise<NativeVideoMetaPayload>;
+  listZoomWindows(pid: number): Promise<ZoomWindowsSnapshot>;
+  startNativeVideo(params: {
+    pid: number;
+    windowId?: number;
+    requireWindow?: boolean;
+  }): Promise<NativeVideoMetaPayload>;
   stopNativeVideo(): Promise<void>;
+  ensureBrowserBridge(params?: { browser?: SupportedBrowserBundleId }): Promise<YoutubeTabState>;
+  startYoutubeVideo(params: {
+    pid: number;
+    runId: number;
+    browser?: SupportedBrowserBundleId;
+    tabId?: number;
+  }): Promise<YoutubeTabState>;
+  selectBrowserTab(params: { browser?: SupportedBrowserBundleId; tabId: number }): Promise<boolean>;
+  refreshBrowserTabs(params?: { browser?: SupportedBrowserBundleId }): Promise<YoutubeTabState>;
+  stopYoutubeVideo(params?: { keepBridge?: boolean; browser?: SupportedBrowserBundleId }): Promise<void>;
   setSyncMode(enabled: boolean): Promise<void>;
   prewarmForApp(params: { pid: number; appName: string }): Promise<void>;
   switchApp(params: { pid: number; appName: string }): Promise<void>;
@@ -143,6 +199,10 @@ export interface TranslatorAPI {
     cb: (info: { outputHwLatencyMs: number; outputTransport: string; outputDeviceName: string }) => void
   ): () => void;
   onNativeVideoFrame(cb: (frame: NativeVideoFramePayload) => void): () => void;
+  onLockedWindowClosed(cb: (windowId: number) => void): () => void;
+  onYoutubeFrame(cb: (event: { runId: number; frame: NativeVideoFramePayload }) => void): () => void;
+  onYoutubeStatus(cb: (event: { runId: number; status: YoutubeVideoStatus }) => void): () => void;
+  onBrowserTabs(cb: (state: YoutubeTabState) => void): () => void;
   onToast(cb: (msg: { level: 'info' | 'warn' | 'error'; text: string }) => void): () => void;
 }
 
@@ -153,11 +213,33 @@ function subscribe<T>(channel: string, cb: (data: T) => void): () => void {
 }
 
 const api: TranslatorAPI = {
+  setTranslationServer: (params) => ipcRenderer.invoke('config:setTranslationServer', params),
+  rooms: {
+    getState: () => ipcRenderer.invoke('rooms:getState'),
+    create: (languages) => ipcRenderer.invoke('rooms:create', languages),
+    join: (invite) => ipcRenderer.invoke('rooms:join', invite),
+    select: (language) => ipcRenderer.invoke('rooms:select', language),
+    leave: () => ipcRenderer.invoke('rooms:leave'),
+    copy: (role) => ipcRenderer.invoke('rooms:copy', role),
+    volunteer: (params) => ipcRenderer.invoke('rooms:volunteer', params),
+    withdraw: () => ipcRenderer.invoke('rooms:withdraw'),
+    command: (action) => ipcRenderer.invoke('rooms:command', action),
+    onState: (cb) => subscribe('rooms:state', cb),
+    onAudio: (cb) => subscribe('rooms:audio', cb),
+    onReset: (cb) => subscribe('rooms:reset', cb),
+  },
   getState: () => ipcRenderer.invoke('translator:getState'),
   listApps: () => ipcRenderer.invoke('apps:list'),
+  rememberCapture: (update) => ipcRenderer.invoke('config:rememberCapture', update),
   resolveWindowForApp: (params) => ipcRenderer.invoke('video:resolveWindowForApp', params),
+  listZoomWindows: (pid) => ipcRenderer.invoke('video:listZoomWindows', pid),
   startNativeVideo: (params) => ipcRenderer.invoke('video:startNative', params),
   stopNativeVideo: () => ipcRenderer.invoke('video:stopNative'),
+  ensureBrowserBridge: (params) => ipcRenderer.invoke('video:ensureBrowserBridge', params),
+  startYoutubeVideo: (params) => ipcRenderer.invoke('video:startYoutube', params),
+  selectBrowserTab: (params) => ipcRenderer.invoke('video:selectBrowserTab', params),
+  refreshBrowserTabs: (params) => ipcRenderer.invoke('video:refreshBrowserTabs', params),
+  stopYoutubeVideo: (params) => ipcRenderer.invoke('video:stopYoutube', params),
   setSyncMode: (enabled) => ipcRenderer.invoke('window:setSyncMode', enabled),
   prewarmForApp: (params) => ipcRenderer.invoke('translator:prewarm', params),
   switchApp: (params) => ipcRenderer.invoke('translator:switchApp', params),
@@ -190,6 +272,10 @@ const api: TranslatorAPI = {
   onTelemetry: (cb) => subscribe('translator:telemetry', cb),
   onOutputRoute: (cb) => subscribe('audio:outputRoute', cb),
   onNativeVideoFrame: (cb) => subscribe('video:nativeFrame', cb),
+  onLockedWindowClosed: (cb) => subscribe('video:windowClosed', cb),
+  onYoutubeFrame: (cb) => subscribe('video:youtubeFrame', cb),
+  onYoutubeStatus: (cb) => subscribe('video:youtubeStatus', cb),
+  onBrowserTabs: (cb) => subscribe('video:browserTabs', cb),
   onToast: (cb) => subscribe('translator:toast', cb),
 };
 

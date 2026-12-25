@@ -1,0 +1,223 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Badge,
+  Box,
+  Button,
+  Flex,
+  IconButton,
+  Select,
+  Spinner,
+  Text,
+  Tooltip,
+} from '@radix-ui/themes';
+import {
+  Languages,
+  Play,
+  SlidersHorizontal,
+  Square,
+  Users,
+} from 'lucide-react';
+import type { SupportedLanguage } from '../../config/constants';
+import type { MediaController, UISnapshot } from '../mediaController';
+import { LANG_DISPLAY_NAMES } from '../mediaController';
+import { SourcePicker } from './SourcePicker';
+
+interface TopBarProps {
+  controller: MediaController;
+  snapshot: UISnapshot;
+  pickerOpen: boolean;
+  onPickerOpenChange: (open: boolean) => void;
+  onOpenSettings: (tab?: 'controls' | 'engine' | 'usage') => void;
+  onOpenRooms: () => void;
+}
+
+const LANGUAGES: SupportedLanguage[] = ['en', 'zh', 'id', 'ja', 'vi'];
+
+export const TopBar: React.FC<TopBarProps> = ({
+  controller,
+  snapshot,
+  pickerOpen,
+  onPickerOpenChange,
+  onOpenSettings,
+  onOpenRooms,
+}) => {
+  const [langBusy, setLangBusy] = useState(false);
+  const audioMeterRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    controller.attachAudioMeterEl(audioMeterRef.current);
+    return () => controller.attachAudioMeterEl(null);
+  }, [controller]);
+
+  const { state, startStopPending, syncStatus, roomState } = snapshot;
+  const running = Boolean(state?.running);
+  const inRoom = Boolean(roomState?.language);
+
+  const badgeColor: 'teal' | 'amber' | 'red' | 'gray' =
+    syncStatus.severity === 'synced'
+      ? 'teal'
+      : syncStatus.severity === 'warn'
+        ? 'amber'
+        : syncStatus.severity === 'lag'
+          ? 'red'
+          : 'gray';
+
+  const handleLanguageChange = async (value: string) => {
+    setLangBusy(true);
+    try {
+      await controller.setTargetLanguage(value as SupportedLanguage);
+    } finally {
+      setLangBusy(false);
+    }
+  };
+
+  const handleStartStop = async () => {
+    const result = await controller.toggleStartStop();
+    if (result === 'need-source') {
+      onPickerOpenChange(true);
+    }
+  };
+
+  return (
+    <header className="app-topbar">
+      {/* Left: Step 1 — Source + compact live Sync status */}
+      <Flex align="center" gap="2" minWidth="0" className="app-topbar-left">
+        <SourcePicker
+          controller={controller}
+          snapshot={snapshot}
+          open={pickerOpen}
+          onOpenChange={onPickerOpenChange}
+        />
+
+        {syncStatus.visible && (
+          <Tooltip
+            content={
+              <Box style={{ whiteSpace: 'pre-line', fontSize: 11, lineHeight: 1.45 }}>
+                {syncStatus.tooltip}
+              </Box>
+            }
+          >
+            <Badge
+              size="2"
+              variant="soft"
+              color={badgeColor}
+              radius="full"
+              className="no-drag tabular-nums"
+              style={{ flexShrink: 0, cursor: 'default' }}
+            >
+              <Flex align="center" gap="1">
+                <span>{syncStatus.label}</span>
+                {syncStatus.fpsLabel && (
+                  <Text size="1" color="gray">
+                    · {syncStatus.fpsLabel}
+                  </Text>
+                )}
+              </Flex>
+            </Badge>
+          </Tooltip>
+        )}
+      </Flex>
+
+      {/* Center: Step 2 (Target Language) + Step 3 (Start / Stop) */}
+      <Flex align="center" justify="center" gap="2" className="no-drag">
+        <Select.Root
+          size="2"
+          value={state?.targetLanguage ?? 'en'}
+          onValueChange={(val) => void handleLanguageChange(val)}
+          disabled={langBusy}
+        >
+          <Select.Trigger
+            variant="surface"
+            aria-label="Target language"
+            style={{ minWidth: 132, cursor: 'pointer' }}
+          >
+            <Flex align="center" gap="2">
+              <Languages size={14} strokeWidth={1.75} aria-hidden="true" style={{ opacity: 0.7 }} />
+              <span>{LANG_DISPLAY_NAMES[state?.targetLanguage ?? 'en']}</span>
+            </Flex>
+          </Select.Trigger>
+          <Select.Content position="popper" sideOffset={6}>
+            {LANGUAGES.map((code) => (
+              <Select.Item key={code} value={code}>
+                {LANG_DISPLAY_NAMES[code]}
+              </Select.Item>
+            ))}
+          </Select.Content>
+        </Select.Root>
+
+        <Button
+          size="2"
+          variant="solid"
+          color={running || startStopPending === 'stopping' ? 'red' : 'teal'}
+          disabled={startStopPending !== null}
+          onClick={() => void handleStartStop()}
+          style={{ minWidth: 96, cursor: startStopPending ? 'wait' : 'pointer' }}
+          aria-busy={startStopPending !== null}
+        >
+          {startStopPending ? (
+            <Spinner size="1" />
+          ) : running ? (
+            <Square size={13} strokeWidth={2.2} fill="currentColor" aria-hidden="true" />
+          ) : (
+            <Play size={13} strokeWidth={2.2} fill="currentColor" aria-hidden="true" />
+          )}
+          <span>
+            {startStopPending === 'starting'
+              ? 'Starting…'
+              : startStopPending === 'stopping'
+                ? 'Stopping…'
+                : running
+                  ? 'Stop'
+                  : 'Start'}
+          </span>
+        </Button>
+      </Flex>
+
+      {/* Right: Quiet secondary tools — Rooms & Settings */}
+      <Flex align="center" justify="end" gap="2" className="app-topbar-right no-drag">
+        <Tooltip
+          content={
+            inRoom && roomState?.language
+              ? `Room: ${LANG_DISPLAY_NAMES[roomState.language]}`
+              : 'Translation Rooms'
+          }
+        >
+          <IconButton
+            size="2"
+            variant={inRoom ? 'soft' : 'ghost'}
+            color={inRoom ? 'teal' : 'gray'}
+            aria-label="Translation rooms"
+            onClick={onOpenRooms}
+            style={{ position: 'relative', cursor: 'pointer' }}
+          >
+            <Users size={16} strokeWidth={1.75} aria-hidden="true" />
+            {inRoom && (
+              <span
+                className="live-dot"
+                style={{ position: 'absolute', top: 4, right: 4, width: 6, height: 6 }}
+              />
+            )}
+          </IconButton>
+        </Tooltip>
+
+        <Tooltip content="Settings & Usage">
+          <IconButton
+            size="2"
+            variant="ghost"
+            color="gray"
+            aria-label="Settings and usage"
+            onClick={() => onOpenSettings('controls')}
+            style={{ cursor: 'pointer' }}
+          >
+            <SlidersHorizontal size={16} strokeWidth={1.75} aria-hidden="true" />
+          </IconButton>
+        </Tooltip>
+      </Flex>
+
+      {/* Subtle hairline live audio activity indicator along bottom edge */}
+      <div className="audio-meter-line" aria-hidden="true">
+        <div ref={audioMeterRef} className="audio-meter-line-fill" />
+      </div>
+    </header>
+  );
+};

@@ -2,7 +2,8 @@
   "compilerOptions": {
     "target": "ES2022",
     "module": "ES2022",
-    "moduleResolution": "Node",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "outDir": "dist/.renderer-tmp",
     "rootDir": "src",
@@ -12,5 +13,5 @@
     "forceConsistentCasingInFileNames": true,
     "sourceMap": true
   },
-  "include": ["src/ui/renderer.ts", "src/ui/lipSyncMath.ts"]
+  "include": ["src/ui/**/*.ts", "src/ui/**/*.tsx"]
 }

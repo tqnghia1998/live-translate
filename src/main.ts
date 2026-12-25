@@ -1,6 +1,7 @@
 import {
   app,
   BrowserWindow,
+  clipboard,
   desktopCapturer,
   globalShortcut,
   ipcMain,
@@ -28,6 +29,18 @@ import {
   SupportedLanguage,
   TtsProvider,
 } from './config/constants';
+import {
+  BROWSER_PRESET_BUNDLE_IDS,
+  findRememberedApp,
+  findRememberedBrowserTab,
+  isSupportedBrowserBundleId,
+  isVideoPreset,
+  isZoomPreset,
+  readCapturePreferences,
+  readRememberedApp,
+  readRememberedTabUrl,
+  type SupportedBrowserBundleId,
+} from './config/capturePreferences';
 import { SonioxTranslationPipeline } from './soniox/pipeline';
 import {
   HandshakeTelemetry,
@@ -37,7 +50,12 @@ import {
   TranslatedAudioEvent,
 } from './soniox/types';
 import { UsageSnapshot, UsageTracker } from './soniox/usageTracker';
-import { NativeVideoFrame, NativeWindowCapture } from './video/windowCapture';
+import { DesktopRooms, readInvite } from './share/desktopRooms';
+import { parseOrigin, TOKEN_PATTERN, type ServerCredentials, type Speaking } from './share/protocol';
+import { RemoteTranslationPipeline } from './share/remotePipeline';
+import { listAppWindows, NativeVideoFrame, NativeWindowCapture } from './video/windowCapture';
+import { pickZoomSharedScreenWindow, sortZoomWindowsForMenu } from './video/zoomWindows';
+import { YoutubeCapture } from './video/youtubeCapture';
 
 // Load .env from workspace root
 dotenv.config({ path: path.resolve(__dirname, '..', '.env') });
@@ -89,6 +107,10 @@ function parseInitialTargetLanguageFromEnv(): SupportedLanguage {
 }
 
 let targetLanguage: SupportedLanguage = parseInitialTargetLanguageFromEnv();
+let serverCredentials: ServerCredentials | undefined;
+let useServer = false;
+let startingPersonal = false;
+let capturePreferences = readCapturePreferences(undefined);
 
 function loadSavedSettings(): void {
   try {
@@ -97,6 +119,9 @@ function loadSavedSettings(): void {
     const saved = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<SonioxEndpointConfig> & {
       targetLanguage?: unknown;
       translation?: { targetLanguage?: unknown };
+      serverCredentials?: unknown;
+      useServer?: unknown;
+      capturePreferences?: unknown;
     };
     if (!sonioxConfig.apiKey && typeof saved.apiKey === 'string' && saved.apiKey.trim()) {
       sonioxConfig.apiKey = saved.apiKey.trim();
@@ -124,6 +149,13 @@ function loadSavedSettings(): void {
     if (isSupportedLanguage(rawLang)) {
       targetLanguage = rawLang;
     }
+    if (saved.serverCredentials && typeof saved.serverCredentials === 'object') {
+      try {
+        serverCredentials = validateServerCredentials(saved.serverCredentials as ServerCredentials);
+        useServer = saved.useServer === true;
+      } catch { /* Ignore invalid settings. */ }
+    }
+    capturePreferences = readCapturePreferences(saved.capturePreferences);
   } catch {
     // Ignore corrupted settings file
   }
@@ -143,6 +175,9 @@ function saveSettings(): void {
           ttsSpeed: sonioxConfig.ttsSpeed ?? SONIOX_CONFIG.DEFAULT_TTS_SPEED,
           multiSpeakerVoices: sonioxConfig.multiSpeakerVoices !== false,
           targetLanguage,
+          serverCredentials,
+          useServer,
+          capturePreferences,
         },
         null,
         2
@@ -154,8 +189,43 @@ function saveSettings(): void {
   }
 }
 
+function rememberCapture(update: {
+  app?: unknown;
+  chromePreset?: unknown;
+  zoomPreset?: unknown;
+  browserTabUrl?: unknown;
+}): void {
+  const app = readRememberedApp(update?.app);
+  const preset = update?.chromePreset;
+  const zoomPreset = update?.zoomPreset;
+  let changed = false;
+  if (app && (app.name !== capturePreferences.lastApp?.name || app.bundleId !== capturePreferences.lastApp?.bundleId)) {
+    capturePreferences.lastApp = app;
+    changed = true;
+  }
+  if (isVideoPreset(preset) && preset !== capturePreferences.chromePreset) {
+    capturePreferences.chromePreset = preset;
+    changed = true;
+  }
+  if (isZoomPreset(zoomPreset) && zoomPreset !== capturePreferences.zoomPreset) {
+    capturePreferences.zoomPreset = zoomPreset;
+    changed = true;
+  }
+  if (update?.browserTabUrl && typeof update.browserTabUrl === 'object') {
+    const { browser, url } = update.browserTabUrl as { browser?: unknown; url?: unknown };
+    const cleanUrl = readRememberedTabUrl(url);
+    if (typeof browser === 'string' && isSupportedBrowserBundleId(browser) && cleanUrl &&
+        capturePreferences.browserTabUrls[browser] !== cleanUrl) {
+      capturePreferences.browserTabUrls[browser] = cleanUrl;
+      changed = true;
+    }
+  }
+  if (changed) saveSettings();
+}
+
 const processTap: ProcessAudioTap = new ProcessTap();
 const nativeVideoCapture = new NativeWindowCapture();
+const youtubeCapture = new YoutubeCapture();
 const playbackController = new PlaybackController();
 const vocalSeparator = new AiVocalSeparator();
 /** Rolling ~1.8s history of recent raw tapped stereo f32le PCM for instant AI vocal prefill on toggle ON */
@@ -174,7 +244,13 @@ let rawPassBatchBytes = 0;
 let rawPassLastFlushMs = 0;
 let resampler: AudioResampler | null = null;
 let silenceGate: SilenceGate | null = null;
-let pipeline: SonioxTranslationPipeline | null = null;
+let pipeline: SonioxTranslationPipeline | RemoteTranslationPipeline | null = null;
+let cinemaOriginalVoice = false;
+const rooms = new DesktopRooms(
+  (snapshot) => sendToUI('rooms:state', snapshot),
+  () => sendToUI('rooms:reset'),
+  (audio) => sendToUI('rooms:audio', audio),
+);
 
 const SYSTEM_TOTAL_MEM_GB = os.totalmem() / (1024 * 1024 * 1024);
 const SYSTEM_CPU_COUNT = Math.max(1, os.cpus().length);
@@ -189,6 +265,14 @@ const HARDWARE_TIER: 'standard' | 'light' =
   (process.platform === 'darwin' && process.arch === 'x64')
     ? 'light'
     : 'standard';
+
+function videoLimits() {
+  if (HARDWARE_TIER === 'light') return { fps: 30, maxWidth: 1280, maxHeight: 720 };
+  const display = mainWindow && !mainWindow.isDestroyed()
+    ? screen.getDisplayMatching(mainWindow.getBounds())
+    : screen.getPrimaryDisplay();
+  return { fps: Math.max(30, Math.min(60, Math.round(display.displayFrequency || 60))), maxWidth: 3840, maxHeight: 2160 };
+}
 
 let isRunning = false;
 let isSwitchingApp = false;
@@ -206,6 +290,17 @@ function hasValidCredentials(): boolean {
   return key.length > 0 && key !== 'your_soniox_api_key_here';
 }
 
+function hasPersonalCredentials() {
+  return useServer ? !!serverCredentials : hasValidCredentials();
+}
+
+function validateServerCredentials(params: ServerCredentials): ServerCredentials {
+  if (typeof params?.origin !== 'string' || typeof params?.token !== 'string' || !TOKEN_PATTERN.test(params.token.trim())) {
+    throw new Error('Enter a valid server access token.');
+  }
+  return { origin: parseOrigin(params.origin).origin, token: params.token.trim() };
+}
+
 function hasValidCartesiaKey(): boolean {
   const key = (sonioxConfig.cartesiaApiKey || '').trim();
   return key.length > 0 && key !== 'your_cartesia_api_key_here';
@@ -216,13 +311,14 @@ function getEffectiveTtsProvider(): TtsProvider {
 }
 
 function getProviderLabel(): string {
+  if (useServer) return 'Translation server';
   return getEffectiveTtsProvider() === 'cartesia'
     ? 'stt-rt-v6 + sonic-3.6'
     : 'stt-rt-v6 + tts-rt-v2';
 }
 
 function sendToUI(channel: string, payload?: unknown): void {
-  if (mainWindow && !mainWindow.isDestroyed()) {
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCrashed()) {
     mainWindow.webContents.send(channel, payload);
   }
 }
@@ -234,13 +330,16 @@ function getStateSnapshot() {
     selectedPid,
     selectedAppName,
     targetLanguage,
-    hasCredentials: hasValidCredentials(),
+    hasCredentials: hasPersonalCredentials(),
     providerLabel: getProviderLabel(),
     ttsProvider: getEffectiveTtsProvider(),
     hasCartesiaKey: hasValidCartesiaKey(),
     ttsSpeed: sonioxConfig.ttsSpeed ?? SONIOX_CONFIG.DEFAULT_TTS_SPEED,
     multiSpeakerVoices: sonioxConfig.multiSpeakerVoices !== false,
     hasApiKey: hasValidCredentials(),
+    serverOrigin: serverCredentials?.origin ?? '',
+    useServer,
+    capturePreferences,
     playback: playbackController.getSettings(),
     connectionState,
     tappedPids: currentTapFormat?.tappedPids ?? [],
@@ -304,12 +403,12 @@ function createWindow(): void {
     minHeight: 480,
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
     titleBarStyle: isMac ? 'hiddenInset' : 'hidden',
-    trafficLightPosition: isMac ? { x: 14, y: 15 } : undefined,
+    trafficLightPosition: isMac ? { x: 14, y: 18 } : undefined,
     titleBarOverlay: !isMac
       ? {
-          color: '#0f121a',
-          symbolColor: '#cbd5e1',
-          height: 38,
+          color: '#18191b',
+          symbolColor: '#b0b4ba',
+          height: 51,
         }
       : undefined,
     transparent: false,
@@ -319,7 +418,7 @@ function createWindow(): void {
     minimizable: true,
     maximizable: true,
     closable: true,
-    backgroundColor: '#0f121a',
+    backgroundColor: '#111113',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -335,6 +434,15 @@ function createWindow(): void {
 
   void mainWindow.loadFile(path.join(__dirname, 'ui', 'index.html'));
 
+  mainWindow.webContents.on('did-start-loading', () => {
+    if (rooms.isJoined()) rooms.leave();
+    youtubeCapture.stop();
+  });
+  mainWindow.webContents.on('render-process-gone', () => {
+    rooms.leave();
+    void stopPipeline();
+  });
+
   mainWindow.on('close', () => {
     emergencyFailSafeCleanup();
   });
@@ -346,7 +454,7 @@ function createWindow(): void {
 
 // MARK: - Soniox Dual-WebSocket Pipeline Factory & Telemetry Wiring
 
-function ensurePipeline(): SonioxTranslationPipeline {
+function ensurePipeline(): SonioxTranslationPipeline | RemoteTranslationPipeline {
   if (pipeline) {
     void pipeline.updateConfig(sonioxConfig).catch((err) => {
       console.warn('[Pipeline] Config sync warning:', err instanceof Error ? err.message : err);
@@ -354,12 +462,18 @@ function ensurePipeline(): SonioxTranslationPipeline {
     return pipeline;
   }
 
-  const next = new SonioxTranslationPipeline({
+  cinemaOriginalVoice = playbackController.shouldPlayCinemaOriginalVoice(syncModeEnabled);
+  const next = useServer && serverCredentials ? new RemoteTranslationPipeline(serverCredentials, targetLanguage, {
+    ttsEnabled: playbackController.getSettings().playTranslatedVoice,
+    rawPassthrough: cinemaOriginalVoice,
+    ttsSpeed: sonioxConfig.ttsSpeed,
+    multiSpeakerVoices: sonioxConfig.multiSpeakerVoices,
+  }) : new SonioxTranslationPipeline({
     ...sonioxConfig,
     targetLanguage,
     ttsEnabled: playbackController.getSettings().playTranslatedVoice,
   });
-  next.setCinemaRawPassthrough(syncModeEnabled);
+  next.setCinemaRawPassthrough(cinemaOriginalVoice);
 
   next.on('status', (status: PoolStatusEvent) => {
     connectionState = status.state;
@@ -377,7 +491,7 @@ function ensurePipeline(): SonioxTranslationPipeline {
 
   next.on('audio', (evt: TranslatedAudioEvent) => {
     // Only count Soniox TTS output toward Soniox estimated USD cost (Cartesia is billed separately)
-    if (next.getActiveTtsProvider() === 'soniox') {
+    if (!(next instanceof RemoteTranslationPipeline) && next.getActiveTtsProvider() === 'soniox') {
       usageTracker?.recordOutputAudioBytes(evt.pcm24k.length);
     }
     if (typeof evt.latencyMs === 'number') {
@@ -428,7 +542,7 @@ function ensurePipeline(): SonioxTranslationPipeline {
   });
 
   next.on('sameLangWindow', (win: { startWallMs: number; endWallMs: number }) => {
-    if (!isRunning || isSwitchingApp || !syncModeEnabled) return;
+    if (!isRunning || isSwitchingApp || !cinemaOriginalVoice) return;
     sendToUI('audio:rawPassWindow', win);
   });
 
@@ -440,7 +554,19 @@ function ensurePipeline(): SonioxTranslationPipeline {
   });
 
   next.on('error', (err: Error) => {
-    emitToast('error', `Soniox error: ${err.message}`);
+    if (next instanceof RemoteTranslationPipeline) {
+      if (pipeline !== next) return;
+      emitToast('error', err.message);
+      void stopPipeline();
+    } else {
+      emitToast('error', `Soniox error: ${err.message}`);
+    }
+  });
+  next.on('interrupted', () => {
+    rawPassBatchChunks = [];
+    rawPassBatchBytes = 0;
+    rawPassLastFlushMs = 0;
+    sendToUI('audio:interrupted');
   });
 
   pipeline = next;
@@ -451,16 +577,18 @@ function ensurePipeline(): SonioxTranslationPipeline {
  * Pre-warm both Soniox STT & TTS WebSockets immediately when the user selects a target app.
  */
 async function prewarmForApp(params: { pid: number; appName: string }): Promise<void> {
+  rooms.sourceChanged(params.pid);
   selectedPid = params.pid;
   selectedAppName = params.appName;
   broadcastState();
 
-  if (!hasValidCredentials() || isRunning) {
+  if (useServer || !hasValidCredentials() || isRunning || rooms.isJoined()) {
     return;
   }
 
   try {
     const active = ensurePipeline();
+    if (!(active instanceof SonioxTranslationPipeline)) return;
     await active.prewarm();
     if (playbackController.getSettings().removeVoiceOnly) {
       void ensureAiVocalSeparatorReady();
@@ -557,7 +685,7 @@ async function attachAudioTapToApp(pid: number, appName: string): Promise<void> 
     // Cinema Mode raw-voice same-language passthrough: batch raw tapped audio every ~60ms
     // so when the speaker already speaks the target language (e.g. English intro when target=EN),
     // bg-audio-worklet.js crossfades cleanly to their real delayed voice at exact 0ms lip-sync!
-    if (syncModeEnabled && currentTapFormat) {
+    if (cinemaOriginalVoice && currentTapFormat) {
       rawPassBatchChunks.push(Buffer.from(rawChunk));
       rawPassBatchBytes += rawChunk.byteLength;
       if (rawPassLastFlushMs === 0) rawPassLastFlushMs = chunkNowMs;
@@ -663,6 +791,8 @@ async function switchActiveApp(params: { pid: number; appName: string }): Promis
   isSwitchingApp = true;
   selectedPid = params.pid;
   selectedAppName = params.appName;
+  youtubeCapture.stopTab();
+  youtubeCapture.setAcceptFrames(false);
   recentTapChunks = [];
   rawPassBatchChunks = [];
   rawPassBatchBytes = 0;
@@ -702,9 +832,24 @@ async function startPipeline(params: {
   appName: string;
   targetLanguage: SupportedLanguage;
 }): Promise<void> {
-  if (!hasValidCredentials()) {
-    throw new Error('Configure SONIOX_API_KEY in .env or Settings first.');
+  if (startingPersonal) return;
+  startingPersonal = true;
+  try {
+    await startPersonalPipeline(params);
+  } finally {
+    startingPersonal = false;
   }
+}
+
+async function startPersonalPipeline(params: {
+  pid: number;
+  appName: string;
+  targetLanguage: SupportedLanguage;
+}): Promise<void> {
+  if (!hasPersonalCredentials()) {
+    throw new Error('Configure your Soniox key or translation server first.');
+  }
+  if (rooms.isJoined()) throw new Error('Leave the shared channel before starting personal translation.');
 
   if (isRunning) {
     await stopPipeline(false);
@@ -759,6 +904,8 @@ async function startPipeline(params: {
 async function stopPipeline(closeSockets = true): Promise<void> {
   sessionSeq++;
   isRunning = false;
+  youtubeCapture.stopTab();
+  youtubeCapture.setAcceptFrames(false);
   switchAppSeq++;
   isSwitchingApp = false;
   currentTapFormat = null;
@@ -800,6 +947,17 @@ function syncNativeMuteFromPlayback(): void {
   if (processTap.isCapturing()) {
     processTap.setOriginalMuted(playbackController.shouldNativeTapMute());
   }
+  syncCinemaOriginalVoice();
+}
+
+function syncCinemaOriginalVoice(): void {
+  const enabled = playbackController.shouldPlayCinemaOriginalVoice(syncModeEnabled);
+  if (cinemaOriginalVoice === enabled) return;
+  cinemaOriginalVoice = enabled;
+  pipeline?.setCinemaRawPassthrough(enabled);
+  rawPassBatchChunks = [];
+  rawPassBatchBytes = 0;
+  rawPassLastFlushMs = 0;
 }
 
 function prefillVocalSeparatorFromRecentTap(): void {
@@ -882,16 +1040,94 @@ async function ensureAiVocalSeparatorReady(prefillHistory = false): Promise<void
 // MARK: - IPC Handlers
 
 function registerIpcHandlers(): void {
+  const requirePersonalStopped = () => {
+    if (isRunning || startingPersonal) throw new Error('Stop personal translation before joining a room.');
+  };
+  ipcMain.handle('config:setTranslationServer', async (_e, params: ServerCredentials & { enabled: boolean }) => {
+    if (isRunning || startingPersonal) throw new Error('Stop personal translation before changing providers.');
+    const enabled = params?.enabled === true;
+    const origin = typeof params?.origin === 'string' ? params.origin.trim() : '';
+    const token = typeof params?.token === 'string' ? params.token.trim() : '';
+    let next = serverCredentials;
+    if (origin || token) {
+      const normalized = parseOrigin(origin).origin;
+      next = validateServerCredentials({ origin: normalized,
+        token: token || (normalized === serverCredentials?.origin ? serverCredentials.token : '') });
+    } else if (!enabled) {
+      next = undefined;
+    }
+    if (enabled && !next) throw new Error('Enter the translation server address and access token.');
+    await stopPipeline();
+    serverCredentials = next;
+    useServer = enabled;
+    saveSettings();
+    broadcastState();
+  });
+  ipcMain.handle('rooms:getState', () => rooms.snapshot());
+  ipcMain.handle('rooms:create', async (_e, languages: unknown) => {
+    requirePersonalStopped();
+    if (!serverCredentials) throw new Error('Configure translation server access first.');
+    if (!Array.isArray(languages) || !languages.length || languages.length > 5 || !languages.every(isSupportedLanguage)) {
+      throw new Error('Select at least one supported language.');
+    }
+    await rooms.create(serverCredentials, languages, () => !isRunning && !startingPersonal);
+  });
+  ipcMain.handle('rooms:join', (_e, invite: string) => {
+    requirePersonalStopped();
+    if (typeof invite !== 'string') throw new Error('Invalid room invitation.');
+    rooms.join(readInvite(invite));
+  });
+  ipcMain.handle('rooms:select', (_e, language: SupportedLanguage) => {
+    requirePersonalStopped();
+    rooms.select(language);
+  });
+  ipcMain.handle('rooms:leave', () => rooms.leave());
+  ipcMain.handle('rooms:copy', (_e, role: 'listen' | 'publish') => clipboard.writeText(rooms.link(role)));
+  ipcMain.handle('rooms:volunteer', async (_e, params: { pid: number; speaking: Speaking; consent: boolean }) => {
+    requirePersonalStopped();
+    if (params?.consent !== true || !Number.isSafeInteger(params.pid) || params.pid < 1 ||
+        (params.speaking !== 'listen-only' && params.speaking !== 'target-language')) {
+      throw new Error('Choose the call app and confirm consent.');
+    }
+    await rooms.optIn(params.pid, params.speaking);
+  });
+  ipcMain.handle('rooms:withdraw', () => rooms.withdraw());
+  ipcMain.handle('rooms:command', async (_e, action: 'end' | 'handoff') => {
+    if (action === 'end' || action === 'handoff') await rooms.command(action);
+  });
   ipcMain.handle('translator:getState', () => getStateSnapshot());
 
+  ipcMain.handle(
+    'config:rememberCapture',
+    (_e, update: { app?: unknown; chromePreset?: unknown; zoomPreset?: unknown; browserTabUrl?: unknown }) =>
+      rememberCapture(update),
+  );
+
+  const appIconCache = new Map<string, string | null>();
   ipcMain.handle('apps:list', async () => {
     try {
-      const all = await processTap.listAudioApps({ includeIcons: true });
-      // Only show apps actively producing audio (keep the currently tapped app visible if paused)
-      return all.filter((a) => a.isProducingAudio || (isRunning && a.pid === selectedPid));
+      let all = await processTap.listAudioApps({ includeIcons: appIconCache.size === 0 });
+      const needsIcons = all.some((a) => a.bundleId && !appIconCache.has(a.bundleId));
+      if (needsIcons && appIconCache.size > 0) {
+        all = await processTap.listAudioApps({ includeIcons: true });
+      }
+      for (const appInfo of all) {
+        if (appInfo.bundleId) {
+          if (appInfo.iconDataUrl !== null && appInfo.iconDataUrl !== undefined) {
+            appIconCache.set(appInfo.bundleId, appInfo.iconDataUrl);
+          } else if (appIconCache.has(appInfo.bundleId)) {
+            appInfo.iconDataUrl = appIconCache.get(appInfo.bundleId) ?? null;
+          }
+        }
+      }
+      const remembered = findRememberedApp(all, capturePreferences.lastApp);
+      return {
+        apps: all,
+        remembered,
+      };
     } catch (err) {
       emitToast('error', err instanceof Error ? err.message : String(err));
-      return [];
+      throw err;
     }
   });
 
@@ -943,15 +1179,141 @@ function registerIpcHandlers(): void {
     }
   );
 
+  const readBrowserBridgeKey = (): Buffer => {
+    const { key } = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../extensions/youtube-player/local.json'), 'utf8'));
+    if (typeof key !== 'string' || !/^[0-9a-f]{64}$/.test(key)) {
+      throw new Error('Rebuild the app to configure the local browser video connection.');
+    }
+    return Buffer.from(key, 'hex');
+  };
+
+  const enrichBrowserTabs = (tabState: ReturnType<YoutubeCapture['getTabState']>) => {
+    const browsers = { ...tabState.browsers };
+    for (const bundleId of Object.values(BROWSER_PRESET_BUNDLE_IDS)) {
+      const bState = browsers[bundleId];
+      if (!bState) continue;
+      const savedUrl = capturePreferences.browserTabUrls[bundleId];
+      const matched = bState.extensionConnected
+        ? findRememberedBrowserTab(bState.tabs, savedUrl)
+        : null;
+      browsers[bundleId] = { ...bState, rememberedTabId: matched?.id ?? null };
+    }
+    return { ...tabState, browsers };
+  };
+
+  const emitBrowserTabs = (tabState: ReturnType<YoutubeCapture['getTabState']>) => {
+    sendToUI('video:browserTabs', enrichBrowserTabs(tabState));
+  };
+
+  const parseBrowser = (raw: unknown): SupportedBrowserBundleId | undefined =>
+    typeof raw === 'string' && isSupportedBrowserBundleId(raw) ? raw : undefined;
+
+  ipcMain.handle('video:ensureBrowserBridge', async (_e, params?: { browser?: unknown }) => {
+    const browser = parseBrowser(params?.browser);
+    if (!youtubeCapture.isListening()) {
+      await youtubeCapture.start(
+        readBrowserBridgeKey(),
+        videoLimits(),
+        () => {},
+        () => {},
+        emitBrowserTabs,
+        false,
+        browser ?? BROWSER_PRESET_BUNDLE_IDS.chrome,
+      );
+    } else {
+      youtubeCapture.updateCallbacks({ onTabs: emitBrowserTabs });
+      youtubeCapture.requestTabs(browser);
+    }
+    return enrichBrowserTabs(youtubeCapture.getTabState(browser));
+  });
+
+  ipcMain.handle(
+    'video:startYoutube',
+    async (_e, params: { pid: number; runId: number; browser?: unknown; tabId?: number }) => {
+      const seq = sessionSeq;
+      if (!isRunning || params.pid !== selectedPid || !Number.isSafeInteger(params.runId)) {
+        throw new Error('The translation source is no longer active.');
+      }
+      const browser = parseBrowser(params.browser) ?? BROWSER_PRESET_BUNDLE_IDS.chrome;
+      const active = () => isRunning && seq === sessionSeq && selectedPid === params.pid;
+      const onFrame = (frame: NativeVideoFrame) => {
+        if (active()) sendToUI('video:youtubeFrame', { runId: params.runId, frame });
+      };
+      const onStatus = (status: Parameters<Parameters<YoutubeCapture['start']>[3]>[0]) => {
+        if (active()) sendToUI('video:youtubeStatus', { runId: params.runId, status });
+      };
+      if (!youtubeCapture.isListening()) {
+        await youtubeCapture.start(
+          readBrowserBridgeKey(),
+          videoLimits(),
+          onFrame,
+          onStatus,
+          emitBrowserTabs,
+          true,
+          browser,
+        );
+      } else {
+        youtubeCapture.updateCallbacks({ onFrame, onStatus, onTabs: emitBrowserTabs });
+        youtubeCapture.setActiveBrowser(browser);
+        youtubeCapture.setAcceptFrames(true);
+      }
+      if (typeof params.tabId === 'number' && Number.isSafeInteger(params.tabId) && params.tabId > 0) {
+        youtubeCapture.selectTab(params.tabId, browser);
+      }
+      return enrichBrowserTabs(youtubeCapture.getTabState(browser));
+    },
+  );
+
+  ipcMain.handle('video:selectBrowserTab', (_e, params: { browser?: unknown; tabId: number }) => {
+    if (!isRunning || !Number.isSafeInteger(params?.tabId) || params.tabId <= 0) return false;
+    return youtubeCapture.selectTab(params.tabId, parseBrowser(params.browser));
+  });
+
+  ipcMain.handle('video:refreshBrowserTabs', (_e, params?: { browser?: unknown }) => {
+    const browser = parseBrowser(params?.browser);
+    youtubeCapture.requestTabs(browser);
+    return enrichBrowserTabs(youtubeCapture.getTabState(browser));
+  });
+
+  ipcMain.handle('video:stopYoutube', (_e, params?: { keepBridge?: boolean; browser?: unknown }) => {
+    if (params?.keepBridge) {
+      youtubeCapture.stopTab(parseBrowser(params.browser));
+      youtubeCapture.setAcceptFrames(false);
+    } else {
+      youtubeCapture.stop();
+    }
+  });
+
+  ipcMain.handle('video:listZoomWindows', async (_e, pid: number) => {
+    if (!Number.isSafeInteger(pid) || pid <= 0) {
+      return { windows: [], sharedScreenWindowId: null };
+    }
+    const raw = await listAppWindows(pid);
+    const shared = pickZoomSharedScreenWindow(raw);
+    return {
+      windows: sortZoomWindowsForMenu(raw),
+      sharedScreenWindowId: shared?.windowId ?? null,
+    };
+  });
+
   ipcMain.handle(
     'video:startNative',
-    async (_e, params: { pid: number; windowId?: number }) => {
+    async (_e, params: { pid: number; windowId?: number; requireWindow?: boolean }) => {
       const seq = sessionSeq;
       if (!isRunning) {
-        throw new Error('Cannot start native video while translator is stopped.');
+        throw new Error('The translation source is no longer active.');
       }
       nativeVideoCapture.removeAllListeners('frame');
       nativeVideoCapture.removeAllListeners('error');
+      nativeVideoCapture.removeAllListeners('close');
+
+      if (params.requireWindow && typeof params.windowId === 'number' && params.windowId > 0) {
+        nativeVideoCapture.once('close', () => {
+          if (isRunning && seq === sessionSeq) {
+            sendToUI('video:windowClosed', params.windowId);
+          }
+        });
+      }
 
       nativeVideoCapture.on('frame', (frame: NativeVideoFrame) => {
         if (!isRunning || seq !== sessionSeq) return;
@@ -969,23 +1331,10 @@ function registerIpcHandlers(): void {
         }
       });
 
-      const displayFreq =
-        mainWindow && !mainWindow.isDestroyed()
-          ? screen.getDisplayMatching(mainWindow.getBounds()).displayFrequency
-          : screen.getPrimaryDisplay().displayFrequency;
-      // Standard machines: crisp native Retina up to 4K@60; low-capacity / Intel / 8GB laptops: smooth 720p30
-      const targetFps =
-        HARDWARE_TIER === 'light'
-          ? 30
-          : Math.max(30, Math.min(60, Math.round(displayFreq || 60)));
-      const maxWidth = HARDWARE_TIER === 'light' ? 1280 : 3840;
-      const maxHeight = HARDWARE_TIER === 'light' ? 720 : 2160;
-
       const meta = await nativeVideoCapture.startCapture(params.pid, {
+        ...videoLimits(),
         windowId: params.windowId,
-        fps: targetFps,
-        maxWidth,
-        maxHeight,
+        requireWindow: params.requireWindow,
       });
       if (!isRunning || seq !== sessionSeq) {
         await nativeVideoCapture.stopCapture();
@@ -1003,10 +1352,7 @@ function registerIpcHandlers(): void {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     if (syncModeEnabled === enabled) return;
     syncModeEnabled = enabled;
-    pipeline?.setCinemaRawPassthrough(enabled);
-    rawPassBatchChunks = [];
-    rawPassBatchBytes = 0;
-    rawPassLastFlushMs = 0;
+    syncCinemaOriginalVoice();
 
     const current = mainWindow.getBounds();
     if (enabled) {
@@ -1079,6 +1425,7 @@ function registerIpcHandlers(): void {
         targetLanguage = prevLang;
         saveSettings();
         emitToast('error', `Language switch failed: ${err instanceof Error ? err.message : String(err)}`);
+        if (pipeline instanceof RemoteTranslationPipeline) await stopPipeline();
       }
     }
     broadcastState();
@@ -1228,7 +1575,7 @@ function registerIpcHandlers(): void {
       broadcastState();
 
       return {
-        hasCredentials: hasValidCredentials(),
+        hasCredentials: hasPersonalCredentials(),
         providerLabel: getProviderLabel(),
       };
     }
@@ -1288,12 +1635,19 @@ function registerShortcuts(): void {
       void stopPipeline(true).catch((err) => {
         emitToast('error', `Stop failed: ${err instanceof Error ? err.message : String(err)}`);
       });
-    } else if (selectedPid !== null && selectedAppName !== null) {
-      void startPipeline({ pid: selectedPid, appName: selectedAppName, targetLanguage }).catch(
-        (err) => {
-          emitToast('error', err instanceof Error ? err.message : String(err));
+    } else {
+      void (async () => {
+        const available = await processTap.listAudioApps({ includeIcons: false });
+        const source = capturePreferences.lastApp
+          ? findRememberedApp(available, capturePreferences.lastApp)
+          : available.find((a) => a.pid === selectedPid);
+        if (!source) {
+          emitToast('warn', 'Open your audio source or choose another app.');
+          return;
         }
-      );
+        rememberCapture({ app: source });
+        await startPipeline({ pid: source.pid, appName: source.name, targetLanguage });
+      })().catch((err) => emitToast('error', err instanceof Error ? err.message : String(err)));
     }
   });
 }
@@ -1302,12 +1656,22 @@ function registerShortcuts(): void {
 
 function emergencyFailSafeCleanup(): void {
   try {
+    rooms.leave();
+  } catch {
+    // Best-effort fail-safe restore
+  }
+  try {
     processTap.emergencyRestoreSync();
   } catch {
     // Best-effort fail-safe restore
   }
   try {
     nativeVideoCapture.emergencyStopSync();
+  } catch {
+    // Ignore
+  }
+  try {
+    youtubeCapture.stop();
   } catch {
     // Ignore
   }
