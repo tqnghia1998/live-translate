@@ -298,8 +298,7 @@ func listAppsCommand(includeIcons: Bool) {
                 isProducingAudio: isProducing,
                 audioChildPids: childPids,
                 windowIds: windowsByPid[pid] ?? [],
-                // Only PNG-encode icons for active audio-producing apps (avoids 40x wasted encodes per poll)
-                iconDataUrl: (includeIcons && isProducing) ? iconToPngDataUrl(app.icon) : nil
+                iconDataUrl: includeIcons ? iconToPngDataUrl(app.icon) : nil
             )
         )
     }

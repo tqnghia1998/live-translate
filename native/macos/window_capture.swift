@@ -274,6 +274,7 @@ final class WindowCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
     private let targetFps: Int32
     private let maxOutWidth: Double
     private let maxOutHeight: Double
+    private let requireWindow: Bool
 
     private var stream: SCStream?
     private var encoder: AnnexBH264Encoder?
@@ -285,12 +286,13 @@ final class WindowCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
     private var isReconfiguring = false
     private var stopped = false
 
-    init(targetPid: pid_t, targetWindowId: CGWindowID?, fps: Int32, maxWidth: Int32 = 3840, maxHeight: Int32 = 2160) {
+    fileprivate init(targetPid: pid_t, targetWindowId: CGWindowID?, fps: Int32, maxWidth: Int32, maxHeight: Int32, requireWindow: Bool) {
         self.targetPid = targetPid
         self.targetWindowId = targetWindowId
         self.targetFps = fps
         self.maxOutWidth = Double(max(640, min(3840, maxWidth)))
         self.maxOutHeight = Double(max(360, min(2160, maxHeight)))
+        self.requireWindow = requireWindow
     }
 
     private static func displayScaleForRect(_ frame: CGRect) -> Double {
@@ -371,9 +373,11 @@ final class WindowCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
 
         var chosenWindow: SCWindow?
         if let wantedId = targetWindowId {
-            chosenWindow = content.windows.first { $0.windowID == wantedId }
+            chosenWindow = content.windows.first {
+                $0.windowID == wantedId && $0.owningApplication?.processID == targetPid
+            }
         }
-        if chosenWindow == nil {
+        if chosenWindow == nil && !requireWindow {
             let candidates = content.windows.filter { win in
                 win.owningApplication?.processID == targetPid
                     && win.windowLayer == 0
@@ -423,8 +427,8 @@ final class WindowCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
 
         emitEvent([
             "type": "ready",
-            "width": Int(outW),
-            "height": Int(outH),
+            "width": Int(enc.width),
+            "height": Int(enc.height),
             "fps": Int(effectiveFps),
             "windowId": Int(window.windowID),
             "windowTitle": window.title ?? "",
@@ -458,8 +462,13 @@ final class WindowCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
                     Task { [weak self] in
                         guard let self, !self.stopped else { return }
                         do {
-                            try await activeStream.updateConfiguration(newConfig)
                             let freshEnc = try AnnexBH264Encoder(width: wantW, height: wantH, fps: effectiveFps)
+                            do {
+                                try await activeStream.updateConfiguration(newConfig)
+                            } catch {
+                                freshEnc.stop()
+                                throw error
+                            }
                             self.sampleQueue.async {
                                 if self.stopped {
                                     freshEnc.stop()
@@ -481,12 +490,11 @@ final class WindowCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
             }
         }
 
-        // Only encode frames whose PixelBuffer matches the active encoder's dimensions
+        // Discard frames whose dimensions are out of sync during a capture resize.
         let pbW = Int32(CVPixelBufferGetWidth(pixelBuffer))
         let pbH = Int32(CVPixelBufferGetHeight(pixelBuffer))
-        if let activeEnc = encoder, activeEnc.width == pbW, activeEnc.height == pbH {
-            activeEnc.encode(pixelBuffer: pixelBuffer, pts: pts, capturedEpochMs: capturedEpochMs)
-        }
+        guard pbW == currentOutW, pbH == currentOutH, let activeEnc = encoder else { return }
+        activeEnc.encode(pixelBuffer: pixelBuffer, pts: pts, capturedEpochMs: capturedEpochMs)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -524,6 +532,31 @@ final class WindowCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
 
 // MARK: - CLI Entry Point
 
+private func listAppWindows(pid: pid_t) -> [[String: Any]] {
+    guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+        as? [[String: Any]] else { return [] }
+    var results: [[String: Any]] = []
+    for info in windows {
+        guard info[kCGWindowOwnerPID as String] as? Int32 == pid,
+              (info[kCGWindowLayer as String] as? Int32) == 0,
+              let windowId = info[kCGWindowNumber as String] as? CGWindowID,
+              let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+              let rect = CGRect(dictionaryRepresentation: bounds),
+              rect.width >= 160, rect.height >= 90
+        else { continue }
+        let title = (info[kCGWindowName as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        results.append([
+            "windowId": Int(windowId),
+            "title": title,
+            "width": Int(rect.width.rounded()),
+            "height": Int(rect.height.rounded()),
+            "x": Int(rect.origin.x.rounded()),
+            "y": Int(rect.origin.y.rounded()),
+        ])
+    }
+    return results
+}
+
 @main
 struct WindowCaptureCLI {
     static func main() {
@@ -535,11 +568,29 @@ struct WindowCaptureCLI {
             Darwin.exit(1)
         }
 
+        if args.contains("--list-windows") {
+            let list = listAppWindows(pid: pid)
+            if let data = try? JSONSerialization.data(withJSONObject: list),
+               let text = String(data: data, encoding: .utf8)
+            {
+                print(text)
+            } else {
+                print("[]")
+            }
+            return
+        }
+
         var winId: CGWindowID? = nil
         if let wIdx = args.firstIndex(of: "--window-id"), wIdx + 1 < args.count,
            let parsed = UInt32(args[wIdx + 1])
         {
             winId = CGWindowID(parsed)
+        }
+
+        let requireWindow = args.contains("--require-window")
+        if requireWindow && winId == nil {
+            emitEvent(["type": "error", "message": "Strict window capture requires --window-id."])
+            Darwin.exit(1)
         }
 
         var fps: Int32 = 60
@@ -578,7 +629,8 @@ struct WindowCaptureCLI {
             targetWindowId: winId,
             fps: fps,
             maxWidth: maxWidth,
-            maxHeight: maxHeight
+            maxHeight: maxHeight,
+            requireWindow: requireWindow
         )
 
         let cleanupAndExit: @Sendable () -> Void = {
@@ -587,6 +639,25 @@ struct WindowCaptureCLI {
         }
 
         let sigQueue = DispatchQueue(label: "com.universal.translator.video-signals")
+        let windowMonitor = requireWindow ? DispatchSource.makeTimerSource(queue: sigQueue) : nil
+        if let windowMonitor, let winId {
+            windowMonitor.schedule(deadline: .now() + .milliseconds(750), repeating: .milliseconds(750))
+            windowMonitor.setEventHandler {
+                let windows = CGWindowListCopyWindowInfo([.optionIncludingWindow], winId) as? [[String: Any]]
+                let stillPresent = windows?.contains(where: { info in
+                    guard (info[kCGWindowNumber as String] as? CGWindowID) == winId,
+                          (info[kCGWindowOwnerPID as String] as? Int32) == pid,
+                          let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+                          let rect = CGRect(dictionaryRepresentation: bounds)
+                    else { return false }
+                    return rect.width >= 120 && rect.height >= 80
+                }) ?? false
+                if !stillPresent {
+                    cleanupAndExit()
+                }
+            }
+            windowMonitor.resume()
+        }
         var sources: [DispatchSourceSignal] = []
         for sig in [SIGINT, SIGTERM, SIGHUP] {
             let src = DispatchSource.makeSignalSource(signal: sig, queue: sigQueue)
@@ -615,7 +686,7 @@ struct WindowCaptureCLI {
             }
         }
 
-        withExtendedLifetime(sources) {
+        withExtendedLifetime((sources, windowMonitor)) {
             dispatchMain()
         }
     }

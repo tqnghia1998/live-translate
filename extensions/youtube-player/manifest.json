@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "Live Translator: Video Player",
+  "description": "List browser tabs and send only the main video player from your selected tab to your local Live Translator app.",
+  "version": "0.5.1",
+  "minimum_chrome_version": "148",
+  "permissions": ["activeTab", "tabs", "scripting", "alarms"],
+  "host_permissions": ["http://127.0.0.1/*", "https://*/*", "http://*/*"],
+  "message_serialization": "structured_clone",
+  "background": {
+    "service_worker": "bridge.js"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; connect-src 'self' ws://127.0.0.1:38947"
+  },
+  "action": {
+    "default_title": "Connect Video Player"
+  }
+}

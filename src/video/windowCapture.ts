@@ -1,4 +1,4 @@
-import { ChildProcess, spawn } from 'node:child_process';
+import { ChildProcess, execFile, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -19,10 +19,55 @@ export interface NativeVideoFrame {
   capturedAtMs: number;
 }
 
+export interface AppWindowInfo {
+  windowId: number;
+  title: string;
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+}
+
 export function resolveWindowCaptureBinaryPath(): string | null {
   if (process.platform !== 'darwin') return null;
   const binPath = path.resolve(__dirname, '..', '..', 'native', 'bin', 'window_capture');
   return fs.existsSync(binPath) ? binPath : null;
+}
+
+export async function listAppWindows(pid: number): Promise<AppWindowInfo[]> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return [];
+  const binPath = resolveWindowCaptureBinaryPath();
+  if (!binPath) return [];
+  return new Promise((resolve) => {
+    execFile(binPath, ['--pid', String(pid), '--list-windows'], { timeout: 3000 }, (error, stdout) => {
+      if (error) {
+        resolve([]);
+        return;
+      }
+      try {
+        const parsed = JSON.parse(stdout.trim() || '[]');
+        if (!Array.isArray(parsed)) {
+          resolve([]);
+          return;
+        }
+        resolve(
+          parsed
+            .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+            .map((item) => ({
+              windowId: Number(item.windowId) || 0,
+              title: typeof item.title === 'string' ? item.title : '',
+              width: Number(item.width) || 0,
+              height: Number(item.height) || 0,
+              x: Number(item.x) || 0,
+              y: Number(item.y) || 0,
+            }))
+            .filter((w) => Number.isSafeInteger(w.windowId) && w.windowId > 0 && w.width >= 160 && w.height >= 90),
+        );
+      } catch {
+        resolve([]);
+      }
+    });
+  });
 }
 
 /**
@@ -38,8 +83,11 @@ export class NativeWindowCapture extends EventEmitter {
 
   async startCapture(
     pid: number,
-    options?: { windowId?: number; fps?: number; maxWidth?: number; maxHeight?: number }
+    options?: { windowId?: number; fps?: number; maxWidth?: number; maxHeight?: number; requireWindow?: boolean }
   ): Promise<NativeVideoMeta> {
+    if (options?.requireWindow && (!Number.isSafeInteger(options.windowId) || (options.windowId ?? 0) <= 0)) {
+      throw new Error('Strict window capture requires an explicit window ID.');
+    }
     const seq = ++this.startSeq;
     if (this.child) {
       await this.stopCapture();
@@ -67,9 +115,13 @@ export class NativeWindowCapture extends EventEmitter {
     if (typeof options?.maxHeight === 'number' && options.maxHeight >= 360) {
       args.push('--max-height', String(Math.round(options.maxHeight)));
     }
+    if (options?.requireWindow) {
+      args.push('--require-window');
+    }
 
     return new Promise<NativeVideoMeta>((resolve, reject) => {
       let settled = false;
+      let ready = false;
       const proc = spawn(binPath, args, { stdio: ['pipe', 'pipe', 'pipe'] });
       this.child = proc;
 
@@ -119,6 +171,7 @@ export class NativeWindowCapture extends EventEmitter {
               };
               if (!settled) {
                 settled = true;
+                ready = true;
                 clearTimeout(startupTimer);
                 resolve(meta);
               }
@@ -170,7 +223,7 @@ export class NativeWindowCapture extends EventEmitter {
             );
           }
         }
-        if (isCurrent) {
+        if (isCurrent && ready && !this.stopping) {
           this.emit('close', code);
         }
       });
