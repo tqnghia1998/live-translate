@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Live Translator</title>
+    <link rel="stylesheet" href="/player.css">
+    <script src="/player.js" defer></script>
+  </head>
+  <body>
+    <main>
+      <header>
+        <p class="brand">Live Translator</p>
+        <h1 id="language">Shared translation</h1>
+        <p id="status" role="status" data-state="idle">Not connected</p>
+      </header>
+      <section aria-label="Live caption" class="caption">
+        <h2>Live caption</h2>
+        <p id="caption" aria-live="polite" aria-atomic="true"></p>
+      </section>
+      <div class="controls">
+        <button id="listen" type="button">Listen</button>
+        <select id="channel" aria-label="Translation language" hidden></select>
+        <label for="volume">Volume</label>
+        <input id="volume" type="range" min="0" max="100" value="90">
+      </div>
+    </main>
+  </body>
+</html>

@@ -1,0 +1,161 @@
+import { EventEmitter, once } from 'node:events';
+import type { AddressInfo } from 'node:net';
+import { expect, it, vi } from 'vitest';
+import type { AppInfo } from '../src/audio/appDiscovery';
+import type { ProcessAudioTap } from '../src/audio/processTap';
+import { DesktopRooms, readInvite } from '../src/share/desktopRooms';
+import { RemoteTranslationPipeline } from '../src/share/remotePipeline';
+import { createShareServer } from '../src/share/server';
+import type { StartTranslation } from '../src/share/translation';
+
+const token = 'test_access_token_local_only';
+async function host(translation: StartTranslation) {
+  const server = createShareServer({
+    languages: [], ownerToken: 'owner', publisherToken: 'publish', listenerToken: 'listen',
+    accessToken: token, publicOrigin: 'https://translator.example', startTranslation: translation,
+  });
+  server.server.listen(0, '127.0.0.1');
+  await once(server.server, 'listening');
+  return { origin: `http://127.0.0.1:${(server.server.address() as AddressInfo).port}`, close: server.close };
+}
+
+class TestTap extends EventEmitter implements ProcessAudioTap {
+  running = false;
+  format = {
+    sampleRate: 16000, channels: 1, format: 's16le' as const,
+    muted: false, targetPid: process.pid, tappedPids: [process.pid],
+  };
+  startCapture = vi.fn(async () => { this.running = true; return this.format; });
+  stopCapture = async () => this.emergencyRestoreSync();
+  emergencyRestoreSync = vi.fn(() => { this.running = false; });
+  isCapturing = () => this.running;
+  getTargetPid = () => this.format.targetPid;
+  getOriginalVolume = () => 1;
+  isOriginalMuted = () => false;
+  getFormat = () => this.format;
+  listAudioApps = async () => [];
+  setOriginalVolume = vi.fn();
+  setOriginalMuted = vi.fn();
+  frame() { this.emit('pcm', Buffer.alloc(642, 16)); }
+}
+
+it('keeps rooms isolated, uploads only after election, and promotes an opted-in desktop', async () => {
+  const providers: Array<{ send: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn> }> = [];
+  const server = await host((_language, audio, status) => {
+    const send = vi.fn(() => audio({ pcm24k: Buffer.alloc(4), phraseStart: true, text: 'live' }));
+    const stop = vi.fn();
+    providers.push({ send, stop });
+    status('ready');
+    return { send, stop };
+  });
+  const desktops: DesktopRooms[] = [];
+  const makeDesktop = () => {
+    const pid = process.ppid;
+    const tap = new TestTap();
+    const audio = vi.fn();
+    const reset = vi.fn();
+    const desktop = new DesktopRooms(vi.fn(), reset, audio, async (): Promise<AppInfo[]> => [
+      { pid, name: 'Test Call', isProducingAudio: true, bundleId: 'test', windowIds: [], audioChildPids: [] },
+    ], () => tap);
+    desktops.push(desktop);
+    return { desktop, tap, audio, reset, pid };
+  };
+  try {
+    const owner = makeDesktop();
+    const backup = makeDesktop();
+    const listener = makeDesktop();
+    const other = makeDesktop();
+    const rejected = makeDesktop();
+    await expect(other.desktop.create({ origin: server.origin, token: 'invalid' }, ['vi'], () => true))
+      .rejects.toThrow('Access denied');
+    await owner.desktop.create({ origin: server.origin, token }, ['vi', 'zh'], () => true);
+    const invite = readInvite(owner.desktop.link('listen'));
+    listener.desktop.join(invite);
+    await vi.waitFor(() => expect(listener.desktop.snapshot()).toMatchObject({ state: 'waiting', languages: ['vi', 'zh'] }));
+    expect(listener.desktop.snapshot().canPublish).toBe(false);
+    await expect(listener.desktop.optIn(listener.pid, 'listen-only')).rejects.toThrow('publisher invitation');
+    expect(listener.tap.startCapture).not.toHaveBeenCalled();
+    listener.desktop.select('zh');
+    await vi.waitFor(() => expect(listener.desktop.snapshot()).toMatchObject({ state: 'waiting', language: 'zh' }));
+    listener.desktop.select('vi');
+    await other.desktop.create({ origin: server.origin, token }, ['vi'], () => true);
+    rejected.desktop.join({ ...readInvite(other.desktop.link('listen')), token: invite.token });
+    await vi.waitFor(() => expect(rejected.desktop.snapshot().state).toBe('ended'));
+    backup.desktop.join(readInvite(owner.desktop.link('publish')));
+    await vi.waitFor(() => expect(backup.desktop.snapshot().state).toBe('waiting'));
+    await owner.desktop.optIn(owner.pid, 'target-language');
+    await vi.waitFor(() => expect(owner.desktop.snapshot().publisher).toBe('active'));
+    await backup.desktop.optIn(backup.pid, 'listen-only');
+    await vi.waitFor(() => expect(backup.desktop.snapshot().publisher).toBe('backup'));
+    expect(backup.tap.startCapture).toHaveBeenCalledWith(backup.pid, { muted: false });
+    backup.tap.frame();
+    owner.tap.frame();
+    await vi.waitFor(() => expect(listener.audio).toHaveBeenCalledWith(expect.objectContaining({ text: 'live' })));
+    expect(providers).toHaveLength(1);
+    expect(providers[0].send).toHaveBeenCalledTimes(1);
+    expect(other.audio).not.toHaveBeenCalled();
+    owner.desktop.sourceChanged(owner.pid + 1);
+    expect(owner.tap.emergencyRestoreSync).toHaveBeenCalled();
+    await vi.waitFor(() => expect(backup.desktop.snapshot().publisher).toBe('active'));
+    expect(providers[0].stop).toHaveBeenCalledTimes(1);
+    backup.tap.frame();
+    await vi.waitFor(() => expect(listener.audio).toHaveBeenCalledTimes(2));
+    expect(listener.reset).toHaveBeenCalled();
+    await owner.desktop.command('end');
+    await vi.waitFor(() => expect(listener.desktop.snapshot().state).toBe('ended'));
+    expect(backup.tap.emergencyRestoreSync).toHaveBeenCalled();
+    expect(providers[1].stop).toHaveBeenCalledTimes(1);
+  } finally {
+    for (const desktop of desktops) desktop.leave();
+    await server.close();
+  }
+});
+
+it('streams authenticated personal PCM with local timing, captions and same-language windows', async () => {
+  const stop = vi.fn();
+  const configure = vi.fn();
+  const send = vi.fn();
+  const start: StartTranslation = (language, audio, status, personal) => {
+    expect(language).toBe('vi');
+    status('ready');
+    return {
+      send(pcm) {
+        send(pcm);
+        const now = Date.now();
+        personal?.transcript('source', {
+          finalText: 'Hello', interimText: '', text: 'Hello', direction: 'auto→vi', isFinal: true, sourceCapturedAtMs: now - 500,
+        });
+        personal?.sameLangWindow({ startWallMs: now - 500, endWallMs: now });
+        audio({ pcm24k: Buffer.alloc(4, 1), phraseStart: true, text: 'Xin chao', streamId: 'p1', latencyMs: 500 });
+      },
+      configure, stop,
+    };
+  };
+  const server = await host(start);
+  const rejected = new RemoteTranslationPipeline({ origin: server.origin, token: 'invalid' }, 'vi', {});
+  const client = new RemoteTranslationPipeline({ origin: server.origin, token }, 'vi', { rawPassthrough: true });
+  try {
+    await expect(rejected.start()).rejects.toThrow('token was rejected');
+    await client.start();
+    expect(client.isWarmed()).toBe(true);
+    client.setTtsEnabled(false);
+    const windowEvent = once(client, 'sameLangWindow');
+    const subtitleEvent = once(client, 'inputTranscript');
+    const audioEvent = once(client, 'audio');
+    client.sendAudioFrame(Buffer.alloc(639));
+    const frame = Buffer.alloc(640, 3);
+    client.sendAudioFrame(frame);
+    expect((await audioEvent)[0]).toMatchObject({ streamId: 'p1', text: 'Xin chao', pcm24k: Buffer.alloc(4, 1) });
+    expect((await audioEvent)[0].latencyMs).toBeGreaterThanOrEqual(490);
+    expect((await subtitleEvent)[0]).toMatchObject({ finalText: 'Hello' });
+    expect((await windowEvent)[0].startWallMs).toBeLessThan(Date.now() - 450);
+    expect(send).toHaveBeenCalledExactlyOnceWith(frame);
+    expect(configure).toHaveBeenCalledExactlyOnceWith({ ttsEnabled: false });
+    client.stop();
+    await vi.waitFor(() => expect(stop).toHaveBeenCalledTimes(1));
+  } finally {
+    rejected.stop();
+    client.stop();
+    await server.close();
+  }
+});

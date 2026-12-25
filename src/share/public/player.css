@@ -1,0 +1,37 @@
+:root {
+  color-scheme: light dark;
+  font: 16px/1.5 system-ui, sans-serif;
+  --ink: #17201d;
+  --surface: #f8faf9;
+  --muted: #4e5e56;
+  --line: #d0dad4;
+  --accent: #155844;
+  --on-accent: #fff;
+  --warning: #9b4518;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ink: #e5f0ea;
+    --surface: #161c19;
+    --muted: #a9bbb0;
+    --line: #404f46;
+    --accent: #9bd7ba;
+    --on-accent: #10241b;
+    --warning: #ffb68e;
+  }
+}
+body { margin: 0; background: var(--surface); color: var(--ink); }
+main { max-width: 36rem; margin-inline: auto; padding: 2rem clamp(1rem, 5%, 2rem); }
+.brand, h2 { font-size: .875rem; color: var(--muted); font-weight: 600; }
+h1 { font-size: 1.75rem; margin: .5rem 0; }
+#status { color: var(--muted); margin: .5rem 0 1.25rem; }
+#status[data-state="ready"] { color: var(--accent); }
+#status[data-state="error"] { color: var(--warning); }
+.caption { border-block: 1px solid var(--line); min-height: 8rem; padding: .75rem 0; }
+#caption { font-size: 1.125rem; margin: .5rem 0 1rem; overflow-wrap: anywhere; }
+.controls { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; margin-top: 1.25rem; }
+button, input { font: inherit; }
+button { min-width: 5.75rem; min-height: 2.75rem; border: 0; border-radius: 6px; background: var(--accent); color: var(--on-accent); font-weight: 600; cursor: pointer; }
+button:disabled { opacity: .55; cursor: default; }
+input { width: min(8rem, 100%); accent-color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
