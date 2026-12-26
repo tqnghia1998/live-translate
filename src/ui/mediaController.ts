@@ -1369,14 +1369,14 @@ export class MediaController {
       }
     } else if (!wasRunning && this.cinemaOpen && this.selectedApp) {
       this.audioEngine.warmUp();
-      this.lipSyncMath.setProviderPrior(snapshot.ttsProvider ?? 'soniox');
+      this.lipSyncMath.setProviderPrior(snapshot.activeTtsProvider ?? snapshot.ttsProvider ?? 'soniox');
       void this.syncVideoToApp(this.selectedApp);
     } else if (!wasRunning && !this.cinemaOpen) {
       this.audioEngine.warmUp();
-      this.lipSyncMath.setProviderPrior(snapshot.ttsProvider ?? 'soniox');
+      this.lipSyncMath.setProviderPrior(snapshot.activeTtsProvider ?? snapshot.ttsProvider ?? 'soniox');
       this.updateSyncStatusTooltip();
     } else if (snapshot.running) {
-      this.lipSyncMath.setProviderPrior(snapshot.ttsProvider ?? 'soniox');
+      this.lipSyncMath.setProviderPrior(snapshot.activeTtsProvider ?? snapshot.ttsProvider ?? 'soniox');
     }
 
     this.emitChange();

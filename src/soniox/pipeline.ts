@@ -3,8 +3,10 @@ import { SpeakerVoiceAssigner, SpeakerVoiceSlot } from '../audio/speakerPitch';
 import {
   CARTESIA_CONFIG,
   CARTESIA_VOICE_POOLS,
+  clampTtsSpeed,
   DEFAULT_TARGET_LANGUAGE,
   isSupportedLanguage,
+  isValidCartesiaApiKey,
   SONIOX_CONFIG,
   SONIOX_VOICE_POOLS,
   SupportedLanguage,
@@ -24,6 +26,7 @@ import {
   TranscriptEvent,
   TranslatedAudioEvent,
   TranslatedFinalChunkEvent,
+  TranslationPipelineLike,
 } from './types';
 
 export interface TtsClientLike extends EventEmitter {
@@ -59,7 +62,7 @@ export interface SonioxPipelineOptions extends SonioxEndpointConfig {
  * Supports make-before-break hot-swapping when changing languages, TTS provider, or credentials
  * during a live recording so zero audio frames are dropped and playback continues seamlessly.
  */
-export class SonioxTranslationPipeline extends EventEmitter {
+export class SonioxTranslationPipeline extends EventEmitter implements TranslationPipelineLike {
   private config: SonioxEndpointConfig;
   private targetLanguage: SupportedLanguage;
   private ttsEnabled: boolean;
@@ -78,6 +81,7 @@ export class SonioxTranslationPipeline extends EventEmitter {
   private lifecycleEpoch = 0;
   private sttSeq = 0;
   private ttsSeq = 0;
+  private langSwitchSeq = 0;
 
   private sttReconnectTimer: NodeJS.Timeout | null = null;
   private ttsReconnectTimer: NodeJS.Timeout | null = null;
@@ -121,7 +125,7 @@ export class SonioxTranslationPipeline extends EventEmitter {
   }
 
   getActiveTtsProvider(): TtsProvider {
-    return this.config.ttsProvider === 'cartesia' && Boolean((this.config.cartesiaApiKey || '').trim())
+    return this.config.ttsProvider === 'cartesia' && isValidCartesiaApiKey(this.config.cartesiaApiKey)
       ? 'cartesia'
       : 'soniox';
   }
@@ -230,9 +234,7 @@ export class SonioxTranslationPipeline extends EventEmitter {
    */
   setRuntimeSpeedOverride(speed: number | null): void {
     this.runtimeSpeedOverride =
-      typeof speed === 'number' && Number.isFinite(speed)
-        ? Math.max(0.7, Math.min(1.3, speed))
-        : null;
+      typeof speed === 'number' && Number.isFinite(speed) ? clampTtsSpeed(speed) : null;
     const effective =
       this.runtimeSpeedOverride ?? this.config.ttsSpeed ?? SONIOX_CONFIG.DEFAULT_TTS_SPEED;
     this.ttsClient?.setSpeed?.(effective);
@@ -314,6 +316,7 @@ export class SonioxTranslationPipeline extends EventEmitter {
     const normalized = isSupportedLanguage(nextLanguage) ? nextLanguage : DEFAULT_TARGET_LANGUAGE;
     if (this.targetLanguage === normalized) return;
     const prevLanguage = this.targetLanguage;
+    const seq = ++this.langSwitchSeq;
     this.targetLanguage = normalized;
 
     if (!this.started) {
@@ -324,7 +327,9 @@ export class SonioxTranslationPipeline extends EventEmitter {
     try {
       await this.hotSwapSttClient();
     } catch (err) {
-      this.targetLanguage = prevLanguage;
+      if (seq === this.langSwitchSeq) {
+        this.targetLanguage = prevLanguage;
+      }
       throw err;
     }
   }

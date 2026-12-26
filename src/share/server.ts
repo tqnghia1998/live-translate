@@ -5,6 +5,7 @@ import { performance } from 'node:perf_hooks';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AUDIO_CONFIG, isSupportedLanguage, type SupportedLanguage } from '../config/constants';
+import { parseTranslationControls } from '../soniox/controls';
 import { HEARTBEAT_MS, LEASE_MS, PublisherElection } from './election';
 import { parseMessage, PERSONAL_PATH, STREAM_PATH } from './protocol';
 import type { StartTranslation, TranslationControls, TranslationSession } from './translation';
@@ -91,10 +92,10 @@ export function createShareServer(options: ShareOptions) {
           if (isCurrent() && provider === 'ready') {
             broadcast({ type: 'audio', generation, pcm: pcm24k.toString('base64'), phraseStart, text });
           }
-        }, (status) => {
+        }, (status, meta) => {
           if (!isCurrent()) return;
           provider = status;
-          broadcast({ type: 'provider', status });
+          broadcast({ type: 'provider', status, ...(meta?.ttsProvider ? { ttsProvider: meta.ttsProvider } : {}) });
         });
       } catch {
         provider = 'unavailable';
@@ -137,7 +138,13 @@ export function createShareServer(options: ShareOptions) {
     let role: 'listen' | 'publish' | 'owner' | 'personal' | undefined;
     let personalSession: TranslationSession | undefined;
     let personalProvider: string;
+    let personalLanguage: SupportedLanguage | undefined;
+    let personalEpoch = 0;
     let speakerConfiguredAt = -Infinity;
+    let pendingSpeakerValue: boolean | undefined;
+    let pendingSpeakerTimer: NodeJS.Timeout | undefined;
+    let lastLanguageAt = -Infinity;
+    let langSeq = 0;
     let lastFrameAt = 0;
     let clockOffset: number | undefined;
     const frames = frameBudget();
@@ -169,6 +176,7 @@ export function createShareServer(options: ShareOptions) {
     ws.once('close', () => {
       clearTimeout(authTimeout);
       clearTimeout(sessionExpiry);
+      clearTimeout(pendingSpeakerTimer);
       clearInterval(heartbeat);
       if (role === 'personal') {
         personalCount--;
@@ -205,14 +213,71 @@ export function createShareServer(options: ShareOptions) {
       if (personal) {
         if (role === 'personal') {
           if (msg.type === 'configure') {
-            const patch = controls(msg);
+            const patch = parseTranslationControls(msg);
             if (patch.multiSpeakerVoices !== undefined) {
-              if (performance.now() - speakerConfiguredAt < 200) delete patch.multiSpeakerVoices;
-              else speakerConfiguredAt = performance.now();
+              const elapsed = performance.now() - speakerConfiguredAt;
+              if (elapsed < 200) {
+                pendingSpeakerValue = patch.multiSpeakerVoices;
+                delete patch.multiSpeakerVoices;
+                if (!pendingSpeakerTimer) {
+                  pendingSpeakerTimer = setTimeout(() => {
+                    pendingSpeakerTimer = undefined;
+                    const nextVal = pendingSpeakerValue;
+                    pendingSpeakerValue = undefined;
+                    if (nextVal !== undefined && personalSession) {
+                      speakerConfiguredAt = performance.now();
+                      void Promise.resolve(
+                        personalSession.configure?.({ multiSpeakerVoices: nextVal })
+                      ).catch(() => {});
+                    }
+                  }, Math.ceil(200 - elapsed));
+                }
+              } else {
+                clearTimeout(pendingSpeakerTimer);
+                pendingSpeakerTimer = undefined;
+                pendingSpeakerValue = undefined;
+                speakerConfiguredAt = performance.now();
+              }
             }
-            personalSession?.configure?.(patch);
+            if (Object.keys(patch).length > 0) {
+              void Promise.resolve(personalSession?.configure?.(patch)).catch(() => {});
+            }
+          } else if (msg.type === 'onset') {
+            personalSession?.markSpeechOnset?.();
+          } else if (msg.type === 'setLanguage' && isSupportedLanguage(msg.language)) {
+            const reqId = typeof msg.id === 'number' ? msg.id : undefined;
+            if (performance.now() - lastLanguageAt < 200) {
+              send(ws, {
+                type: 'language',
+                id: reqId,
+                language: personalLanguage,
+                error: 'Too many language switches; wait a moment.',
+              });
+              return;
+            }
+            lastLanguageAt = performance.now();
+            const seq = ++langSeq;
+            const nextLang = msg.language;
+            void Promise.resolve(personalSession?.setTargetLanguage?.(nextLang)).then(
+              () => {
+                if (seq === langSeq) personalLanguage = nextLang;
+                send(ws, { type: 'language', id: reqId, language: nextLang });
+              },
+              (err) => {
+                send(ws, {
+                  type: 'language',
+                  id: reqId,
+                  language: personalLanguage,
+                  error: err instanceof Error ? err.message : 'Language switch failed.',
+                });
+              }
+            );
+          } else if (msg.type === 'resetSpeakers') {
+            if (typeof msg.epoch === 'number' && Number.isSafeInteger(msg.epoch) && msg.epoch >= personalEpoch) {
+              personalEpoch = msg.epoch;
+            }
+            personalSession?.resetSpeakerVoices?.();
           }
-          else if (msg.type === 'onset') personalSession?.markSpeechOnset?.();
           return;
         }
         if (msg.type !== 'start' || !options.accessToken || msg.token !== options.accessToken ||
@@ -221,25 +286,29 @@ export function createShareServer(options: ShareOptions) {
         clearTimeout(authTimeout);
         role = 'personal';
         personalCount++;
+        personalLanguage = msg.language;
+        personalEpoch = typeof msg.epoch === 'number' && Number.isSafeInteger(msg.epoch) && msg.epoch >= 0 ? msg.epoch : 0;
         const localTime = (time: number | undefined) =>
           time === undefined || clockOffset === undefined ? undefined : Math.round(time - clockOffset);
         try {
           personalSession = options.startTranslation(msg.language, (event) => {
             if (personalProvider !== 'ready' || !lastFrameAt) return;
             send(ws, { type: 'audio', pcm: event.pcm24k.toString('base64'), phraseStart: event.phraseStart,
-              streamId: event.streamId, text: event.text,
+              streamId: event.streamId, direction: event.direction, text: event.text, epoch: personalEpoch,
               sourceAt: typeof event.latencyMs === 'number' ? localTime(Date.now() - event.latencyMs) : undefined });
-          }, (status) => {
+          }, (status, meta) => {
             personalProvider = status;
-            send(ws, { type: 'provider', status });
+            send(ws, { type: 'provider', status, ...(meta?.ttsProvider ? { ttsProvider: meta.ttsProvider } : {}) });
           }, {
-            ...controls(msg),
-            transcript: (kind, evt) => send(ws, { type: 'subtitle', kind,
+            ...parseTranslationControls(msg),
+            transcript: (kind, evt) => send(ws, { type: 'subtitle', kind, epoch: personalEpoch,
               ...evt, sourceCapturedAtMs: localTime(evt.sourceCapturedAtMs) }),
             sameLangWindow: ({ startWallMs, endWallMs }) => {
-              if (clockOffset !== undefined) send(ws, { type: 'same-language',
+              if (clockOffset !== undefined) send(ws, { type: 'same-language', epoch: personalEpoch,
                 startWallMs: localTime(startWallMs), endWallMs: localTime(endWallMs) });
             },
+            telemetry: (telemetry) => send(ws, { type: 'telemetry', telemetry }),
+            fallback: (message) => send(ws, { type: 'fallback', message }),
           });
         } catch {
           ws.close(1011, 'Unable to start translation');
@@ -350,20 +419,6 @@ export function createShareServer(options: ShareOptions) {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },
   };
-}
-
-function controls(msg: Record<string, unknown>): TranslationControls {
-  const result: TranslationControls = {};
-  for (const key of ['rawPassthrough', 'ttsEnabled', 'multiSpeakerVoices'] as const) {
-    const value = msg[key];
-    if (typeof value === 'boolean') result[key] = value;
-  }
-  for (const key of ['ttsSpeed', 'speedOverride'] as const) {
-    const value = msg[key];
-    if (typeof value === 'number' && value >= 0.7 && value <= 1.3) result[key] = value;
-  }
-  if (msg.speedOverride === null) result.speedOverride = null;
-  return result;
 }
 
 function frameBudget() {

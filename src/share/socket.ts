@@ -1,12 +1,12 @@
 import WebSocket from 'ws';
 import { CLIENT_BUFFER_LIMIT, parseMessage, SERVER_MESSAGE_LIMIT, socketUrl } from './protocol';
 
-export function openStream(origin: string, pathname: string, hello: object): WebSocket {
+export function openStream(origin: string, pathname: string, hello: object | (() => object)): WebSocket {
   const ws = new WebSocket(socketUrl(origin, pathname), {
     perMessageDeflate: false, handshakeTimeout: 5000, maxPayload: SERVER_MESSAGE_LIMIT,
   });
   ws.on('error', () => {});
-  ws.once('open', () => sendStream(ws, hello));
+  ws.once('open', () => sendStream(ws, typeof hello === 'function' ? hello() : hello));
   return ws;
 }
 

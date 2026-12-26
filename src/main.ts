@@ -21,10 +21,13 @@ import { SilenceGate } from './audio/vad';
 import { AiVocalSeparator, SeparatedInstrumentalEvent } from './audio/vocalSeparator';
 import {
   AUDIO_CONFIG,
-  CARTESIA_CONFIG,
+  clampTtsSpeed,
   DEFAULT_TARGET_LANGUAGE,
   isSupportedLanguage,
+  isValidCartesiaApiKey,
+  isValidSonioxApiKey,
   normalizeLanguageCode,
+  resolveSonioxEndpointEnv,
   SONIOX_CONFIG,
   SUPPORTED_LANGUAGES,
   SupportedLanguage,
@@ -49,6 +52,7 @@ import {
   SonioxEndpointConfig,
   TranscriptEvent,
   TranslatedAudioEvent,
+  TranslationPipelineLike,
 } from './soniox/types';
 import { UsageSnapshot, UsageTracker } from './soniox/usageTracker';
 import { DesktopRooms, readInvite } from './share/desktopRooms';
@@ -69,31 +73,7 @@ let syncModeEnabled = true;
 let compactBounds: { width: number; height: number } = { width: 720, height: 300 };
 let cinemaBounds: { x?: number; y?: number; width: number; height: number } | null = null;
 
-function parseTtsSpeedEnv(raw: string | undefined): number {
-  const parsed = Number((raw || '').trim());
-  if (Number.isFinite(parsed) && parsed >= 0.7 && parsed <= 1.3) return parsed;
-  return SONIOX_CONFIG.DEFAULT_TTS_SPEED;
-}
-
-function parseTtsProviderEnv(raw: string | undefined, cartesiaKey: string): TtsProvider {
-  const lower = (raw || '').trim().toLowerCase();
-  if (lower === 'cartesia') return 'cartesia';
-  if (lower === 'soniox') return 'soniox';
-  return cartesiaKey ? 'cartesia' : 'soniox';
-}
-
-const envCartesiaKey = (process.env.CARTESIA_API_KEY || '').trim();
-const sonioxConfig: SonioxEndpointConfig = {
-  apiKey: (process.env.SONIOX_API_KEY || '').trim(),
-  ttsProvider: parseTtsProviderEnv(process.env.TTS_PROVIDER, envCartesiaKey),
-  cartesiaApiKey: envCartesiaKey,
-  cartesiaVoiceId: (process.env.CARTESIA_VOICE_ID || '').trim() || CARTESIA_CONFIG.DEFAULT_VOICE_ID,
-  ttsSpeed: parseTtsSpeedEnv(process.env.SONIOX_TTS_SPEED),
-  multiSpeakerVoices: true,
-  sttModel: SONIOX_CONFIG.STT_MODEL,
-  ttsModel: SONIOX_CONFIG.TTS_MODEL,
-  cartesiaModel: CARTESIA_CONFIG.TTS_MODEL,
-};
+const sonioxConfig: SonioxEndpointConfig = resolveSonioxEndpointEnv(process.env);
 
 function getSettingsFilePath(): string {
   return path.join(app.getPath('userData'), 'soniox-settings.json');
@@ -141,7 +121,7 @@ function loadSavedSettings(): void {
       sonioxConfig.ttsProvider = saved.ttsProvider;
     }
     if (typeof saved.ttsSpeed === 'number' && Number.isFinite(saved.ttsSpeed)) {
-      sonioxConfig.ttsSpeed = Math.max(0.7, Math.min(1.3, saved.ttsSpeed));
+      sonioxConfig.ttsSpeed = clampTtsSpeed(saved.ttsSpeed);
     }
     if (typeof saved.multiSpeakerVoices === 'boolean') {
       sonioxConfig.multiSpeakerVoices = saved.multiSpeakerVoices;
@@ -245,7 +225,7 @@ let rawPassBatchBytes = 0;
 let rawPassLastFlushMs = 0;
 let resampler: AudioResampler | null = null;
 let silenceGate: SilenceGate | null = null;
-let pipeline: SonioxTranslationPipeline | RemoteTranslationPipeline | null = null;
+let pipeline: TranslationPipelineLike | null = null;
 let cinemaOriginalVoice = false;
 const rooms = new DesktopRooms(
   (snapshot) => sendToUI('rooms:state', snapshot),
@@ -286,8 +266,7 @@ let currentTapFormat: TapFormat | null = null;
 let latestTelemetry: HandshakeTelemetry | null = null;
 
 function hasValidCredentials(): boolean {
-  const key = (sonioxConfig.apiKey || '').trim();
-  return key.length > 0 && key !== 'your_soniox_api_key_here';
+  return isValidSonioxApiKey(sonioxConfig.apiKey);
 }
 
 function hasPersonalCredentials() {
@@ -302,12 +281,15 @@ function validateServerCredentials(params: ServerCredentials): ServerCredentials
 }
 
 function hasValidCartesiaKey(): boolean {
-  const key = (sonioxConfig.cartesiaApiKey || '').trim();
-  return key.length > 0 && key !== 'your_cartesia_api_key_here';
+  return isValidCartesiaApiKey(sonioxConfig.cartesiaApiKey);
 }
 
 function getEffectiveTtsProvider(): TtsProvider {
   return sonioxConfig.ttsProvider === 'cartesia' && hasValidCartesiaKey() ? 'cartesia' : 'soniox';
+}
+
+function getActiveTtsProvider(): TtsProvider {
+  return pipeline ? pipeline.getActiveTtsProvider() : getEffectiveTtsProvider();
 }
 
 function getProviderLabel(): string {
@@ -333,6 +315,7 @@ function getStateSnapshot() {
     hasCredentials: hasPersonalCredentials(),
     providerLabel: getProviderLabel(),
     ttsProvider: getEffectiveTtsProvider(),
+    activeTtsProvider: getActiveTtsProvider(),
     hasCartesiaKey: hasValidCartesiaKey(),
     ttsSpeed: sonioxConfig.ttsSpeed ?? SONIOX_CONFIG.DEFAULT_TTS_SPEED,
     multiSpeakerVoices: sonioxConfig.multiSpeakerVoices !== false,
@@ -454,7 +437,7 @@ function createWindow(): void {
 
 // MARK: - Soniox Dual-WebSocket Pipeline Factory & Telemetry Wiring
 
-function ensurePipeline(): SonioxTranslationPipeline | RemoteTranslationPipeline {
+function ensurePipeline(): TranslationPipelineLike {
   if (pipeline) {
     void pipeline.updateConfig(sonioxConfig).catch((err) => {
       console.warn('[Pipeline] Config sync warning:', err instanceof Error ? err.message : err);
@@ -463,17 +446,22 @@ function ensurePipeline(): SonioxTranslationPipeline | RemoteTranslationPipeline
   }
 
   cinemaOriginalVoice = playbackController.shouldPlayCinemaOriginalVoice(syncModeEnabled);
-  const next = useServer && serverCredentials ? new RemoteTranslationPipeline(serverCredentials, targetLanguage, {
-    ttsEnabled: playbackController.getSettings().playTranslatedVoice,
-    rawPassthrough: cinemaOriginalVoice,
-    ttsSpeed: sonioxConfig.ttsSpeed,
-    multiSpeakerVoices: sonioxConfig.multiSpeakerVoices,
-  }) : new SonioxTranslationPipeline({
-    ...sonioxConfig,
-    targetLanguage,
-    ttsEnabled: playbackController.getSettings().playTranslatedVoice,
-  });
-  next.setCinemaRawPassthrough(cinemaOriginalVoice);
+  const isRemote = Boolean(useServer && serverCredentials);
+  const next: TranslationPipelineLike = isRemote
+    ? new RemoteTranslationPipeline(serverCredentials!, targetLanguage, {
+        ttsEnabled: playbackController.getSettings().playTranslatedVoice,
+        rawPassthrough: cinemaOriginalVoice,
+        ttsSpeed: sonioxConfig.ttsSpeed,
+        multiSpeakerVoices: sonioxConfig.multiSpeakerVoices,
+      })
+    : new SonioxTranslationPipeline({
+        ...sonioxConfig,
+        targetLanguage,
+        ttsEnabled: playbackController.getSettings().playTranslatedVoice,
+      });
+  if (!isRemote) {
+    next.setCinemaRawPassthrough(cinemaOriginalVoice);
+  }
 
   next.on('status', (status: PoolStatusEvent) => {
     connectionState = status.state;
@@ -490,8 +478,9 @@ function ensurePipeline(): SonioxTranslationPipeline | RemoteTranslationPipeline
   });
 
   next.on('audio', (evt: TranslatedAudioEvent) => {
-    // Only count Soniox TTS output toward Soniox estimated USD cost (Cartesia is billed separately)
-    if (!(next instanceof RemoteTranslationPipeline) && next.getActiveTtsProvider() === 'soniox') {
+    // Only count direct-mode Soniox TTS output toward the user's local Soniox USD stats
+    // (server mode uses the shared server key; Cartesia is billed separately).
+    if (!isRemote && next.getActiveTtsProvider() === 'soniox') {
       usageTracker?.recordOutputAudioBytes(evt.pcm24k.length);
     }
     if (typeof evt.latencyMs === 'number') {
@@ -512,7 +501,9 @@ function ensurePipeline(): SonioxTranslationPipeline | RemoteTranslationPipeline
   });
 
   next.on('inputAudio', (evt: { bytes: number }) => {
-    usageTracker?.recordInputAudioBytes(evt.bytes);
+    if (!isRemote) {
+      usageTracker?.recordInputAudioBytes(evt.bytes);
+    }
   });
 
   next.on('inputTranscript', (evt: TranscriptEvent) => {
@@ -547,14 +538,16 @@ function ensurePipeline(): SonioxTranslationPipeline | RemoteTranslationPipeline
   });
 
   next.on('fallback', (message: string) => {
-    sonioxConfig.ttsProvider = 'soniox';
-    saveSettings();
+    if (!isRemote) {
+      sonioxConfig.ttsProvider = 'soniox';
+      saveSettings();
+    }
     emitToast('warn', message);
     broadcastState();
   });
 
   next.on('error', (err: Error) => {
-    if (next instanceof RemoteTranslationPipeline) {
+    if (isRemote) {
       if (pipeline !== next) return;
       emitToast('error', err.message);
       void stopPipeline();
@@ -1416,7 +1409,6 @@ function registerIpcHandlers(): void {
         targetLanguage = prevLang;
         saveSettings();
         emitToast('error', `Language switch failed: ${err instanceof Error ? err.message : String(err)}`);
-        if (pipeline instanceof RemoteTranslationPipeline) await stopPipeline();
       }
     }
     broadcastState();
@@ -1542,7 +1534,7 @@ function registerIpcHandlers(): void {
         sonioxConfig.ttsProvider = params.ttsProvider;
       }
       if (typeof params.ttsSpeed === 'number' && Number.isFinite(params.ttsSpeed)) {
-        sonioxConfig.ttsSpeed = Math.max(0.7, Math.min(1.3, params.ttsSpeed));
+        sonioxConfig.ttsSpeed = clampTtsSpeed(params.ttsSpeed);
       }
 
       const keyChanged =

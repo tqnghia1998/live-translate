@@ -119,6 +119,51 @@ export const SONIOX_CONFIG = {
   RECONNECT_MAX_MS: 15000,
 } as const;
 
+export function clampTtsSpeed(value: number): number {
+  return Math.max(0.7, Math.min(1.3, value));
+}
+
+export function isValidSonioxApiKey(raw: string | undefined): boolean {
+  const key = (raw || '').trim();
+  return key.length > 0 && key !== 'your_soniox_api_key_here';
+}
+
+export function isValidCartesiaApiKey(raw: string | undefined): boolean {
+  const key = (raw || '').trim();
+  return key.length > 0 && key !== 'your_cartesia_api_key_here';
+}
+
+export function parseTtsSpeedEnv(raw: string | undefined): number {
+  const parsed = Number((raw || '').trim());
+  if (Number.isFinite(parsed) && parsed >= 0.7 && parsed <= 1.3) return parsed;
+  return SONIOX_CONFIG.DEFAULT_TTS_SPEED;
+}
+
+export function parseTtsProviderEnv(raw: string | undefined, cartesiaKey: string): TtsProvider {
+  const lower = (raw || '').trim().toLowerCase();
+  if (lower === 'cartesia') return 'cartesia';
+  if (lower === 'soniox') return 'soniox';
+  return isValidCartesiaApiKey(cartesiaKey) ? 'cartesia' : 'soniox';
+}
+
+export function resolveSonioxEndpointEnv(env: NodeJS.ProcessEnv = process.env) {
+  const rawSonioxKey = (env.SONIOX_API_KEY || '').trim();
+  const rawCartesiaKey = (env.CARTESIA_API_KEY || '').trim();
+  const apiKey = isValidSonioxApiKey(rawSonioxKey) ? rawSonioxKey : '';
+  const cartesiaApiKey = isValidCartesiaApiKey(rawCartesiaKey) ? rawCartesiaKey : '';
+  return {
+    apiKey,
+    ttsProvider: parseTtsProviderEnv(env.TTS_PROVIDER, cartesiaApiKey),
+    cartesiaApiKey,
+    cartesiaVoiceId: (env.CARTESIA_VOICE_ID || '').trim() || CARTESIA_CONFIG.DEFAULT_VOICE_ID,
+    ttsSpeed: parseTtsSpeedEnv(env.SONIOX_TTS_SPEED),
+    multiSpeakerVoices: true,
+    sttModel: SONIOX_CONFIG.STT_MODEL,
+    ttsModel: SONIOX_CONFIG.TTS_MODEL,
+    cartesiaModel: CARTESIA_CONFIG.TTS_MODEL,
+  };
+}
+
 export const AUDIO_CONFIG = {
   /** Soniox STT input format: 16kHz, 16-bit signed LE, mono (`pcm_s16le`) */
   INPUT_SAMPLE_RATE: 16000,

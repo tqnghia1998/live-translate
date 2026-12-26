@@ -1,47 +1,76 @@
 import WebSocket from 'ws';
-import type { SupportedLanguage } from '../config/constants';
-import { SonioxTranslationPipeline } from '../soniox/pipeline';
-import type { SameLangWindowEvent, TranscriptEvent, TranslatedAudioEvent } from '../soniox/types';
+import type { SupportedLanguage, TtsProvider } from '../config/constants';
+import { applyTranslationControls } from '../soniox/controls';
+import { SonioxTranslationPipeline, type SonioxPipelineOptions } from '../soniox/pipeline';
+import type {
+  HandshakeTelemetry,
+  SameLangWindowEvent,
+  SonioxEndpointConfig,
+  TranscriptEvent,
+  TranslatedAudioEvent,
+  TranslationRuntimeControls,
+} from '../soniox/types';
 import type { ProviderStatus } from './protocol';
 
 export interface SharedAudio {
   pcm24k: Buffer;
   phraseStart: boolean;
+  direction?: string;
   text?: string;
   streamId?: string;
   latencyMs?: number;
 }
 
-export interface TranslationControls {
-  rawPassthrough?: boolean;
-  ttsEnabled?: boolean;
-  ttsSpeed?: number;
-  speedOverride?: number | null;
-  multiSpeakerVoices?: boolean;
+export type TranslationControls = TranslationRuntimeControls;
+
+export interface ProviderMeta {
+  ttsProvider?: TtsProvider;
 }
 
 export interface PersonalTranslation extends TranslationControls {
   transcript(kind: 'source' | 'translated', evt: TranscriptEvent): void;
   sameLangWindow(window: { startWallMs: number; endWallMs: number }): void;
+  telemetry?(telemetry: HandshakeTelemetry): void;
+  fallback?(message: string): void;
 }
 
 export interface TranslationSession {
   send(frame: Buffer): void;
   stop(): void;
-  configure?(patch: TranslationControls): void;
+  configure?(patch: TranslationControls): Promise<void> | void;
   markSpeechOnset?(): void;
+  setTargetLanguage?(language: SupportedLanguage): Promise<void> | void;
+  resetSpeakerVoices?(): void;
 }
 
 export type StartTranslation = (
   language: SupportedLanguage,
   audio: (event: SharedAudio) => void,
-  status: (state: ProviderStatus) => void,
+  status: (state: ProviderStatus, meta?: ProviderMeta) => void,
   personal?: PersonalTranslation,
 ) => TranslationSession;
 
-export function sonioxTranslation(apiKey: string): StartTranslation {
+export type SonioxTranslationOptions = Pick<SonioxPipelineOptions, 'wsFactory' | 'ttsClientFactory'>;
+
+export function sonioxTranslation(
+  configOrKey: SonioxEndpointConfig | string,
+  pipelineOptions?: SonioxTranslationOptions,
+): StartTranslation {
+  const endpointConfig: SonioxEndpointConfig =
+    typeof configOrKey === 'string' ? { apiKey: configOrKey } : configOrKey;
+
   return (targetLanguage, audio, status, personal) => {
-    const controls: TranslationControls = { ...personal };
+    let sessionEndpointConfig: SonioxEndpointConfig = { ...endpointConfig };
+    let activeLanguage: SupportedLanguage = targetLanguage;
+    const controls: TranslationControls = personal
+      ? {
+          rawPassthrough: personal.rawPassthrough,
+          ttsEnabled: personal.ttsEnabled,
+          ttsSpeed: personal.ttsSpeed,
+          speedOverride: personal.speedOverride,
+          multiSpeakerVoices: personal.multiSpeakerVoices,
+        }
+      : {};
     let pipeline: SonioxTranslationPipeline | undefined;
     let dispose: (() => void) | undefined;
     let stopped = false;
@@ -52,22 +81,28 @@ export function sonioxTranslation(apiKey: string): StartTranslation {
       if (stopped) return;
       status('connecting');
       const sockets = new Set<WebSocket>();
+      const baseWsFactory = pipelineOptions?.wsFactory;
       const client = new SonioxTranslationPipeline({
-        apiKey, targetLanguage,
-        multiSpeakerVoices: controls.multiSpeakerVoices ?? false,
+        ...sessionEndpointConfig,
+        targetLanguage: activeLanguage,
+        multiSpeakerVoices:
+          controls.multiSpeakerVoices ?? (personal ? sessionEndpointConfig.multiSpeakerVoices ?? true : false),
         ttsEnabled: controls.ttsEnabled,
-        ttsSpeed: controls.ttsSpeed,
+        ttsSpeed: controls.ttsSpeed ?? sessionEndpointConfig.ttsSpeed,
+        ttsClientFactory: pipelineOptions?.ttsClientFactory,
         wsFactory: (url, options) => {
-          const socket = new WebSocket(url, options);
-          sockets.add(socket);
-          socket.once('close', () => sockets.delete(socket));
+          const socket = baseWsFactory ? baseWsFactory(url, options) : new WebSocket(url, options);
+          sockets.add(socket as WebSocket);
+          socket.once('close', () => sockets.delete(socket as WebSocket));
           return socket;
         },
       });
       pipeline = client;
-      // Original, same-language speech is already audible in the call.
+      // Apply synchronous runtime flags before `start()` so TTS creation sees the exact speed override.
+      // Original, same-language speech is already audible in the call for Rooms.
       client.setCinemaRawPassthrough(controls.rawPassthrough ?? !personal);
       client.setRuntimeSpeedOverride(controls.speedOverride ?? null);
+
       dispose = () => {
         pipeline = undefined;
         dispose = undefined;
@@ -91,7 +126,9 @@ export function sonioxTranslation(apiKey: string): StartTranslation {
       };
       client.on('status', (event) => {
         if (pipeline !== client) return;
-        if (event.state === 'connected' && event.sttConnected && event.ttsConnected) status('ready');
+        if (event.state === 'connected' && event.sttConnected && event.ttsConnected) {
+          status('ready', { ttsProvider: client.getActiveTtsProvider() });
+        }
         // Let the existing pipeline finish scheduling before cancelling its reconnect.
         if (event.state === 'reconnecting') queueMicrotask(() => recover());
       });
@@ -102,12 +139,23 @@ export function sonioxTranslation(apiKey: string): StartTranslation {
         audio({
           pcm24k: event.pcm24k,
           phraseStart: event.isFirstChunk === true,
+          direction: event.direction,
           text: event.isFirstChunk ? event.text : undefined,
           streamId: event.streamId,
           latencyMs: event.latencyMs,
         });
       });
+      client.on('fallback', (message: string) => {
+        if (pipeline !== client) return;
+        // Persist the fallback for reconnects within this session; `status('ready', ...)`
+        // will be emitted by `client.on('status')` once fallback Soniox TTS finishes connecting.
+        sessionEndpointConfig = { ...sessionEndpointConfig, ttsProvider: 'soniox' };
+        personal?.fallback?.(message);
+      });
       if (personal) {
+        client.on('telemetry', (evt: HandshakeTelemetry) => {
+          if (pipeline === client) personal.telemetry?.(evt);
+        });
         client.on('inputTranscript', (evt: TranscriptEvent) => {
           if (pipeline === client) personal.transcript('source', evt);
         });
@@ -124,19 +172,26 @@ export function sonioxTranslation(apiKey: string): StartTranslation {
     return {
       send: (frame) => { if (pipeline?.isWarmed()) pipeline.sendAudioFrame(frame); },
       markSpeechOnset: () => pipeline?.markSpeechOnset(),
-      configure: (patch) => {
+      setTargetLanguage: async (language) => {
+        activeLanguage = language;
+        const current = pipeline;
+        if (!current) return;
+        try {
+          await current.setTargetLanguage(language);
+        } catch (err) {
+          if (pipeline === current) activeLanguage = current.getTargetLanguage();
+          throw err;
+        }
+      },
+      resetSpeakerVoices: () => pipeline?.resetSpeakerVoices(),
+      configure: async (patch) => {
         Object.assign(controls, patch);
+        if (patch.ttsSpeed !== undefined && patch.speedOverride === undefined) {
+          controls.speedOverride = null;
+        }
         const current = pipeline;
         if (!personal || !current) return;
-        if (patch.rawPassthrough !== undefined) current.setCinemaRawPassthrough(patch.rawPassthrough);
-        if (patch.ttsEnabled !== undefined) current.setTtsEnabled(patch.ttsEnabled);
-        if (patch.ttsSpeed !== undefined || patch.multiSpeakerVoices !== undefined) {
-          void current.updateConfig({
-            ...(patch.ttsSpeed !== undefined ? { ttsSpeed: patch.ttsSpeed } : {}),
-            ...(patch.multiSpeakerVoices !== undefined ? { multiSpeakerVoices: patch.multiSpeakerVoices } : {}),
-          }).catch(() => { if (pipeline === current) status('unavailable'); });
-        }
-        if (patch.speedOverride !== undefined) current.setRuntimeSpeedOverride(patch.speedOverride);
+        await applyTranslationControls(current, patch);
       },
       stop: () => {
         stopped = true;

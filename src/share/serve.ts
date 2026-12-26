@@ -1,15 +1,15 @@
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import dotenv from 'dotenv';
-import { isSupportedLanguage } from '../config/constants';
+import { isSupportedLanguage, isValidSonioxApiKey, resolveSonioxEndpointEnv } from '../config/constants';
 import { createShareServer } from './server';
 import { sonioxTranslation } from './translation';
 
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
 function main(): void {
-  const key = process.env.SONIOX_API_KEY?.trim();
-  if (!key || key === 'your_soniox_api_key_here') throw new Error('Set SONIOX_API_KEY on the sharing server.');
+  const endpointConfig = resolveSonioxEndpointEnv(process.env);
+  if (!isValidSonioxApiKey(endpointConfig.apiKey)) throw new Error('Set SONIOX_API_KEY on the sharing server.');
   const host = process.env.SHARE_HOST || '127.0.0.1';
   const port = Number(process.env.SHARE_PORT || 8787);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid SHARE_PORT.');
@@ -31,7 +31,7 @@ function main(): void {
   const accessToken = secret('TRANSLATION_ACCESS_TOKEN');
   const sharing = createShareServer({
     languages, ownerToken, publisherToken, listenerToken, accessToken, publicOrigin: origin.origin,
-    startTranslation: sonioxTranslation(key),
+    startTranslation: sonioxTranslation(endpointConfig),
   });
   sharing.server.once('error', (err) => {
     console.error(`Sharing server: ${err.message}`);

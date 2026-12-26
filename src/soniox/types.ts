@@ -149,3 +149,37 @@ export interface PoolStatusEvent {
   handshakeMs?: number;
   message?: string;
 }
+
+export interface TranslationRuntimeControls {
+  rawPassthrough?: boolean;
+  ttsEnabled?: boolean;
+  ttsSpeed?: number;
+  speedOverride?: number | null;
+  multiSpeakerVoices?: boolean;
+}
+
+/**
+ * Shared contract implemented by both direct `SonioxTranslationPipeline` and
+ * server-backed `RemoteTranslationPipeline` so desktop orchestration and server
+ * control forwarding stay in lockstep.
+ */
+export interface TranslationPipelineLike {
+  on(event: string | symbol, listener: (...args: any[]) => void): this;
+  once(event: string | symbol, listener: (...args: any[]) => void): this;
+  off(event: string | symbol, listener: (...args: any[]) => void): this;
+  removeListener(event: string | symbol, listener: (...args: any[]) => void): this;
+  removeAllListeners(eventName?: string | symbol): this;
+  getTargetLanguage(): SupportedLanguage;
+  getActiveTtsProvider(): TtsProvider;
+  isWarmed(): boolean;
+  start(): Promise<HandshakeTelemetry | void>;
+  stop(): void;
+  sendAudioFrame(frame: Buffer): void;
+  markSpeechOnset(): void;
+  setTargetLanguage(language: SupportedLanguage): Promise<void>;
+  setCinemaRawPassthrough(enabled: boolean): void;
+  setTtsEnabled(enabled: boolean): void;
+  setRuntimeSpeedOverride(speed: number | null): void;
+  updateConfig(patch: Partial<SonioxEndpointConfig>): Promise<void>;
+  resetSpeakerVoices(): void;
+}

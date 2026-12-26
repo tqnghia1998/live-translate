@@ -31,6 +31,7 @@ export interface TranslatorStateSnapshot {
   hasCredentials: boolean;
   providerLabel: string;
   ttsProvider: TtsProvider;
+  activeTtsProvider?: TtsProvider;
   hasCartesiaKey: boolean;
   ttsSpeed: number;
   multiSpeakerVoices: boolean;
