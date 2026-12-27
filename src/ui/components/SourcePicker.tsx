@@ -322,9 +322,10 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
           size="2"
           className="no-drag"
           style={{
+            flex: '0 1 260px',
             width: 260,
+            minWidth: 110,
             maxWidth: '100%',
-            minWidth: 0,
             justifyContent: 'space-between',
             cursor: 'pointer',
           }}

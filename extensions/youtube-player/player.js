@@ -91,7 +91,155 @@
     let binaryMessages = false;
     let pendingReply = reply;
     let poll;
+    let geometryRaf = 0;
+    let lastGeometryKey = '';
+    let geometryObserver = null;
     const timer = setTimeout(() => stop('Desktop connection did not respond.'), 6000);
+
+    function sendGeometry(force = false) {
+      if (!connected || failed) return;
+      const win = typeof window !== 'undefined' ? window : null;
+      const doc = typeof document !== 'undefined' ? document : null;
+      if (!win || !doc) return;
+      const vw = Math.max(0, Math.round(win.innerWidth || 0));
+      const vh = Math.max(0, Math.round(win.innerHeight || 0));
+      let payload;
+      if (!video || !video.isConnected || doc.hidden || vw < 160 || vh < 90 ||
+          typeof video.getBoundingClientRect !== 'function') {
+        payload = { type: 'geometry', visible: false };
+      } else {
+        let offsetX = 0;
+        let offsetY = 0;
+        let topVw = vw;
+        let topVh = vh;
+        let topFullscreen = Boolean(doc.fullscreenElement);
+        let crossOriginIframe = false;
+        try {
+          let curWin = win;
+          while (curWin && curWin !== curWin.top) {
+            const frameEl = curWin.frameElement;
+            if (!frameEl) {
+              crossOriginIframe = true;
+              break;
+            }
+            const fr = frameEl.getBoundingClientRect();
+            offsetX += fr.left;
+            offsetY += fr.top;
+            curWin = curWin.parent;
+          }
+          if (!crossOriginIframe && curWin) {
+            topVw = Math.max(0, Math.round(curWin.innerWidth || vw));
+            topVh = Math.max(0, Math.round(curWin.innerHeight || vh));
+            topFullscreen = Boolean(curWin.document?.fullscreenElement || doc.fullscreenElement);
+          }
+        } catch {
+          crossOriginIframe = true;
+        }
+        if (crossOriginIframe) {
+          payload = { type: 'geometry', visible: false };
+        } else {
+          const r = video.getBoundingClientRect();
+          // Compute true painted content rect inside `<video>` (`object-fit: contain` letterboxing/pillarboxing)
+          let contentLeft = r.left + offsetX;
+          let contentTop = r.top + offsetY;
+          let contentW = r.width;
+          let contentH = r.height;
+          if (video.videoWidth > 0 && video.videoHeight > 0 && contentW > 0 && contentH > 0) {
+            const videoAR = video.videoWidth / video.videoHeight;
+            const boxAR = contentW / contentH;
+            if (Math.abs(videoAR - boxAR) > 0.02) {
+              if (boxAR > videoAR) {
+                const fittedW = contentH * videoAR;
+                contentLeft += (contentW - fittedW) / 2;
+                contentW = fittedW;
+              } else {
+                const fittedH = contentW / videoAR;
+                contentTop += (contentH - fittedH) / 2;
+                contentH = fittedH;
+              }
+            }
+          }
+          const left = Math.round(contentLeft);
+          const top = Math.round(contentTop);
+          const widthPx = Math.round(contentW);
+          const heightPx = Math.round(contentH);
+          const clipLeft = Math.max(0, left);
+          const clipTop = Math.max(0, top);
+          const clipRight = Math.min(topVw, left + widthPx);
+          const clipBottom = Math.min(topVh, top + heightPx);
+          const clipW = Math.max(0, clipRight - clipLeft);
+          const clipH = Math.max(0, clipBottom - clipTop);
+          const totalArea = Math.max(1, widthPx * heightPx);
+          const visibleRatio = (clipW * clipH) / totalArea;
+          const visible = clipW >= 160 && clipH >= 90 && visibleRatio >= 0.35;
+          payload = {
+            type: 'geometry',
+            visible,
+            videoRect: { left, top, width: widthPx, height: heightPx },
+            clipRect: { left: clipLeft, top: clipTop, width: clipW, height: clipH },
+            viewport: { width: topVw, height: topVh },
+            isFullscreen: topFullscreen,
+          };
+        }
+      }
+      const key = JSON.stringify(payload);
+      if (!force && key === lastGeometryKey) return;
+      lastGeometryKey = key;
+      relay.postMessage(payload);
+    }
+
+    function scheduleGeometry() {
+      if (!connected || failed || geometryRaf) return;
+      if (typeof requestAnimationFrame === 'function') {
+        geometryRaf = requestAnimationFrame(() => {
+          geometryRaf = 0;
+          sendGeometry();
+        });
+      } else {
+        sendGeometry();
+      }
+    }
+
+    function stopGeometryWatchers() {
+      if (geometryRaf && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(geometryRaf);
+      }
+      geometryRaf = 0;
+      if (geometryObserver) {
+        try { geometryObserver.disconnect(); } catch {}
+        geometryObserver = null;
+      }
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('scroll', scheduleGeometry, true);
+        window.removeEventListener('resize', scheduleGeometry);
+      }
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', scheduleGeometry);
+        document.removeEventListener('fullscreenchange', scheduleGeometry);
+      }
+    }
+
+    function startGeometryWatchers(current) {
+      stopGeometryWatchers();
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('scroll', scheduleGeometry, { passive: true, capture: true });
+        window.addEventListener('resize', scheduleGeometry, { passive: true });
+      }
+      if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        document.addEventListener('visibilitychange', scheduleGeometry);
+        document.addEventListener('fullscreenchange', scheduleGeometry);
+      }
+      if (typeof ResizeObserver === 'function') {
+        geometryObserver = new ResizeObserver(scheduleGeometry);
+        try {
+          geometryObserver.observe(current);
+          if (typeof document !== 'undefined' && document.documentElement) {
+            geometryObserver.observe(document.documentElement);
+          }
+        } catch {}
+      }
+      sendGeometry(true);
+    }
 
     function disposeEncoder() {
       if (encoder && encoder.state !== 'closed') encoder.close();
@@ -136,9 +284,11 @@
       connected = false;
       clearTimeout(timer);
       clearInterval(poll);
+      stopGeometryWatchers();
       detachSource();
       video = null;
       disposeEncoder();
+      try { relay.postMessage({ type: 'geometry', visible: false }); } catch {}
       relay.disconnect();
       pendingReply?.({ ok: false, message });
       pendingReply = null;
@@ -374,6 +524,7 @@
       current.addEventListener('emptied', onVideoEmptied);
       reloadOriginTrack = null;
       pendingRateRefresh = current.readyState < 3;
+      startGeometryWatchers(current);
       if (!startTrackCapture(current) && !startRvfcFallback(current)) {
         unsupported();
       }
@@ -408,15 +559,18 @@
       if (!connected || failed) return;
       const player = findMainVideo(video);
       if (player !== video) {
+        stopGeometryWatchers();
         detachSource();
         if (video) unavailable();
         video = player;
         if (video) attachPlayer(video);
+        else sendGeometry();
       }
       if (!video) {
         unavailable();
         return;
       }
+      sendGeometry();
       const now = performance.now();
       if (!video.paused && now - lastFrameAt > 1800) {
         unavailable();

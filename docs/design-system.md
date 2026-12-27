@@ -22,9 +22,9 @@ Single UI library, single design system, one guiding principle: **Simple to use.
 ## Layout & Simplicity Principles
 
 1. **Ultra-Simple 3-Step Top Bar (`src/ui/components/TopBar.tsx`):**
-   - **Left:** Source Picker (`Popover`) + compact live Sync Status (`Badge` + `Tooltip`, hidden when idle).
+   - **Left:** Source Picker (`Popover`).
    - **Center:** Target Language (`Select`) + Start / Stop (`Button`).
-   - **Right:** Quiet icon triggers for Rooms (`Dialog`) and Settings & Usage (`Dialog` with `Audio & View`, `Engine & Keys`, `Usage` tabs).
+   - **Right:** Split live status badges (`Sync`, `Delay`, `FPS`, hidden when idle) + quiet icon triggers for Stick to Video (`⌘⇧O`), Rooms (`Dialog`), and Settings & Usage (`Dialog` with `Audio & View`, `Engine & Keys`, `Usage` tabs).
 2. **Cinema-First Stage (`src/ui/components/Stage.tsx`):**
    - Idle state shows a calm, centered hero with a single obvious primary action (`Start Translating` or `Choose Source`).
    - Active Cinema Mode stays unobstructed full-bleed video with cinema-legible dual-line subtitles.

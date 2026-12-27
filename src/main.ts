@@ -58,20 +58,51 @@ import { UsageSnapshot, UsageTracker } from './soniox/usageTracker';
 import { DesktopRooms, readInvite } from './share/desktopRooms';
 import { parseOrigin, TOKEN_PATTERN, type ServerCredentials, type Speaking } from './share/protocol';
 import { RemoteTranslationPipeline } from './share/remotePipeline';
-import { listAppWindows, NativeVideoFrame, NativeWindowCapture } from './video/windowCapture';
+import {
+  listAppWindows,
+  NativeVideoFrame,
+  NativeWindowCapture,
+  NativeWindowTracker,
+  type ScreenBox,
+  type TrackedWindowInfo,
+} from './video/windowCapture';
+import {
+  computeStickyOverlayLayout,
+  FULL_CROP,
+  isCursorInBottomPeekZone,
+  type NormalizedCrop,
+} from './video/stickyOverlayMath';
 import { pickZoomSharedScreenWindow, sortZoomWindowsForMenu } from './video/zoomWindows';
-import { YoutubeCapture } from './video/youtubeCapture';
+import { YoutubeCapture, type BrowserVideoGeometry } from './video/youtubeCapture';
+
+type ViewMode = 'cinema' | 'sticky' | 'audio';
 
 // Load .env from workspace root
 dotenv.config({ path: path.resolve(__dirname, '..', '.env') });
 
 let mainWindow: BrowserWindow | null = null;
+let overlayWindow: BrowserWindow | null = null;
 let usageTracker: UsageTracker | null = null;
 let usageBroadcastTimer: NodeJS.Timeout | null = null;
 let isPinned = false;
+let viewMode: ViewMode = 'cinema';
 let syncModeEnabled = true;
+let stickyBarExpanded = false;
 let compactBounds: { width: number; height: number } = { width: 720, height: 300 };
 let cinemaBounds: { x?: number; y?: number; width: number; height: number } | null = null;
+let stickyBarPos: { x: number; y: number; width: number } | null = null;
+let stickyCollapsedY: number | null = null;
+
+const nativeWindowTracker = new NativeWindowTracker();
+let latestBrowserGeometry: BrowserVideoGeometry | null = null;
+let latestTrackedWindows: TrackedWindowInfo[] | null = null;
+let lastOverlayBounds: ScreenBox | null = null;
+let lastFullVisibleBounds: ScreenBox | null = null;
+let lastOverlayFullscreen = false;
+let lastOverlayLayoutJson = '';
+let stickyHoverPeeking = false;
+let stickyPeekOutsideSinceMs = 0;
+let stickyCursorPollTimer: NodeJS.Timeout | null = null;
 
 const sonioxConfig: SonioxEndpointConfig = resolveSonioxEndpointEnv(process.env);
 
@@ -330,6 +361,7 @@ function getStateSnapshot() {
     hardwareTier: HARDWARE_TIER,
     nativeReady: isNativeBinaryAvailable(),
     pinned: isPinned,
+    viewMode,
     telemetry: latestTelemetry,
   };
 }
@@ -415,11 +447,64 @@ function createWindow(): void {
     mainWindow.setAlwaysOnTop(isPinned, 'floating');
   }
 
+  mainWindow.webContents.setWindowOpenHandler(({ frameName }) => {
+    if (frameName === 'sticky-overlay') {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: 320,
+          height: 180,
+          frame: false,
+          transparent: true,
+          hasShadow: false,
+          focusable: false,
+          alwaysOnTop: true,
+          skipTaskbar: true,
+          resizable: false,
+          movable: false,
+          show: false,
+          webPreferences: {
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: false,
+            backgroundThrottling: false,
+          },
+        },
+      };
+    }
+    return { action: 'deny' };
+  });
+
+  mainWindow.webContents.on('did-create-window', (childWin, details) => {
+    if (details.frameName !== 'sticky-overlay') return;
+    if (overlayWindow && !overlayWindow.isDestroyed() && overlayWindow !== childWin) {
+      overlayWindow.destroy();
+    }
+    overlayWindow = childWin;
+    lastOverlayBounds = null;
+    lastOverlayFullscreen = false;
+    childWin.setIgnoreMouseEvents(true, { forward: true });
+    if (isMac) {
+      childWin.setAlwaysOnTop(true, 'floating');
+      childWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    } else {
+      childWin.setAlwaysOnTop(true);
+    }
+    childWin.on('closed', () => {
+      if (overlayWindow === childWin) {
+        overlayWindow = null;
+        lastOverlayBounds = null;
+      }
+    });
+    updateStickyOverlay();
+  });
+
   void mainWindow.loadFile(path.join(__dirname, 'ui', 'index.html'));
 
   mainWindow.webContents.on('did-start-loading', () => {
     if (rooms.isJoined()) rooms.leave();
     youtubeCapture.stop();
+    stopStickyOverlayTracking(true);
   });
   mainWindow.webContents.on('render-process-gone', () => {
     rooms.leave();
@@ -433,6 +518,259 @@ function createWindow(): void {
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
+}
+
+// MARK: - Stick-to-Video Overlay Tracker & Window Layout
+
+function stopStickyCursorPoll(): void {
+  if (stickyCursorPollTimer) {
+    clearInterval(stickyCursorPollTimer);
+    stickyCursorPollTimer = null;
+  }
+  stickyHoverPeeking = false;
+  stickyPeekOutsideSinceMs = 0;
+}
+
+function startStickyCursorPoll(): void {
+  if (stickyCursorPollTimer) return;
+  stickyCursorPollTimer = setInterval(() => {
+    if (viewMode !== 'sticky' || !isRunning || !lastFullVisibleBounds) {
+      if (stickyHoverPeeking) {
+        stickyHoverPeeking = false;
+        stickyPeekOutsideSinceMs = 0;
+        updateStickyOverlay();
+      }
+      return;
+    }
+    const cursor = screen.getCursorScreenPoint();
+    const inZone = isCursorInBottomPeekZone(cursor, lastFullVisibleBounds, stickyHoverPeeking);
+    if (inZone) {
+      stickyPeekOutsideSinceMs = 0;
+      if (!stickyHoverPeeking) {
+        stickyHoverPeeking = true;
+        updateStickyOverlay();
+      }
+    } else if (stickyHoverPeeking) {
+      const now = Date.now();
+      if (stickyPeekOutsideSinceMs === 0) {
+        stickyPeekOutsideSinceMs = now;
+      } else if (now - stickyPeekOutsideSinceMs >= 250) {
+        stickyHoverPeeking = false;
+        stickyPeekOutsideSinceMs = 0;
+        updateStickyOverlay();
+      }
+    }
+  }, 80);
+}
+
+function emitOverlayLayoutToUI(payload: {
+  visible: boolean;
+  occluded: boolean;
+  crop: NormalizedCrop;
+  hoverPeeking: boolean;
+  isFullscreen: boolean;
+}): void {
+  const json = JSON.stringify(payload);
+  if (json === lastOverlayLayoutJson) return;
+  lastOverlayLayoutJson = json;
+  sendToUI('overlay:layout', payload);
+}
+
+function updateStickyOverlay(): void {
+  const shouldTrack = viewMode === 'sticky' && isRunning;
+  const layout = shouldTrack
+    ? computeStickyOverlayLayout({
+        browserGeometry: latestBrowserGeometry,
+        trackedWindows: process.platform === 'darwin' ? latestTrackedWindows : null,
+        hoverPeeking: stickyHoverPeeking,
+      })
+    : {
+        visible: false,
+        occluded: false,
+        bounds: null,
+        fullVisibleBounds: null,
+        crop: FULL_CROP,
+        isFullscreen: false,
+        hoverPeeking: false,
+      };
+
+  lastFullVisibleBounds = layout.fullVisibleBounds;
+
+  if (overlayWindow && !overlayWindow.isDestroyed()) {
+    if (layout.visible && layout.bounds) {
+      if (process.platform === 'darwin' && layout.isFullscreen !== lastOverlayFullscreen) {
+        lastOverlayFullscreen = layout.isFullscreen;
+        overlayWindow.setAlwaysOnTop(true, layout.isFullscreen ? 'screen-saver' : 'floating');
+      }
+      const b = layout.bounds;
+      if (
+        !lastOverlayBounds ||
+        lastOverlayBounds.x !== b.x ||
+        lastOverlayBounds.y !== b.y ||
+        lastOverlayBounds.width !== b.width ||
+        lastOverlayBounds.height !== b.height
+      ) {
+        lastOverlayBounds = b;
+        overlayWindow.setBounds(b, false);
+      }
+      if (!overlayWindow.isVisible()) {
+        overlayWindow.showInactive();
+      }
+    } else if (overlayWindow.isVisible()) {
+      overlayWindow.hide();
+    }
+  }
+
+  emitOverlayLayoutToUI({
+    visible: layout.visible,
+    occluded: layout.occluded,
+    crop: layout.crop,
+    hoverPeeking: layout.hoverPeeking,
+    isFullscreen: layout.isFullscreen,
+  });
+}
+
+function syncStickyOverlayTracking(): void {
+  if (viewMode === 'sticky' && isRunning && selectedPid && selectedPid > 0) {
+    if (process.platform === 'darwin') {
+      nativeWindowTracker.start(selectedPid, { ignorePid: process.pid, intervalMs: 33 });
+    }
+    startStickyCursorPoll();
+    updateStickyOverlay();
+  } else {
+    stopStickyOverlayTracking(false);
+  }
+}
+
+function stopStickyOverlayTracking(destroyOverlay = false): void {
+  nativeWindowTracker.stop();
+  latestTrackedWindows = null;
+  lastFullVisibleBounds = null;
+  stopStickyCursorPoll();
+  if (overlayWindow && !overlayWindow.isDestroyed()) {
+    if (destroyOverlay) {
+      overlayWindow.destroy();
+      overlayWindow = null;
+    } else if (overlayWindow.isVisible()) {
+      overlayWindow.hide();
+    }
+  }
+  lastOverlayBounds = null;
+  emitOverlayLayoutToUI({
+    visible: false,
+    occluded: false,
+    crop: FULL_CROP,
+    hoverPeeking: false,
+    isFullscreen: false,
+  });
+}
+
+nativeWindowTracker.on('update', (windows: TrackedWindowInfo[] | null) => {
+  latestTrackedWindows = windows;
+  updateStickyOverlay();
+});
+
+function applyViewMode(nextMode: ViewMode): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (nextMode === 'sticky' && process.platform !== 'darwin') return;
+  if (viewMode === nextMode) return;
+  const prevMode = viewMode;
+  const current = mainWindow.getBounds();
+
+  if (prevMode === 'cinema') {
+    cinemaBounds = { x: current.x, y: current.y, width: current.width, height: current.height };
+  } else if (prevMode === 'audio') {
+    compactBounds = { width: current.width, height: current.height };
+  } else if (prevMode === 'sticky') {
+    stickyBarPos = {
+      x: current.x,
+      y: stickyCollapsedY ?? current.y,
+      width: current.width,
+    };
+    stickyCollapsedY = null;
+  }
+
+  viewMode = nextMode;
+  syncModeEnabled = nextMode !== 'audio';
+  stickyBarExpanded = false;
+  syncCinemaOriginalVoice();
+
+  const workArea = screen.getDisplayMatching(current).workArea;
+  const isMac = process.platform === 'darwin';
+
+  if (nextMode === 'cinema') {
+    stopStickyOverlayTracking(false);
+    mainWindow.setMaximumSize(0, 0);
+    mainWindow.setMinimumSize(680, 480);
+    if (isMac) {
+      mainWindow.setVisibleOnAllWorkspaces(false);
+      mainWindow.setAlwaysOnTop(isPinned, 'floating');
+    } else {
+      mainWindow.setAlwaysOnTop(isPinned);
+    }
+    const target = cinemaBounds ?? {
+      x: workArea.x,
+      y: workArea.y,
+      width: workArea.width,
+      height: workArea.height,
+    };
+    mainWindow.setBounds(
+      {
+        x: target.x ?? workArea.x,
+        y: target.y ?? workArea.y,
+        width: target.width,
+        height: target.height,
+      },
+      true,
+    );
+  } else if (nextMode === 'audio') {
+    stopStickyOverlayTracking(false);
+    mainWindow.setMaximumSize(0, 0);
+    mainWindow.setMinimumSize(640, 240);
+    if (isMac) {
+      mainWindow.setVisibleOnAllWorkspaces(false);
+      mainWindow.setAlwaysOnTop(isPinned, 'floating');
+    } else {
+      mainWindow.setAlwaysOnTop(isPinned);
+    }
+    mainWindow.setSize(compactBounds.width, compactBounds.height, true);
+  } else {
+    // Slim 52px floating TopBar while video sticks directly over the browser player
+    mainWindow.setMinimumSize(680, 52);
+    mainWindow.setMaximumSize(1800, 620);
+    if (isMac) {
+      mainWindow.setAlwaysOnTop(true, 'floating');
+      mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    } else {
+      mainWindow.setAlwaysOnTop(true);
+    }
+    const barW = stickyBarPos?.width ?? Math.min(1040, Math.max(760, workArea.width - 40));
+    const barX = stickyBarPos?.x ?? Math.round(workArea.x + (workArea.width - barW) / 2);
+    const barY = stickyBarPos?.y ?? workArea.y + 8;
+    mainWindow.setBounds({ x: barX, y: barY, width: barW, height: 52 }, false);
+    syncStickyOverlayTracking();
+  }
+
+  broadcastState();
+}
+
+function applyStickyBarExpanded(expanded: boolean): void {
+  if (!mainWindow || mainWindow.isDestroyed() || viewMode !== 'sticky') return;
+  if (stickyBarExpanded === expanded) return;
+  stickyBarExpanded = expanded;
+  const b = mainWindow.getBounds();
+  if (expanded) {
+    const workArea = screen.getDisplayMatching(b).workArea;
+    stickyCollapsedY = b.y;
+    const targetH = Math.min(560, Math.max(320, workArea.height - 24));
+    const maxY = workArea.y + workArea.height - targetH;
+    const targetY = Math.max(workArea.y, Math.min(b.y, maxY));
+    mainWindow.setBounds({ x: b.x, y: targetY, width: b.width, height: targetH }, false);
+  } else {
+    const restoreY = stickyCollapsedY ?? b.y;
+    stickyCollapsedY = null;
+    mainWindow.setBounds({ x: b.x, y: restoreY, width: b.width, height: 52 }, false);
+  }
 }
 
 // MARK: - Soniox Dual-WebSocket Pipeline Factory & Telemetry Wiring
@@ -796,6 +1134,9 @@ async function switchActiveApp(params: { pid: number; appName: string }): Promis
       await processTap.stopCapture();
       return;
     }
+    latestBrowserGeometry = null;
+    latestTrackedWindows = null;
+    syncStickyOverlayTracking();
     broadcastState();
   } catch (err) {
     if (seq === switchAppSeq && startSession === sessionSeq) {
@@ -873,6 +1214,7 @@ async function startPersonalPipeline(params: {
     }
 
     isRunning = true;
+    syncStickyOverlayTracking();
     usageTracker?.resetSession();
     startUsageBroadcastLoop();
     broadcastState();
@@ -889,6 +1231,8 @@ async function startPersonalPipeline(params: {
 async function stopPipeline(closeSockets = true): Promise<void> {
   sessionSeq++;
   isRunning = false;
+  latestBrowserGeometry = null;
+  stopStickyOverlayTracking(false);
   youtubeCapture.stopTab();
   youtubeCapture.setAcceptFrames(false);
   switchAppSeq++;
@@ -1192,6 +1536,11 @@ function registerIpcHandlers(): void {
   const parseBrowser = (raw: unknown): SupportedBrowserBundleId | undefined =>
     typeof raw === 'string' && isSupportedBrowserBundleId(raw) ? raw : undefined;
 
+  const onBrowserGeometry = (geometry: BrowserVideoGeometry | null) => {
+    latestBrowserGeometry = geometry;
+    updateStickyOverlay();
+  };
+
   ipcMain.handle('video:ensureBrowserBridge', async (_e, params?: { browser?: unknown }) => {
     const browser = parseBrowser(params?.browser);
     if (!youtubeCapture.isListening()) {
@@ -1203,9 +1552,10 @@ function registerIpcHandlers(): void {
         emitBrowserTabs,
         false,
         browser ?? BROWSER_PRESET_BUNDLE_IDS.chrome,
+        onBrowserGeometry,
       );
     } else {
-      youtubeCapture.updateCallbacks({ onTabs: emitBrowserTabs });
+      youtubeCapture.updateCallbacks({ onTabs: emitBrowserTabs, onGeometry: onBrowserGeometry });
       youtubeCapture.requestTabs(browser);
     }
     return enrichBrowserTabs(youtubeCapture.getTabState(browser));
@@ -1235,15 +1585,22 @@ function registerIpcHandlers(): void {
           emitBrowserTabs,
           true,
           browser,
+          onBrowserGeometry,
         );
       } else {
-        youtubeCapture.updateCallbacks({ onFrame, onStatus, onTabs: emitBrowserTabs });
+        youtubeCapture.updateCallbacks({
+          onFrame,
+          onStatus,
+          onTabs: emitBrowserTabs,
+          onGeometry: onBrowserGeometry,
+        });
         youtubeCapture.setActiveBrowser(browser);
         youtubeCapture.setAcceptFrames(true);
       }
       if (typeof params.tabId === 'number' && Number.isSafeInteger(params.tabId) && params.tabId > 0) {
         youtubeCapture.selectTab(params.tabId, browser);
       }
+      syncStickyOverlayTracking();
       return enrichBrowserTabs(youtubeCapture.getTabState(browser));
     },
   );
@@ -1333,41 +1690,18 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('window:setSyncMode', (_e, enabled: boolean) => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    if (syncModeEnabled === enabled) return;
-    syncModeEnabled = enabled;
-    syncCinemaOriginalVoice();
+    if (enabled && viewMode === 'sticky') return;
+    applyViewMode(enabled ? 'cinema' : 'audio');
+  });
 
-    const current = mainWindow.getBounds();
-    if (enabled) {
-      compactBounds = { width: current.width, height: current.height };
-      mainWindow.setMinimumSize(680, 480);
-      const workArea = screen.getDisplayMatching(current).workArea;
-      const target = cinemaBounds ?? {
-        x: workArea.x,
-        y: workArea.y,
-        width: workArea.width,
-        height: workArea.height,
-      };
-      mainWindow.setBounds(
-        {
-          x: target.x ?? workArea.x,
-          y: target.y ?? workArea.y,
-          width: target.width,
-          height: target.height,
-        },
-        true
-      );
-    } else {
-      cinemaBounds = {
-        x: current.x,
-        y: current.y,
-        width: current.width,
-        height: current.height,
-      };
-      mainWindow.setMinimumSize(640, 240);
-      mainWindow.setSize(compactBounds.width, compactBounds.height, true);
-    }
+  ipcMain.handle('window:setViewMode', (_e, mode: ViewMode) => {
+    if (mode !== 'cinema' && mode !== 'sticky' && mode !== 'audio') return viewMode;
+    applyViewMode(mode);
+    return viewMode;
+  });
+
+  ipcMain.on('window:setStickyBarExpanded', (_e, expanded: boolean) => {
+    applyStickyBarExpanded(Boolean(expanded));
   });
 
   ipcMain.handle(
@@ -1488,7 +1822,7 @@ function registerIpcHandlers(): void {
     if (!pipeline || !isRunning) return;
     if (boost) {
       const base = sonioxConfig.ttsSpeed ?? SONIOX_CONFIG.DEFAULT_TTS_SPEED;
-      pipeline.setRuntimeSpeedOverride(Math.min(1.3, Math.max(base, 1.28)));
+      pipeline.setRuntimeSpeedOverride(clampTtsSpeed(Math.max(base, 1.3)));
     } else {
       pipeline.setRuntimeSpeedOverride(null);
     }
@@ -1566,9 +1900,10 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('window:togglePin', () => {
     isPinned = !isPinned;
-    if (mainWindow) {
+    if (mainWindow && viewMode !== 'sticky') {
       mainWindow.setAlwaysOnTop(isPinned, process.platform === 'darwin' ? 'floating' : 'normal');
     }
+    broadcastState();
     return { pinned: isPinned };
   });
 
@@ -1633,6 +1968,12 @@ function registerShortcuts(): void {
       })().catch((err) => emitToast('error', err instanceof Error ? err.message : String(err)));
     }
   });
+
+  if (process.platform === 'darwin') {
+    globalShortcut.register('CommandOrControl+Shift+O', () => {
+      applyViewMode(viewMode === 'sticky' ? 'cinema' : 'sticky');
+    });
+  }
 }
 
 // MARK: - Safety Fail-Safe Exit Hooks (NEVER leave user's Chrome/Zoom/VLC muted!)
@@ -1647,6 +1988,11 @@ function emergencyFailSafeCleanup(): void {
     processTap.emergencyRestoreSync();
   } catch {
     // Best-effort fail-safe restore
+  }
+  try {
+    stopStickyOverlayTracking(true);
+  } catch {
+    // Ignore
   }
   try {
     nativeVideoCapture.emergencyStopSync();

@@ -67,6 +67,12 @@ body.platform-win32 .app-topbar-right {
   padding-right: 132px;
 }
 
+@media (max-width: 860px) {
+  .app-topbar-fps {
+    display: none !important;
+  }
+}
+
 .no-drag {
   -webkit-app-region: no-drag;
 }

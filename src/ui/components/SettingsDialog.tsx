@@ -56,7 +56,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   onTabChange,
   focusApiKeySeq,
 }) => {
-  const { state, usage, cinemaOpen, captionsEnabled, preferredBgmVolumePct } = snapshot;
+  const { state, usage, viewMode, captionsEnabled, preferredBgmVolumePct } = snapshot;
 
   const [apiKey, setApiKey] = useState('');
   const [cartesiaKey, setCartesiaKey] = useState('');
@@ -227,13 +227,44 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 
               <Separator size="4" />
 
+              <Flex direction="column" gap="2">
+                <Flex align="center" justify="between" gap="3">
+                  <Text size="2" weight="medium">
+                    Display Mode
+                  </Text>
+                  <SegmentedControl.Root
+                    size="1"
+                    value={viewMode}
+                    onValueChange={(val) => {
+                      if (val === 'cinema' || val === 'sticky' || val === 'audio') {
+                        if (val === 'sticky') onOpenChange(false);
+                        void controller.setViewMode(val);
+                      }
+                    }}
+                  >
+                    <SegmentedControl.Item value="cinema" style={{ cursor: 'pointer' }}>
+                      Cinema
+                    </SegmentedControl.Item>
+                    {state?.platform === 'darwin' && (
+                      <SegmentedControl.Item value="sticky" style={{ cursor: 'pointer' }}>
+                        Stick to Video
+                      </SegmentedControl.Item>
+                    )}
+                    <SegmentedControl.Item value="audio" style={{ cursor: 'pointer' }}>
+                      Audio Only
+                    </SegmentedControl.Item>
+                  </SegmentedControl.Root>
+                </Flex>
+                <Text size="1" color="gray">
+                  {viewMode === 'sticky'
+                    ? 'Pins a click-through video overlay onto Chrome/Edge players with a slim floating bar.'
+                    : viewMode === 'cinema'
+                      ? 'Shows lip-synced delayed video inside the Live Translator window.'
+                      : 'Compact audio and captions view without delayed video relay.'}
+                </Text>
+              </Flex>
+
               <Flex direction="column" gap="3">
-                {renderSwitchRow(
-                  'Video Relay',
-                  'Show lip-synced delayed video of the source window',
-                  cinemaOpen,
-                  (checked) => void controller.toggleCinemaMode(checked)
-                )}
                 {renderSwitchRow(
                   'Live Captions',
                   'Display source and translated subtitles on stage',
@@ -270,6 +301,11 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   <Text size="1" color="gray">
                     <Kbd size="1">⌘⇧M</Kbd> Mute / BGM
                   </Text>
+                  {state?.platform === 'darwin' && (
+                    <Text size="1" color="gray">
+                      <Kbd size="1">⌘⇧O</Kbd> Stick
+                    </Text>
+                  )}
                 </Flex>
               </Flex>
             </Flex>

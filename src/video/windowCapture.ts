@@ -28,6 +28,18 @@ export interface AppWindowInfo {
   y: number;
 }
 
+export interface ScreenBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface TrackedWindowInfo extends ScreenBox {
+  windowId: number;
+  occluders: ScreenBox[];
+}
+
 export function resolveWindowCaptureBinaryPath(): string | null {
   if (process.platform !== 'darwin') return null;
   const binPath = path.resolve(__dirname, '..', '..', 'native', 'bin', 'window_capture');
@@ -322,6 +334,126 @@ export class NativeWindowCapture extends EventEmitter {
   }
 
   isCapturing(): boolean {
+    return this.child !== null;
+  }
+}
+
+/**
+ * Lightweight native macOS window bounds & z-order occlusion tracker (`window_capture --track-window`).
+ * Emits `'update'` with `TrackedWindowInfo[]` only when bounds or occluders change.
+ */
+export class NativeWindowTracker extends EventEmitter {
+  private child: ChildProcess | null = null;
+  private buffer = '';
+  private targetPid: number | null = null;
+  private targetWindowId: number | null = null;
+
+  start(pid: number, options?: { windowId?: number; ignorePid?: number; intervalMs?: number }): boolean {
+    const binPath = resolveWindowCaptureBinaryPath();
+    if (!binPath || !Number.isSafeInteger(pid) || pid <= 0) return false;
+    const nextWinId = options?.windowId ?? null;
+    if (this.child && this.targetPid === pid && this.targetWindowId === nextWinId) {
+      return true;
+    }
+    this.stop();
+
+    const args = ['--pid', String(pid), '--track-window'];
+    if (nextWinId && nextWinId > 0) {
+      args.push('--window-id', String(nextWinId));
+    }
+    const ignorePid = options?.ignorePid ?? process.pid;
+    if (ignorePid > 0) {
+      args.push('--ignore-pid', String(ignorePid));
+    }
+    if (options?.intervalMs) {
+      args.push('--interval-ms', String(Math.max(16, Math.min(500, Math.round(options.intervalMs)))));
+    }
+
+    const proc = spawn(binPath, args, { stdio: ['pipe', 'pipe', 'ignore'] });
+    this.child = proc;
+    this.targetPid = pid;
+    this.targetWindowId = nextWinId;
+    this.buffer = '';
+
+    proc.stdout.on('data', (chunk: Buffer) => {
+      if (this.child !== proc) return;
+      this.buffer += chunk.toString('utf8');
+      let nl = this.buffer.indexOf('\n');
+      while (nl !== -1) {
+        const line = this.buffer.slice(0, nl).trim();
+        this.buffer = this.buffer.slice(nl + 1);
+        if (line) {
+          try {
+            const parsed = JSON.parse(line) as { type?: string; windows?: unknown };
+            if (parsed.type === 'tracked' && Array.isArray(parsed.windows)) {
+              const windows: TrackedWindowInfo[] = parsed.windows
+                .filter((w): w is Record<string, unknown> => Boolean(w && typeof w === 'object'))
+                .map((w) => ({
+                  windowId: Number(w.windowId) || 0,
+                  x: Number(w.x) || 0,
+                  y: Number(w.y) || 0,
+                  width: Number(w.width) || 0,
+                  height: Number(w.height) || 0,
+                  occluders: Array.isArray(w.occluders)
+                    ? (w.occluders as Array<Record<string, unknown>>)
+                        .filter((o) => Boolean(o && typeof o === 'object'))
+                        .map((o) => ({
+                          x: Number(o.x) || 0,
+                          y: Number(o.y) || 0,
+                          width: Number(o.width) || 0,
+                          height: Number(o.height) || 0,
+                        }))
+                    : [],
+                }))
+                .filter((w) => w.windowId > 0 && w.width >= 160 && w.height >= 90);
+              this.emit('update', windows);
+            }
+          } catch {
+            // Ignore partial/malformed JSON
+          }
+        }
+        nl = this.buffer.indexOf('\n');
+      }
+    });
+
+    proc.on('error', () => {
+      if (this.child === proc) {
+        this.child = null;
+        this.targetPid = null;
+        this.targetWindowId = null;
+        this.emit('update', null);
+      }
+    });
+
+    proc.once('exit', () => {
+      if (this.child === proc) {
+        this.child = null;
+        this.targetPid = null;
+        this.targetWindowId = null;
+        this.emit('update', null);
+      }
+    });
+
+    return true;
+  }
+
+  stop(): void {
+    const proc = this.child;
+    this.child = null;
+    this.targetPid = null;
+    this.targetWindowId = null;
+    this.buffer = '';
+    if (!proc) return;
+    try {
+      proc.stdin?.write('STOP\n');
+      proc.stdin?.end();
+      proc.kill('SIGTERM');
+    } catch {
+      // Ignore
+    }
+  }
+
+  isRunning(): boolean {
     return this.child !== null;
   }
 }

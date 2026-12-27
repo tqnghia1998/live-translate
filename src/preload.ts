@@ -22,6 +22,16 @@ export interface ZoomWindowsSnapshot {
   sharedScreenWindowId: number | null;
 }
 
+export type ViewMode = 'cinema' | 'sticky' | 'audio';
+
+export interface OverlayLayoutPayload {
+  visible: boolean;
+  occluded: boolean;
+  crop: { left: number; top: number; right: number; bottom: number };
+  hoverPeeking: boolean;
+  isFullscreen: boolean;
+}
+
 export interface TranslatorStateSnapshot {
   running: boolean;
   prewarmed: boolean;
@@ -46,6 +56,7 @@ export interface TranslatorStateSnapshot {
   hardwareTier: 'standard' | 'light';
   nativeReady: boolean;
   pinned: boolean;
+  viewMode?: ViewMode;
   telemetry: HandshakeTelemetry | null;
 }
 
@@ -159,6 +170,8 @@ export interface TranslatorAPI {
   refreshBrowserTabs(params?: { browser?: SupportedBrowserBundleId }): Promise<YoutubeTabState>;
   stopYoutubeVideo(params?: { keepBridge?: boolean; browser?: SupportedBrowserBundleId }): Promise<void>;
   setSyncMode(enabled: boolean): Promise<void>;
+  setViewMode(mode: ViewMode): Promise<ViewMode>;
+  setStickyBarExpanded(expanded: boolean): void;
   prewarmForApp(params: { pid: number; appName: string }): Promise<void>;
   switchApp(params: { pid: number; appName: string }): Promise<void>;
   startTranslation(params: {
@@ -203,6 +216,7 @@ export interface TranslatorAPI {
   onYoutubeFrame(cb: (event: { runId: number; frame: NativeVideoFramePayload }) => void): () => void;
   onYoutubeStatus(cb: (event: { runId: number; status: YoutubeVideoStatus }) => void): () => void;
   onBrowserTabs(cb: (state: YoutubeTabState) => void): () => void;
+  onOverlayLayout(cb: (layout: OverlayLayoutPayload) => void): () => void;
   onToast(cb: (msg: { level: 'info' | 'warn' | 'error'; text: string }) => void): () => void;
 }
 
@@ -241,6 +255,8 @@ const api: TranslatorAPI = {
   refreshBrowserTabs: (params) => ipcRenderer.invoke('video:refreshBrowserTabs', params),
   stopYoutubeVideo: (params) => ipcRenderer.invoke('video:stopYoutube', params),
   setSyncMode: (enabled) => ipcRenderer.invoke('window:setSyncMode', enabled),
+  setViewMode: (mode) => ipcRenderer.invoke('window:setViewMode', mode),
+  setStickyBarExpanded: (expanded) => ipcRenderer.send('window:setStickyBarExpanded', expanded),
   prewarmForApp: (params) => ipcRenderer.invoke('translator:prewarm', params),
   switchApp: (params) => ipcRenderer.invoke('translator:switchApp', params),
   startTranslation: (params) => ipcRenderer.invoke('translator:start', params),
@@ -275,6 +291,7 @@ const api: TranslatorAPI = {
   onYoutubeFrame: (cb) => subscribe('video:youtubeFrame', cb),
   onYoutubeStatus: (cb) => subscribe('video:youtubeStatus', cb),
   onBrowserTabs: (cb) => subscribe('video:browserTabs', cb),
+  onOverlayLayout: (cb) => subscribe('overlay:layout', cb),
   onToast: (cb) => subscribe('translator:toast', cb),
 };
 

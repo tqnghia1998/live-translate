@@ -8,6 +8,27 @@ import type { NativeVideoFrame } from './windowCapture';
 
 export type YoutubeVideoStatus = 'connected' | 'waiting' | 'unsupported' | 'ended' | 'failed';
 
+export interface Rect2D {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export interface BrowserVideoGeometry {
+  browser: SupportedBrowserBundleId;
+  tabId: number;
+  visible: boolean;
+  tabActive: boolean;
+  windowState: string;
+  windowBounds: Rect2D | null;
+  zoomFactor: number;
+  videoRect: Rect2D | null;
+  clipRect: Rect2D | null;
+  viewport: { width: number; height: number } | null;
+  isFullscreen: boolean;
+}
+
 export interface BrowserTabInfo {
   id: number;
   title: string;
@@ -85,15 +106,64 @@ function parseBrowserTabs(raw: unknown): BrowserTabInfo[] {
   return tabs;
 }
 
+function parseRect2D(raw: unknown): Rect2D | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Partial<Rect2D>;
+  if (
+    typeof r.left !== 'number' || !Number.isFinite(r.left) ||
+    typeof r.top !== 'number' || !Number.isFinite(r.top) ||
+    typeof r.width !== 'number' || !Number.isFinite(r.width) ||
+    typeof r.height !== 'number' || !Number.isFinite(r.height)
+  ) {
+    return null;
+  }
+  return { left: r.left, top: r.top, width: r.width, height: r.height };
+}
+
+function parseBrowserGeometry(
+  raw: Record<string, unknown>,
+  browser: SupportedBrowserBundleId
+): BrowserVideoGeometry | null {
+  const tabId = typeof raw.tabId === 'number' && Number.isSafeInteger(raw.tabId) && raw.tabId > 0
+    ? raw.tabId
+    : 0;
+  if (!tabId) return null;
+  const viewportRaw = raw.viewport as { width?: unknown; height?: unknown } | undefined;
+  const viewport =
+    viewportRaw &&
+    typeof viewportRaw.width === 'number' && Number.isFinite(viewportRaw.width) && viewportRaw.width > 0 &&
+    typeof viewportRaw.height === 'number' && Number.isFinite(viewportRaw.height) && viewportRaw.height > 0
+      ? { width: viewportRaw.width, height: viewportRaw.height }
+      : null;
+  const zoom = typeof raw.zoomFactor === 'number' && Number.isFinite(raw.zoomFactor) && raw.zoomFactor > 0
+    ? raw.zoomFactor
+    : 1;
+  return {
+    browser,
+    tabId,
+    visible: Boolean(raw.visible),
+    tabActive: raw.tabActive !== false,
+    windowState: typeof raw.windowState === 'string' ? raw.windowState : 'normal',
+    windowBounds: parseRect2D(raw.windowBounds),
+    zoomFactor: zoom,
+    videoRect: parseRect2D(raw.videoRect),
+    clipRect: parseRect2D(raw.clipRect),
+    viewport,
+    isFullscreen: Boolean(raw.isFullscreen),
+  };
+}
+
 export class YoutubeCapture {
   private current: {
     server: WebSocketServer;
     clients: Map<SupportedBrowserBundleId, BrowserClient>;
     activeBrowser: SupportedBrowserBundleId;
     acceptFrames: boolean;
+    lastGeometry: BrowserVideoGeometry | null;
     onFrame: (frame: NativeVideoFrame) => void;
     onStatus: (status: YoutubeVideoStatus) => void;
     onTabs?: (state: YoutubeTabState) => void;
+    onGeometry?: (geometry: BrowserVideoGeometry | null) => void;
   } | null = null;
 
   constructor(private readonly port = YOUTUBE_BRIDGE_PORT) {}
@@ -161,11 +231,17 @@ export class YoutubeCapture {
     onFrame?: (frame: NativeVideoFrame) => void;
     onStatus?: (status: YoutubeVideoStatus) => void;
     onTabs?: (state: YoutubeTabState) => void;
+    onGeometry?: (geometry: BrowserVideoGeometry | null) => void;
   }): void {
     if (!this.current) return;
     if (callbacks.onFrame) this.current.onFrame = callbacks.onFrame;
     if (callbacks.onStatus) this.current.onStatus = callbacks.onStatus;
     if (callbacks.onTabs) this.current.onTabs = callbacks.onTabs;
+    if (callbacks.onGeometry) this.current.onGeometry = callbacks.onGeometry;
+  }
+
+  getLastGeometry(): BrowserVideoGeometry | null {
+    return this.current?.lastGeometry ?? null;
   }
 
   selectTab(tabId: number, browser?: SupportedBrowserBundleId): boolean {
@@ -196,6 +272,10 @@ export class YoutubeCapture {
         client.socket.send(JSON.stringify({ type: 'stop-tab' }));
       }
     }
+    if (!browser || browser === session.activeBrowser) {
+      session.lastGeometry = null;
+      session.onGeometry?.(null);
+    }
   }
 
   requestTabs(browser?: SupportedBrowserBundleId): void {
@@ -219,6 +299,7 @@ export class YoutubeCapture {
     onTabs?: (state: YoutubeTabState) => void,
     acceptFrames = true,
     activeBrowser: SupportedBrowserBundleId = BROWSER_PRESET_BUNDLE_IDS.chrome,
+    onGeometry?: (geometry: BrowserVideoGeometry | null) => void,
   ): Promise<number> {
     this.stop();
     const verifyClient: VerifyClientCallbackSync = ({ origin, req }) =>
@@ -231,9 +312,11 @@ export class YoutubeCapture {
       clients: new Map(),
       activeBrowser,
       acceptFrames,
+      lastGeometry: null,
       onFrame,
       onStatus,
       onTabs,
+      onGeometry,
     };
     this.current = session;
 
@@ -259,8 +342,10 @@ export class YoutubeCapture {
         if (this.current === session && session.clients.get(browser)?.socket === socket) {
           session.clients.delete(browser);
           emitTabs();
-          if (session.acceptFrames && session.activeBrowser === browser) {
-            session.onStatus('ended');
+          if (session.activeBrowser === browser) {
+            session.lastGeometry = null;
+            session.onGeometry?.(null);
+            if (session.acceptFrames) session.onStatus('ended');
           }
         }
       });
@@ -303,7 +388,11 @@ export class YoutubeCapture {
             client.needsKeyframe = true;
             client.selectedTabId = null;
             emitTabs();
-            if (session.acceptFrames && isActiveBrowser) session.onStatus('unsupported');
+            if (isActiveBrowser) {
+              session.lastGeometry = null;
+              session.onGeometry?.(null);
+              if (session.acceptFrames) session.onStatus('unsupported');
+            }
             if (!session.onTabs) {
               session.clients.delete(browser);
               socket.close();
@@ -312,7 +401,11 @@ export class YoutubeCapture {
           }
           if (data.equals(Buffer.from('waiting'))) {
             client.needsKeyframe = true;
-            if (session.acceptFrames && isActiveBrowser) session.onStatus('waiting');
+            if (isActiveBrowser) {
+              session.lastGeometry = null;
+              session.onGeometry?.(null);
+              if (session.acceptFrames) session.onStatus('waiting');
+            }
             return;
           }
           if (data.length > 0 && data[0] === 0x7b) {
@@ -338,10 +431,24 @@ export class YoutubeCapture {
                 }
                 client.needsKeyframe = true;
                 emitTabs();
-                if (session.acceptFrames && isActiveBrowser) session.onStatus('ended');
+                if (isActiveBrowser) {
+                  session.lastGeometry = null;
+                  session.onGeometry?.(null);
+                  if (session.acceptFrames) session.onStatus('ended');
+                }
+              } else if (msg.type === 'geometry') {
+                if (isActiveBrowser) {
+                  const geom = parseBrowserGeometry(msg, browser);
+                  session.lastGeometry = geom;
+                  session.onGeometry?.(geom);
+                }
               } else if (msg.type === 'waiting') {
                 client.needsKeyframe = true;
-                if (session.acceptFrames && isActiveBrowser) session.onStatus('waiting');
+                if (isActiveBrowser) {
+                  session.lastGeometry = null;
+                  session.onGeometry?.(null);
+                  if (session.acceptFrames) session.onStatus('waiting');
+                }
               }
             } catch {
               // Ignore malformed control payload
@@ -396,6 +503,8 @@ export class YoutubeCapture {
     const session = this.current;
     if (!session) return;
     this.current = null;
+    session.lastGeometry = null;
+    session.onGeometry?.(null);
     for (const socket of session.server.clients) socket.terminate();
     session.server.close();
     session.onTabs?.({

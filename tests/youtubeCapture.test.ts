@@ -217,4 +217,62 @@ describe('YouTube video connection', () => {
     await vi.waitFor(() => expect(onFrame).toHaveBeenCalledTimes(2));
     expect(onFrame.mock.calls[1][0].timestampUs).toBe(50);
   });
+
+  it('forwards validated browser video geometry and clears it on tab-ended or stopTab', async () => {
+    const geometries: Array<unknown> = [];
+    const port = await capture.start(
+      key,
+      limits,
+      () => {},
+      () => {},
+      () => {},
+      true,
+      'com.google.Chrome',
+      (geom) => geometries.push(geom),
+    );
+
+    const socket = await connect(port, 'chrome');
+    socket.send(JSON.stringify({
+      type: 'geometry',
+      tabId: 42,
+      visible: true,
+      tabActive: true,
+      windowState: 'normal',
+      windowBounds: { left: 10, top: 20, width: 1280, height: 800 },
+      zoomFactor: 1,
+      videoRect: { left: 20, top: 50, width: 854, height: 480 },
+      clipRect: { left: 20, top: 50, width: 854, height: 480 },
+      viewport: { width: 1280, height: 712 },
+      isFullscreen: false,
+    }));
+
+    await vi.waitFor(() => expect(geometries).toHaveLength(1));
+    expect(geometries[0]).toMatchObject({
+      browser: 'com.google.Chrome',
+      tabId: 42,
+      visible: true,
+      videoRect: { left: 20, top: 50, width: 854, height: 480 },
+    });
+
+    socket.send(JSON.stringify({ type: 'tab-ended', tabId: 42 }));
+    await vi.waitFor(() => expect(geometries).toHaveLength(2));
+    expect(geometries[1]).toBeNull();
+
+    socket.send(JSON.stringify({
+      type: 'geometry',
+      tabId: 42,
+      visible: true,
+      tabActive: true,
+      windowState: 'normal',
+      windowBounds: { left: 10, top: 20, width: 1280, height: 800 },
+      zoomFactor: 1,
+      videoRect: { left: 20, top: 50, width: 854, height: 480 },
+      clipRect: { left: 20, top: 50, width: 854, height: 480 },
+      viewport: { width: 1280, height: 712 },
+      isFullscreen: false,
+    }));
+    await vi.waitFor(() => expect(geometries).toHaveLength(3));
+    capture.stopTab('com.google.Chrome');
+    expect(geometries[3]).toBeNull();
+  });
 });

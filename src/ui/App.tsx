@@ -4,6 +4,7 @@ import { AlertCircle, AlertTriangle, Info, X } from 'lucide-react';
 import type { MediaController } from './mediaController';
 import { TopBar } from './components/TopBar';
 import { Stage } from './components/Stage';
+import { StickyOverlay } from './components/StickyOverlay';
 import { SettingsDialog } from './components/SettingsDialog';
 import { RoomsDialog } from './components/RoomsDialog';
 
@@ -15,16 +16,24 @@ export const App: React.FC<AppProps> = ({ controller }) => {
   const snapshot = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
 
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [langOpen, setLangOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'controls' | 'engine' | 'usage'>('controls');
   const [roomsOpen, setRoomsOpen] = useState(false);
   const [focusApiKeySeq, setFocusApiKeySeq] = useState(0);
   const [focusServerSeq, setFocusServerSeq] = useState(0);
 
+  const isSticky = snapshot.viewMode === 'sticky';
+
   useEffect(() => {
     void controller.init();
     return () => controller.dispose();
   }, [controller]);
+
+  useEffect(() => {
+    if (!isSticky) return;
+    controller.setStickyBarExpanded(pickerOpen || langOpen || settingsOpen || roomsOpen);
+  }, [isSticky, pickerOpen, langOpen, settingsOpen, roomsOpen, controller]);
 
   // React to missing credentials prompts triggered by clicking Start
   useEffect(() => {
@@ -80,15 +89,20 @@ export const App: React.FC<AppProps> = ({ controller }) => {
           snapshot={snapshot}
           pickerOpen={pickerOpen}
           onPickerOpenChange={setPickerOpen}
+          onLangOpenChange={setLangOpen}
           onOpenSettings={handleOpenSettings}
           onOpenRooms={handleOpenRooms}
         />
 
-        <Stage
-          controller={controller}
-          snapshot={snapshot}
-          onOpenPicker={() => setPickerOpen(true)}
-        />
+        {isSticky ? (
+          <StickyOverlay controller={controller} snapshot={snapshot} />
+        ) : (
+          <Stage
+            controller={controller}
+            snapshot={snapshot}
+            onOpenPicker={() => setPickerOpen(true)}
+          />
+        )}
 
         <SettingsDialog
           controller={controller}

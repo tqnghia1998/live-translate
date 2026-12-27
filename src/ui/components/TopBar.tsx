@@ -6,13 +6,19 @@ import {
   Flex,
   IconButton,
   Select,
+  Separator,
   Spinner,
-  Text,
   Tooltip,
 } from '@radix-ui/themes';
 import {
+  Activity,
+  AlertTriangle,
+  Check,
+  Clock,
   Languages,
+  PictureInPicture2,
   Play,
+  RefreshCw,
   SlidersHorizontal,
   Square,
   Users,
@@ -27,6 +33,7 @@ interface TopBarProps {
   snapshot: UISnapshot;
   pickerOpen: boolean;
   onPickerOpenChange: (open: boolean) => void;
+  onLangOpenChange?: (open: boolean) => void;
   onOpenSettings: (tab?: 'controls' | 'engine' | 'usage') => void;
   onOpenRooms: () => void;
 }
@@ -38,14 +45,17 @@ export const TopBar: React.FC<TopBarProps> = ({
   snapshot,
   pickerOpen,
   onPickerOpenChange,
+  onLangOpenChange,
   onOpenSettings,
   onOpenRooms,
 }) => {
   const [langBusy, setLangBusy] = useState(false);
 
-  const { state, startStopPending, syncStatus, roomState } = snapshot;
+  const { state, startStopPending, syncStatus, roomState, viewMode } = snapshot;
   const running = Boolean(state?.running);
   const inRoom = Boolean(roomState?.language);
+  const isSticky = viewMode === 'sticky';
+  const showStickyButton = state?.platform === 'darwin';
 
   const badgeColor: 'teal' | 'amber' | 'red' | 'gray' =
     syncStatus.severity === 'synced'
@@ -74,7 +84,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   return (
     <header className="app-topbar">
-      {/* Left: Step 1 — Source + compact live Sync status */}
+      {/* Left: Step 1 — Source */}
       <Flex align="center" gap="2" minWidth="0" className="app-topbar-left">
         <SourcePicker
           controller={controller}
@@ -82,34 +92,6 @@ export const TopBar: React.FC<TopBarProps> = ({
           open={pickerOpen}
           onOpenChange={onPickerOpenChange}
         />
-
-        {syncStatus.visible && (
-          <Tooltip
-            content={
-              <Box style={{ whiteSpace: 'pre-line', fontSize: 11, lineHeight: 1.45 }}>
-                {syncStatus.tooltip}
-              </Box>
-            }
-          >
-            <Badge
-              size="2"
-              variant="soft"
-              color={badgeColor}
-              radius="full"
-              className="no-drag tabular-nums"
-              style={{ flexShrink: 0, cursor: 'default' }}
-            >
-              <Flex align="center" gap="1">
-                <span>{syncStatus.label}</span>
-                {syncStatus.fpsLabel && (
-                  <Text size="1" color="gray">
-                    · {syncStatus.fpsLabel}
-                  </Text>
-                )}
-              </Flex>
-            </Badge>
-          </Tooltip>
-        )}
       </Flex>
 
       {/* Center: Step 2 (Target Language) + Step 3 (Start / Stop) */}
@@ -118,6 +100,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           size="2"
           value={state?.targetLanguage ?? 'en'}
           onValueChange={(val) => void handleLanguageChange(val)}
+          onOpenChange={onLangOpenChange}
           disabled={langBusy}
         >
           <Select.Trigger
@@ -168,8 +151,106 @@ export const TopBar: React.FC<TopBarProps> = ({
         </Button>
       </Flex>
 
-      {/* Right: Quiet secondary tools — Rooms & Settings */}
-      <Flex align="center" justify="end" gap="2" className="app-topbar-right no-drag">
+      {/* Right: Live status metrics + quiet secondary tools (Rooms & Settings) */}
+      <Flex align="center" justify="end" gap="2" minWidth="0" className="app-topbar-right">
+        {syncStatus.visible && (
+          <>
+            <Flex align="center" gap="1" className="no-drag" style={{ flexShrink: 0 }}>
+              {syncStatus.syncLabel && (
+                <Tooltip
+                  content={
+                    <Box style={{ whiteSpace: 'pre-line', fontSize: 11, lineHeight: 1.45 }}>
+                      {syncStatus.syncTooltip}
+                    </Box>
+                  }
+                >
+                  <Badge
+                    size="2"
+                    variant="soft"
+                    color={badgeColor}
+                    className="tabular-nums"
+                    style={{ height: 32, padding: '0 10px', cursor: 'default' }}
+                  >
+                    {syncStatus.severity === 'synced' ? (
+                      <Check size={13} strokeWidth={2.1} aria-hidden="true" />
+                    ) : syncStatus.severity === 'warn' ? (
+                      <RefreshCw size={12} strokeWidth={1.9} aria-hidden="true" />
+                    ) : (
+                      <AlertTriangle size={13} strokeWidth={1.9} aria-hidden="true" />
+                    )}
+                    <span>{syncStatus.syncLabel}</span>
+                  </Badge>
+                </Tooltip>
+              )}
+
+              {syncStatus.delayLabel && (
+                <Tooltip
+                  content={
+                    <Box style={{ whiteSpace: 'pre-line', fontSize: 11, lineHeight: 1.45 }}>
+                      {syncStatus.delayTooltip}
+                    </Box>
+                  }
+                >
+                  <Badge
+                    size="2"
+                    variant="soft"
+                    color="gray"
+                    className="tabular-nums"
+                    style={{ height: 32, padding: '0 10px', cursor: 'default' }}
+                  >
+                    <Clock size={13} strokeWidth={1.75} aria-hidden="true" style={{ opacity: 0.7 }} />
+                    <span>{syncStatus.delayLabel}</span>
+                  </Badge>
+                </Tooltip>
+              )}
+
+              {syncStatus.fpsLabel && (
+                <Tooltip
+                  content={
+                    <Box style={{ whiteSpace: 'pre-line', fontSize: 11, lineHeight: 1.45 }}>
+                      {syncStatus.fpsTooltip}
+                    </Box>
+                  }
+                >
+                  <Badge
+                    size="2"
+                    variant="soft"
+                    color="gray"
+                    className="tabular-nums app-topbar-fps"
+                    style={{ height: 32, padding: '0 10px', cursor: 'default' }}
+                  >
+                    <Activity size={13} strokeWidth={1.75} aria-hidden="true" style={{ opacity: 0.7 }} />
+                    <span>{syncStatus.fpsLabel}</span>
+                  </Badge>
+                </Tooltip>
+              )}
+            </Flex>
+            <Separator orientation="vertical" size="1" style={{ height: 16 }} />
+          </>
+        )}
+
+        {showStickyButton && (
+          <Tooltip
+            content={
+              isSticky
+                ? 'Back to Cinema window (⌘⇧O)'
+                : 'Stick to Video overlay (⌘⇧O)'
+            }
+          >
+            <IconButton
+              size="2"
+              variant={isSticky ? 'soft' : 'ghost'}
+              color={isSticky ? 'teal' : 'gray'}
+              className="no-drag"
+              aria-label={isSticky ? 'Exit stick to video' : 'Stick to video'}
+              onClick={() => void controller.setViewMode(isSticky ? 'cinema' : 'sticky')}
+              style={{ cursor: 'pointer' }}
+            >
+              <PictureInPicture2 size={16} strokeWidth={1.75} aria-hidden="true" />
+            </IconButton>
+          </Tooltip>
+        )}
+
         <Tooltip
           content={
             inRoom && roomState?.language
@@ -181,6 +262,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             size="2"
             variant={inRoom ? 'soft' : 'ghost'}
             color={inRoom ? 'teal' : 'gray'}
+            className="no-drag"
             aria-label="Translation rooms"
             onClick={onOpenRooms}
             style={{ position: 'relative', cursor: 'pointer' }}
@@ -200,6 +282,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             size="2"
             variant="ghost"
             color="gray"
+            className="no-drag"
             aria-label="Settings and usage"
             onClick={() => onOpenSettings('controls')}
             style={{ cursor: 'pointer' }}

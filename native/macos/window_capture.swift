@@ -557,6 +557,114 @@ private func listAppWindows(pid: pid_t) -> [[String: Any]] {
     return results
 }
 
+private func snapshotTrackedWindows(targetPid: pid_t, targetWindowId: CGWindowID?, ignorePid: pid_t) -> [[String: Any]] {
+    guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+        as? [[String: Any]] else { return [] }
+    var frontRects: [CGRect] = []
+    var results: [[String: Any]] = []
+
+    for info in windows {
+        guard (info[kCGWindowLayer as String] as? Int32) == 0,
+              let ownerPid = info[kCGWindowOwnerPID as String] as? Int32,
+              let windowId = info[kCGWindowNumber as String] as? CGWindowID,
+              let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+              let rect = CGRect(dictionaryRepresentation: bounds),
+              rect.width >= 40, rect.height >= 40
+        else { continue }
+        let alpha = info[kCGWindowAlpha as String] as? Double ?? 1.0
+        if alpha <= 0.01 { continue }
+
+        if ownerPid == targetPid {
+            if let wanted = targetWindowId, windowId != wanted {
+                frontRects.append(rect)
+                continue
+            }
+            if rect.width >= 160 && rect.height >= 90 {
+                let occluders: [[String: Int]] = frontRects.compactMap { occ in
+                    let inter = rect.intersection(occ)
+                    guard !inter.isNull, inter.width >= 8, inter.height >= 8 else { return nil }
+                    return [
+                        "x": Int(inter.origin.x.rounded()),
+                        "y": Int(inter.origin.y.rounded()),
+                        "width": Int(inter.width.rounded()),
+                        "height": Int(inter.height.rounded()),
+                    ]
+                }
+                results.append([
+                    "windowId": Int(windowId),
+                    "x": Int(rect.origin.x.rounded()),
+                    "y": Int(rect.origin.y.rounded()),
+                    "width": Int(rect.width.rounded()),
+                    "height": Int(rect.height.rounded()),
+                    "occluders": occluders,
+                ])
+            }
+            frontRects.append(rect)
+        } else if ownerPid != ignorePid {
+            frontRects.append(rect)
+        }
+    }
+    return results
+}
+
+private func runWindowTracker(targetPid: pid_t, targetWindowId: CGWindowID?, ignorePid: pid_t, intervalMs: Int) -> Never {
+    signal(SIGPIPE, SIG_IGN)
+    signal(SIGINT, SIG_IGN)
+    signal(SIGTERM, SIG_IGN)
+    signal(SIGHUP, SIG_IGN)
+
+    let queue = DispatchQueue(label: "com.universal.translator.window-tracker")
+    let exitNow: @Sendable () -> Void = { Darwin.exit(0) }
+    var sigSources: [DispatchSourceSignal] = []
+    for sig in [SIGINT, SIGTERM, SIGHUP] {
+        let src = DispatchSource.makeSignalSource(signal: sig, queue: queue)
+        src.setEventHandler { exitNow() }
+        src.resume()
+        sigSources.append(src)
+    }
+
+    DispatchQueue.global(qos: .userInitiated).async {
+        while let line = readLine(strippingNewline: true) {
+            if line.trimmingCharacters(in: .whitespacesAndNewlines) == "STOP" {
+                exitNow()
+            }
+        }
+        exitNow()
+    }
+
+    var lastPayload = ""
+    let timer = DispatchSource.makeTimerSource(queue: queue)
+    timer.schedule(deadline: .now(), repeating: .milliseconds(max(16, min(500, intervalMs))))
+    timer.setEventHandler {
+        autoreleasepool {
+            let tracked = snapshotTrackedWindows(
+                targetPid: targetPid,
+                targetWindowId: targetWindowId,
+                ignorePid: ignorePid
+            )
+            let obj: [String: Any] = ["type": "tracked", "windows": tracked]
+            guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+                  let line = String(data: data, encoding: .utf8)
+            else { return }
+            if line != lastPayload {
+                lastPayload = line
+                if let out = (line + "\n").data(using: .utf8) {
+                    do {
+                        try FileHandle.standardOutput.write(contentsOf: out)
+                    } catch {
+                        exitNow()
+                    }
+                }
+            }
+        }
+    }
+    timer.resume()
+
+    withExtendedLifetime((sigSources, timer)) {
+        dispatchMain()
+    }
+}
+
 @main
 struct WindowCaptureCLI {
     static func main() {
@@ -585,6 +693,22 @@ struct WindowCaptureCLI {
            let parsed = UInt32(args[wIdx + 1])
         {
             winId = CGWindowID(parsed)
+        }
+
+        if args.contains("--track-window") {
+            var ignorePid: pid_t = 0
+            if let iIdx = args.firstIndex(of: "--ignore-pid"), iIdx + 1 < args.count,
+               let parsed = Int32(args[iIdx + 1])
+            {
+                ignorePid = parsed
+            }
+            var intervalMs = 33
+            if let mIdx = args.firstIndex(of: "--interval-ms"), mIdx + 1 < args.count,
+               let parsed = Int(args[mIdx + 1])
+            {
+                intervalMs = parsed
+            }
+            runWindowTracker(targetPid: pid, targetWindowId: winId, ignorePid: ignorePid, intervalMs: intervalMs)
         }
 
         let requireWindow = args.contains("--require-window")

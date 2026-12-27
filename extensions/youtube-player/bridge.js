@@ -21,6 +21,8 @@ let connectPromise = null;
 let lastConnectAttemptAt = 0;
 let activePort = null;
 let activeTabId = null;
+let lastRawGeometry = null;
+let geometryPushSeq = 0;
 let captureSeq = 0;
 let waitingForKey = true;
 let tabsDebounce = null;
@@ -88,13 +90,60 @@ function schedulePushTabs() {
   }, 150);
 }
 
-function disconnectActivePort() {
+async function pushGeometry(rawGeometry = lastRawGeometry) {
+  if (phase !== 'ready' || socket?.readyState !== WebSocket.OPEN || !activeTabId) return;
+  const tabId = activeTabId;
+  const seq = ++geometryPushSeq;
+  if (!rawGeometry || !rawGeometry.visible) {
+    sendJson({ type: 'geometry', tabId, visible: false });
+    return;
+  }
+  try {
+    const tab = typeof chrome.tabs?.get === 'function' ? await chrome.tabs.get(tabId) : null;
+    if (seq !== geometryPushSeq || activeTabId !== tabId) return;
+    const win = tab && typeof chrome.windows?.get === 'function'
+      ? await chrome.windows.get(tab.windowId).catch(() => null)
+      : null;
+    if (seq !== geometryPushSeq || activeTabId !== tabId) return;
+    const zoomFactor = typeof chrome.tabs?.getZoom === 'function'
+      ? await chrome.tabs.getZoom(tabId).catch(() => 1)
+      : 1;
+    if (seq !== geometryPushSeq || activeTabId !== tabId) return;
+    const tabActive = tab ? Boolean(tab.active) : true;
+    const windowState = win?.state || 'normal';
+    const windowBounds = win && Number.isFinite(win.left) && Number.isFinite(win.top) &&
+        Number.isFinite(win.width) && Number.isFinite(win.height)
+      ? { left: win.left, top: win.top, width: win.width, height: win.height }
+      : null;
+    sendJson({
+      type: 'geometry',
+      tabId,
+      visible: Boolean(rawGeometry.visible) && tabActive && windowState !== 'minimized',
+      tabActive,
+      windowState,
+      windowBounds,
+      zoomFactor: Number.isFinite(zoomFactor) && zoomFactor > 0 ? zoomFactor : 1,
+      videoRect: rawGeometry.videoRect,
+      clipRect: rawGeometry.clipRect,
+      viewport: rawGeometry.viewport,
+      isFullscreen: Boolean(rawGeometry.isFullscreen),
+    });
+  } catch {
+    // Ignore transient tab/window query errors during navigation/close
+  }
+}
+
+function disconnectActivePort(notifyEnded = false) {
   const port = activePort;
   const tabId = activeTabId;
   activePort = null;
   activeTabId = null;
+  lastRawGeometry = null;
   waitingForKey = true;
   if (tabId) indicate(tabId, '', 'Connect Video Player');
+  if (notifyEnded && tabId) {
+    sendJson({ type: 'tab-ended', tabId });
+  }
   if (port) {
     try { port.disconnect(); } catch {}
   }
@@ -313,6 +362,7 @@ chrome.runtime.onConnect.addListener((port) => {
     if (activePort === port) {
       activePort = null;
       activeTabId = null;
+      lastRawGeometry = null;
       waitingForKey = true;
       indicate(tabId, '', 'Connect Video Player');
       sendJson({ type: 'tab-ended', tabId });
@@ -355,7 +405,11 @@ chrome.runtime.onConnect.addListener((port) => {
         waitingForKey = dropped;
         if (!dropped) socket.send(packet);
         port.postMessage({ type: 'ack', dropped });
+      } else if (message?.type === 'geometry') {
+        lastRawGeometry = message;
+        void pushGeometry(message);
       } else if (message?.type === 'waiting' || message?.type === 'unsupported') {
+        lastRawGeometry = null;
         waitingForKey = true;
         socket.send(message.type);
       }
@@ -389,13 +443,31 @@ chrome.tabs?.onCreated?.addListener?.(() => {
 });
 
 chrome.tabs?.onRemoved?.addListener?.((tabId) => {
-  if (activeTabId === tabId) disconnectActivePort();
+  if (activeTabId === tabId) disconnectActivePort(true);
   if (phase === 'ready') schedulePushTabs();
 });
 
 chrome.tabs?.onActivated?.addListener?.(() => {
-  if (phase === 'ready') schedulePushTabs();
-  else void ensureSocket();
+  if (phase === 'ready') {
+    schedulePushTabs();
+    if (activeTabId) void pushGeometry();
+  } else {
+    void ensureSocket();
+  }
+});
+
+chrome.tabs?.onZoomChange?.addListener?.((info) => {
+  if (phase === 'ready' && activeTabId && info?.tabId === activeTabId) {
+    void pushGeometry();
+  }
+});
+
+chrome.windows?.onBoundsChanged?.addListener?.(() => {
+  if (phase === 'ready' && activeTabId) void pushGeometry();
+});
+
+chrome.windows?.onFocusChanged?.addListener?.(() => {
+  if (phase === 'ready' && activeTabId) void pushGeometry();
 });
 
 chrome.tabs?.onUpdated?.addListener?.((_tabId, changeInfo) => {
