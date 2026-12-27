@@ -1,10 +1,27 @@
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import dotenv from 'dotenv';
-import { isSupportedLanguage, isValidSonioxApiKey, resolveSonioxEndpointEnv } from '../config/constants';
+import {
+  clampTtsSpeed,
+  isSupportedLanguage,
+  isValidCartesiaApiKey,
+  isValidSonioxApiKey,
+  resolveSonioxEndpointEnv,
+} from '../config/constants';
 import { parseServerBaseUrl } from './protocol';
 import { createShareServer } from './server';
 import { sonioxTranslation } from './translation';
+
+export {
+  clampTtsSpeed,
+  createShareServer,
+  isSupportedLanguage,
+  isValidCartesiaApiKey,
+  isValidSonioxApiKey,
+  parseServerBaseUrl,
+  resolveSonioxEndpointEnv,
+  sonioxTranslation,
+};
 
 export function startShareServerFromEnv(env: NodeJS.ProcessEnv = process.env): ReturnType<typeof createShareServer> {
   if (env.SHARE_SKIP_DOTENV !== '1') {
