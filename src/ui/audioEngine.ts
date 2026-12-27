@@ -69,6 +69,9 @@ export class WebAudioPlaybackEngine {
    */
   setVideoBufferingGate(gated: boolean): void {
     this.videoBufferingGated = gated;
+    if (this.bgWorkletReady && this.bgWorkletNode) {
+      this.bgWorkletNode.port.postMessage({ type: 'gated', gated });
+    }
     if (this.bufferingGateTimer !== null) {
       window.clearTimeout(this.bufferingGateTimer);
       this.bufferingGateTimer = null;
@@ -236,6 +239,10 @@ export class WebAudioPlaybackEngine {
           this.bgWorkletNode = node;
           this.bgWorkletReady = true;
           this.bgLastSentDelayMs = this.bgTargetDelayMs;
+          node.port.postMessage({
+            type: 'gated',
+            gated: this.videoBufferingGated,
+          });
           node.port.postMessage({
             type: 'config',
             delayMs: this.bgTargetDelayMs,

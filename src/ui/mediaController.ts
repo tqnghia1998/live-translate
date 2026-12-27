@@ -380,6 +380,7 @@ export class MediaController {
   // Video & subtitle runtime state
   private appRefreshSeq = 0;
   private appSelectionSeq = 0;
+  private initSeq = 0;
   private lastRunningState = false;
   private lastPausedState = false;
   private currentVideoSourceId: string | null = null;
@@ -388,6 +389,7 @@ export class MediaController {
   private wholeWindowId: number | undefined;
   private zoomPollTimer: number | undefined;
   private youtubeRun: number | null = null;
+  private youtubeGateAudio = false;
   private decoderNeedsKeyFrame = true;
   private lastNativeCodec = 'avc1.64002A';
   private webCodecsActiveCodec: 'h264' | 'vp8' = 'vp8';
@@ -636,8 +638,14 @@ export class MediaController {
   // MARK: - Lifecycle
 
   async init(): Promise<void> {
+    const seq = ++this.initSeq;
+    if (this.unsubscribers.length === 0) {
+      this.setupIpcSubscriptions();
+      window.addEventListener('beforeunload', this.handleBeforeUnload);
+    }
     this.updateDelayTarget(this.lipSyncMath.getBreakdown().targetQueueDelayMs);
     const snapshot = await this.api.getState();
+    if (seq !== this.initSeq) return;
     this.rememberedApp = snapshot.capturePreferences?.lastApp ?? null;
     this.chromePreset = snapshot.capturePreferences?.chromePreset ?? 'window';
     this.zoomPreset = snapshot.capturePreferences?.zoomPreset ?? 'window';
@@ -650,12 +658,19 @@ export class MediaController {
     }
     this.applyStateSnapshot(snapshot);
     this.usage = await this.api.getUsageSnapshot();
+    if (seq !== this.initSeq) return;
     this.roomState = await this.api.rooms.getState();
+    if (seq !== this.initSeq) return;
     this.emitChange();
 
     await this.refreshApps();
+    if (seq !== this.initSeq) return;
     await this.stopVideoCapture(true);
+    if (seq !== this.initSeq) return;
 
+    if (this.idleAppPollTimer !== null) {
+      window.clearInterval(this.idleAppPollTimer);
+    }
     this.idleAppPollTimer = window.setInterval(() => {
       if (!this.state?.running && !this.pickerOpen && !this.selectedApp) {
         void this.refreshApps();
@@ -677,6 +692,7 @@ export class MediaController {
   };
 
   dispose(): void {
+    this.initSeq++;
     window.removeEventListener('beforeunload', this.handleBeforeUnload);
     this.handleBeforeUnload();
     for (const unsub of this.unsubscribers) unsub();
@@ -873,9 +889,8 @@ export class MediaController {
 
     if (this.state?.running) {
       this.clearMovieSubtitles();
-      this.sourceCaption = this.state.paused ? '' : `Listening to ${app.name}…`;
-      this.translatedCaption = '';
       this.audioEngine.flushAll();
+      this.clearBacklogSpeedBoost();
       this.lipSyncMath.resetForNewRun();
       this.emitChange();
 
@@ -969,7 +984,7 @@ export class MediaController {
 
     this.rememberAudioSource(zoomApp);
     this.emitChange();
-    if (!this.state?.running || !this.cinemaOpen) return;
+    if (!this.state?.running || this.state?.paused || !this.cinemaOpen) return;
     if (explicitWindowId !== null) {
       await this.startNativeMacCursorFreeCapture(zoomApp, true, explicitWindowId, true);
     } else if (preset === 'shared-screen') {
@@ -1023,11 +1038,6 @@ export class MediaController {
     const targetApp = this.selectedApp;
     this.rememberAudioSource(targetApp);
     this.clearMovieSubtitles();
-    const startSeq = this.sourceCue.seq;
-    this.sourceCaption = this.state.prewarmed
-      ? `Listening to ${targetApp.name}…`
-      : `Connecting to ${targetApp.name}…`;
-    this.translatedCaption = 'Listening for speech…';
     this.startStopPending = 'starting';
     this.emitChange();
 
@@ -1037,11 +1047,8 @@ export class MediaController {
         appName: targetApp.name,
         targetLanguage: this.state.targetLanguage,
       });
-      if (this.state?.running && this.sourceCue.seq === startSeq) {
-        this.sourceCaption = `Listening to ${targetApp.name}…`;
-        this.emitChange();
-      }
     } catch (err) {
+      this.clearMovieSubtitles();
       this.showToast('error', err instanceof Error ? err.message : String(err));
     } finally {
       this.startStopPending = null;
@@ -1073,6 +1080,7 @@ export class MediaController {
       if (this.state?.running) {
         this.clearMovieSubtitles();
         this.audioEngine.flushTranslated();
+        this.clearBacklogSpeedBoost();
         this.showToast('info', `Switched live to ${LANG_DISPLAY_NAMES[applied]}`);
       }
     } catch (err) {
@@ -1196,11 +1204,16 @@ export class MediaController {
     const key = params.apiKey?.trim() || '';
     const cartesiaKey = params.cartesiaApiKey?.trim() || '';
 
-    if (!key && !this.state?.hasApiKey) {
+    if (!key && !this.state?.hasApiKey && !this.state?.useServer) {
       this.showToast('warn', 'Enter your SONIOX_API_KEY first.');
       return false;
     }
-    if (params.ttsProvider === 'cartesia' && !cartesiaKey && !this.state?.hasCartesiaKey) {
+    if (
+      !this.state?.useServer &&
+      params.ttsProvider === 'cartesia' &&
+      !cartesiaKey &&
+      !this.state?.hasCartesiaKey
+    ) {
       this.showToast('warn', 'Enter your CARTESIA_API_KEY to use Cartesia Sonic 3.');
       return false;
     }
@@ -1212,6 +1225,8 @@ export class MediaController {
         cartesiaApiKey: cartesiaKey || undefined,
         ttsSpeed: params.ttsSpeed,
       });
+      this.backlogBoostActive = false;
+      this.backlogHighSincePerf = 0;
       this.showToast('info', `Saved settings (${res.providerLabel}).`);
       return true;
     } catch (err) {
@@ -1305,7 +1320,7 @@ export class MediaController {
       }
       this.lipSyncMath.recordAudioPlayoutQueue(queueMs, hwOutMs, prePushWaitMs, synthLatencyMs);
 
-      if (this.state?.running) {
+      if (this.state?.running && !this.state.paused) {
         const nowPerf = performance.now();
         if (!this.backlogBoostActive) {
           if (queueMs >= BACKLOG_BOOST_ON_QUEUE_MS) {
@@ -1372,7 +1387,7 @@ export class MediaController {
         }
       }
 
-      if (this.state?.running && (this.hasRenderedFirstFrame || !this.cinemaOpen)) {
+      if (this.state?.running && !this.state.paused && (this.hasRenderedFirstFrame || !this.cinemaOpen)) {
         const nowPerf = performance.now();
         if (nowPerf - this.lastStatusUiUpdateMs >= 350) {
           this.lastStatusUiUpdateMs = nowPerf;
@@ -1398,6 +1413,7 @@ export class MediaController {
       this.api.onBgmAudio((payload: BgmAudioPayload) => {
         if (
           this.state?.running &&
+          !this.state.paused &&
           this.state.playback.removeVoiceOnly &&
           !this.state.playback.originalMuted
         ) {
@@ -1408,6 +1424,7 @@ export class MediaController {
         if (
           this.cinemaOpen &&
           this.state?.running &&
+          !this.state.paused &&
           this.state.playback.removeVoiceOnly &&
           !this.state.playback.originalMuted
         ) {
@@ -1418,6 +1435,7 @@ export class MediaController {
         if (
           this.cinemaOpen &&
           this.state?.running &&
+          !this.state.paused &&
           this.state.playback.removeVoiceOnly &&
           !this.state.playback.originalMuted
         ) {
@@ -1426,6 +1444,7 @@ export class MediaController {
       }),
       this.api.onInterrupted(() => {
         this.audioEngine.flushTranslated();
+        this.clearBacklogSpeedBoost();
         this.resetSpokenSubtitles();
         this.resetCueTrack('translated');
       }),
@@ -1465,9 +1484,10 @@ export class MediaController {
     if (snapshot.viewMode && snapshot.viewMode !== this.viewMode) {
       const prevCinema = this.cinemaOpen;
       if (snapshot.viewMode === 'sticky' && (!this.selectedApp || !this.browserBundleForApp(this.selectedApp))) {
-        // Hotkey pressed on a non-browser app -> revert cleanly to cinema and notify user
+        // Hotkey pressed on a non-browser app -> revert cleanly to previous mode (cinema or audio)
+        const revertMode: ViewMode = this.viewMode === 'audio' ? 'audio' : 'cinema';
         this.showToast('info', 'Select a Chrome or Edge browser tab first to use Stick to Video.');
-        void this.api.setViewMode?.('cinema');
+        void this.api.setViewMode?.(revertMode);
       } else {
         this.viewMode = snapshot.viewMode;
         this.cinemaOpen = snapshot.viewMode !== 'audio';
@@ -1484,11 +1504,7 @@ export class MediaController {
           }
         }
         if (this.cinemaOpen && (!prevCinema || presetChanged)) {
-          const b = this.lipSyncMath.getBreakdown();
-          this.updateDelayTarget(b.targetQueueDelayMs);
-          this.audioEngine.setBackgroundDelayMs(
-            Math.max(25, b.liveVisualDelayMs - 25 - this.audioEngine.getBgmHardwareOutputLatencyMs())
-          );
+          this.primeCinemaAudioDelay();
           if (snapshot.running && !snapshot.paused && this.selectedApp) {
             void this.syncVideoToApp(this.selectedApp, true);
           }
@@ -1563,19 +1579,25 @@ export class MediaController {
       this.stageMode = 'status';
       this.stageMessage = 'Translation paused.';
     } else if (!snapshot.paused && wasPaused) {
-      this.audioEngine.warmUp();
       this.lipSyncMath.resetForNewRun(true);
       this.lipSyncMath.setProviderPrior(snapshot.activeTtsProvider ?? snapshot.ttsProvider ?? 'soniox');
+      if (this.cinemaOpen) {
+        this.primeCinemaAudioDelay();
+      }
+      this.audioEngine.warmUp();
       if (this.cinemaOpen && this.selectedApp) {
-        void this.syncVideoToApp(this.selectedApp, true);
+        void this.syncVideoToApp(this.selectedApp, true, true);
       } else if (!this.cinemaOpen) {
         this.updateSyncStatusTooltip();
       }
     } else if (!wasRunning && !snapshot.paused && this.cinemaOpen && this.selectedApp) {
-      this.audioEngine.warmUp();
       this.lipSyncMath.setProviderPrior(snapshot.activeTtsProvider ?? snapshot.ttsProvider ?? 'soniox');
-      void this.syncVideoToApp(this.selectedApp);
+      this.lipSyncMath.resetForNewRun(true);
+      this.primeCinemaAudioDelay();
+      this.audioEngine.warmUp();
+      void this.syncVideoToApp(this.selectedApp, false, true);
     } else if (!wasRunning && !snapshot.paused && !this.cinemaOpen) {
+      this.audioEngine.setBackgroundDelayMs(25);
       this.audioEngine.warmUp();
       this.lipSyncMath.setProviderPrior(snapshot.activeTtsProvider ?? snapshot.ttsProvider ?? 'soniox');
       this.updateSyncStatusTooltip();
@@ -1586,10 +1608,26 @@ export class MediaController {
     this.emitChange();
   }
 
-  private resetActivePlaybackState(): void {
+  private primeCinemaAudioDelay(): void {
+    const b = this.lipSyncMath.getBreakdown();
+    this.updateDelayTarget(b.targetQueueDelayMs);
+    this.audioEngine.setBackgroundDelayMs(
+      Math.max(25, b.liveVisualDelayMs - 25 - this.audioEngine.getBgmHardwareOutputLatencyMs())
+    );
+  }
+
+  private clearBacklogSpeedBoost(): void {
+    const wasActive = this.backlogBoostActive;
     this.backlogBoostActive = false;
     this.backlogHighSincePerf = 0;
     this.lastBacklogTogglePerf = 0;
+    if (wasActive) {
+      this.api.setBacklogSpeedBoost(false);
+    }
+  }
+
+  private resetActivePlaybackState(): void {
+    this.clearBacklogSpeedBoost();
     this.audioEngine.flushAll();
     this.clearMovieSubtitles();
     this.syncStatus = EMPTY_SYNC_STATUS;
@@ -1701,7 +1739,7 @@ export class MediaController {
     if (this.cinemaOpen && this.hasRenderedFirstFrame) {
       const b = this.lipSyncMath.getBreakdown(this.delayQueue.getDelayMs());
       const delayMs =
-        kind === 'source' && typeof sourceCapturedAtMs === 'number'
+        typeof sourceCapturedAtMs === 'number'
           ? Math.max(
               0,
               Math.min(4500, Math.round(sourceCapturedAtMs + b.liveVisualDelayMs - Date.now() - 80))
@@ -1826,13 +1864,18 @@ export class MediaController {
   }
 
   private handleSubtitle(payload: SubtitlePayload): void {
+    if (!this.state?.running || this.state.paused) return;
     if (payload.latencyMs !== undefined) {
       this.lipSyncMath.recordTranslationLatency(payload.latencyMs);
       this.updateSyncStatusTooltip();
     }
 
     const isSource = payload.kind === 'source';
-    const allowCinemaSameLangSub = this.cinemaOpen && payload.isSameTargetLang === true;
+    const allowCinemaSameLangSub =
+      this.cinemaOpen &&
+      Boolean(this.state.playback.removeVoiceOnly) &&
+      !this.state.playback.originalMuted &&
+      payload.isSameTargetLang === true;
     if (
       !isSource &&
       this.state?.playback.playTranslatedVoice !== false &&
@@ -1875,6 +1918,7 @@ export class MediaController {
   }
 
   private handleTranslatedAudio(payload: TranslatedAudioPayload): void {
+    if (!this.state?.running || this.state.paused) return;
     let alignPadMs: number | undefined;
     if (payload.latencyMs !== undefined) {
       this.lipSyncMath.recordTranslationLatency(payload.latencyMs);
@@ -1942,7 +1986,6 @@ export class MediaController {
   }
 
   private applyBrowserTabsState(next: YoutubeTabState): void {
-    this.clearLastRenderedFrame();
     const activeBundle = this.browserBundleForApp(this.selectedApp);
     const wasConnected = activeBundle
       ? this.getBrowserTabState(activeBundle).extensionConnected
@@ -2150,6 +2193,7 @@ export class MediaController {
     const wasYoutube = this.youtubeRun !== null;
     const wasNativeActive = this.nativeVideoActive && !wasYoutube;
     this.youtubeRun = null;
+    this.youtubeGateAudio = false;
     this.youtubeRetry = false;
     this.pendingBrowserTarget = null;
     this.nativeVideoActive = false;
@@ -2195,6 +2239,7 @@ export class MediaController {
   private clearVideoFrames(): void {
     this.decoderNeedsKeyFrame = true;
     this.audioEngine.setVideoBufferingGate(false);
+    this.clearLastRenderedFrame();
     if (this.renderRafId !== null) {
       cancelAnimationFrame(this.renderRafId);
       this.renderRafId = null;
@@ -2471,7 +2516,8 @@ export class MediaController {
     app: AppInfo,
     preserveLipSync = false,
     windowId?: number,
-    requireWindow = false
+    requireWindow = false,
+    gateAudio = !preserveLipSync
   ): Promise<void> {
     const stopped = this.stopVideoCapture(false);
     const runId = this.captureRunId;
@@ -2479,6 +2525,8 @@ export class MediaController {
     if (runId !== this.captureRunId || !this.cinemaOpen || !this.state?.running || this.state?.paused) return;
     if (!preserveLipSync) {
       this.lipSyncMath.resetForNewRun();
+    }
+    if (gateAudio) {
       this.audioEngine.setVideoBufferingGate(true);
     }
     this.updateDelayTarget(this.lipSyncMath.getBreakdown().targetQueueDelayMs);
@@ -2502,7 +2550,7 @@ export class MediaController {
         requireWindow,
       });
       if (runId !== this.captureRunId) return;
-      if (!this.state?.running) {
+      if (!this.state?.running || this.state.paused) {
         this.nativeVideoActive = false;
         this.lockedNativeWindowId = null;
         this.audioEngine.setVideoBufferingGate(false);
@@ -2539,17 +2587,21 @@ export class MediaController {
     }
   }
 
-  private async waitForZoomSharedScreen(app: AppInfo, preserveLipSync = false): Promise<void> {
+  private async waitForZoomSharedScreen(
+    app: AppInfo,
+    preserveLipSync = false,
+    gateAudio = !preserveLipSync
+  ): Promise<void> {
     const stopped = this.stopVideoCapture(false);
     const runId = this.captureRunId;
     this.showVideoStatus('Waiting for Zoom shared screen… Translation is still running.');
     await stopped;
     const probe = async () => {
-      if (runId !== this.captureRunId || !this.cinemaOpen || !this.state?.running) return;
+      if (runId !== this.captureRunId || !this.cinemaOpen || !this.state?.running || this.state?.paused) return;
       const snap = await this.api
         .listZoomWindows(app.pid)
         .catch(() => ({ windows: [], sharedScreenWindowId: null }));
-      if (runId !== this.captureRunId || !this.cinemaOpen || !this.state?.running) return;
+      if (runId !== this.captureRunId || !this.cinemaOpen || !this.state?.running || this.state?.paused) return;
       this.zoomWindowsPid = app.pid;
       this.zoomWindowsSnapshot = snap;
       this.emitChange();
@@ -2560,7 +2612,8 @@ export class MediaController {
           app,
           preserveLipSync,
           snap.sharedScreenWindowId,
-          true
+          true,
+          gateAudio
         );
       }
     };
@@ -2588,10 +2641,10 @@ export class MediaController {
     }
   }
 
-  private async startYoutubeCapture(app: AppInfo): Promise<void> {
+  private async startYoutubeCapture(app: AppInfo, gateAudio = false): Promise<void> {
     const bundle = this.browserBundleForApp(app);
     if (!bundle) {
-      await this.startNativeMacCursorFreeCapture(app, true, this.wholeWindowId);
+      await this.startNativeMacCursorFreeCapture(app, true, this.wholeWindowId, false, gateAudio);
       return;
     }
     const shortName = browserShortName(bundle);
@@ -2605,6 +2658,7 @@ export class MediaController {
     await stopped;
     if (runId !== this.captureRunId || !this.cinemaOpen || !this.state?.running || this.state?.paused) return;
     this.youtubeRun = runId;
+    this.youtubeGateAudio = gateAudio;
     try {
       const initialTabId = this.resolveAutoBrowserTabId(bundle, this.browserTabsState);
       if (initialTabId !== null) this.pendingBrowserTarget = { browser: bundle, tabId: initialTabId };
@@ -2616,6 +2670,9 @@ export class MediaController {
       });
       if (this.youtubeRun !== runId) return;
       if (initialTabId !== null && tabState.browsers?.[bundle]?.extensionConnected) {
+        if (this.youtubeGateAudio) {
+          this.audioEngine.setVideoBufferingGate(true);
+        }
         this.showVideoStatus(`Connecting to selected ${shortName} tab…`);
       } else {
         this.pendingBrowserTarget = null;
@@ -2624,6 +2681,8 @@ export class MediaController {
     } catch {
       if (this.youtubeRun !== runId) return;
       this.youtubeRun = null;
+      this.youtubeGateAudio = false;
+      this.audioEngine.setVideoBufferingGate(false);
       this.youtubeRetry = true;
       this.pendingBrowserTarget = null;
       this.showVideoStatus(`Could not start the local ${shortName} video connection.`);
@@ -2640,6 +2699,7 @@ export class MediaController {
   }): void {
     if (runId !== this.youtubeRun) return;
     this.nativeVideoActive = false;
+    this.youtubeGateAudio = false;
     this.clearVideoFrames();
     if (status === 'failed') {
       this.youtubeRun = null;
@@ -2672,6 +2732,10 @@ export class MediaController {
       if (!frame.isKeyFrame) return;
       this.nativeVideoActive = true;
       this.videoDecoder = this.createSharedVideoDecoder();
+      if (this.youtubeGateAudio) {
+        this.youtubeGateAudio = false;
+        this.audioEngine.setVideoBufferingGate(true);
+      }
       this.updateDelayTarget(this.lipSyncMath.getBreakdown().targetQueueDelayMs);
       this.stageMode = 'buffering';
       this.bufferPct = 0;
@@ -2862,17 +2926,22 @@ export class MediaController {
 
   private async startVideoCaptureForWindow(
     sourceId: string,
-    preserveLipSync = false
+    preserveLipSync = false,
+    gateAudio = !preserveLipSync
   ): Promise<void> {
-    await this.stopVideoCapture(false);
+    const stopped = this.stopVideoCapture(false);
+    const runId = this.captureRunId;
+    await stopped;
+    if (runId !== this.captureRunId || !this.cinemaOpen || !this.state?.running || this.state?.paused) return;
     if (!sourceId) return;
     if (!preserveLipSync) {
       this.lipSyncMath.resetForNewRun();
+    }
+    if (gateAudio) {
       this.audioEngine.setVideoBufferingGate(true);
     }
     this.updateDelayTarget(this.lipSyncMath.getBreakdown().targetQueueDelayMs);
 
-    const runId = ++this.captureRunId;
     this.stageMode = 'buffering';
     this.bufferPct = 0;
     this.lastEmittedBufferPct = 0;
@@ -2895,7 +2964,7 @@ export class MediaController {
       } as unknown as MediaStreamConstraints;
 
       const stream = await navigator.mediaDevices.getUserMedia(constraints);
-      if (runId !== this.captureRunId || !this.state?.running) {
+      if (runId !== this.captureRunId || !this.state?.running || this.state?.paused) {
         stream.getTracks().forEach((t) => t.stop());
         return;
       }
@@ -2959,7 +3028,11 @@ export class MediaController {
     }
   }
 
-  private async syncVideoToApp(app: AppInfo | null, preserveLipSync = false): Promise<void> {
+  private async syncVideoToApp(
+    app: AppInfo | null,
+    preserveLipSync = false,
+    gateAudio = !preserveLipSync
+  ): Promise<void> {
     if (!this.cinemaOpen || !this.state?.running || this.state?.paused) return;
     if (!preserveLipSync) {
       this.videoPreset = this.appSupportsPresets(app)
@@ -2977,13 +3050,25 @@ export class MediaController {
 
     if (this.state.platform === 'darwin') {
       if (this.videoPreset === 'player') {
-        await this.startYoutubeCapture(app);
+        await this.startYoutubeCapture(app, gateAudio);
       } else if (this.isZoomApp(app) && this.selectedZoomWindowId !== null) {
-        await this.startNativeMacCursorFreeCapture(app, preserveLipSync, this.selectedZoomWindowId, true);
+        await this.startNativeMacCursorFreeCapture(
+          app,
+          preserveLipSync,
+          this.selectedZoomWindowId,
+          true,
+          gateAudio
+        );
       } else if (this.isZoomApp(app) && this.zoomPreset === 'shared-screen') {
-        await this.waitForZoomSharedScreen(app, preserveLipSync);
+        await this.waitForZoomSharedScreen(app, preserveLipSync, gateAudio);
       } else {
-        await this.startNativeMacCursorFreeCapture(app, preserveLipSync, this.wholeWindowId, false);
+        await this.startNativeMacCursorFreeCapture(
+          app,
+          preserveLipSync,
+          this.wholeWindowId,
+          false,
+          gateAudio
+        );
       }
       return;
     }
@@ -3005,6 +3090,6 @@ export class MediaController {
       return;
     }
     this.currentVideoSourceId = resolved.id;
-    await this.startVideoCaptureForWindow(resolved.id, preserveLipSync);
+    await this.startVideoCaptureForWindow(resolved.id, preserveLipSync, gateAudio);
   }
 }

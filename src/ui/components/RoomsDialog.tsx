@@ -68,23 +68,29 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
   const [pendingChannelSwitch, setPendingChannelSwitch] = useState<SupportedLanguage | null>(null);
 
   const originInputRef = useRef<HTMLInputElement | null>(null);
+  const hydratedRef = useRef(false);
   const prevRoomLangRef = useRef<SupportedLanguage | null | undefined>(undefined);
   const prevConsentSourceRef = useRef<string | undefined>(undefined);
 
   useEffect(() => {
-    if (open) {
-      setServerOrigin(state?.serverOrigin ?? '');
-      setServerToken('');
-      setUseServer(state?.useServer ?? false);
-      setInvite('');
-      setNotice(roomState?.notice ?? '');
-      const fallback = state?.targetLanguage ?? 'en';
-      setSelectedLangs((prev) => (prev.length > 0 ? prev : [fallback]));
-    } else {
-      setServerToken('');
-      setInvite('');
+    if (!open) {
+      if (hydratedRef.current) {
+        hydratedRef.current = false;
+        setServerToken('');
+        setInvite('');
+      }
+      return;
     }
-  }, [open, state?.serverOrigin, state?.useServer, state?.targetLanguage]);
+    if (hydratedRef.current || !state) return;
+    hydratedRef.current = true;
+    setServerOrigin(state.serverOrigin ?? '');
+    setServerToken('');
+    setUseServer(state.useServer ?? false);
+    setInvite('');
+    setNotice(roomState?.notice ?? '');
+    const fallback = state.targetLanguage ?? 'en';
+    setSelectedLangs((prev) => (prev.length > 0 ? prev : [fallback]));
+  }, [open, state, roomState?.notice]);
 
   useEffect(() => {
     if (open && focusServerSeq > 0) {

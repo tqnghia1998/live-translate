@@ -66,6 +66,7 @@ class BgAudioProcessor extends AudioWorkletBase {
     this.passWindows = [];
     this.rawMix = 0;
     this.rawMixStep = 1 / Math.max(1, Math.round(this.sr * 0.03));
+    this.gated = false;
 
     this.port.onmessage = (e) => {
       const msg = e.data;
@@ -114,6 +115,8 @@ class BgAudioProcessor extends AudioWorkletBase {
         if (typeof msg.gain === 'number' && Number.isFinite(msg.gain)) {
           this.targetGain = Math.max(0, Math.min(1, msg.gain));
         }
+      } else if (msg.type === 'gated') {
+        this.gated = Boolean(msg.gated);
       } else if (msg.type === 'flush') {
         this.flushAll();
       } else if (msg.type === 'flushRaw') {
@@ -227,14 +230,16 @@ class BgAudioProcessor extends AudioWorkletBase {
       this.rawTotalRead = this.rawTotalWritten - desiredLag;
       this.rawStep = 1.0;
     } else if (Math.abs(err) > this.sr * 0.3 && this.rawMix === 0) {
-      // Seek through unheard audio only. Build any remaining delay by slowing down.
+      // Seek through unheard audio only. When lag is still too small (desiredRead < rawPlayedThrough),
+      // pause silent Ring B reads (rawStep = 0) while rawMix === 0 so delay builds at 1x real time
+      // instead of crawling at 0.98x for 30-120s — without ever replaying heard audio!
       const desiredRead = this.rawTotalWritten - desiredLag;
       this.rawTotalRead = Math.max(this.rawPlayedThrough, desiredRead);
-      this.rawStep = this.rawTotalRead > desiredRead ? 0.98 : 1.0;
+      this.rawStep = this.rawTotalRead > desiredRead ? 0 : 1.0;
     } else if (err > this.sr * 0.05) {
       this.rawStep = err > this.sr * 0.2 ? 1.02 : 1.005;
-    } else if (err < -this.sr * 0.05) {
-      this.rawStep = err < -this.sr * 0.2 ? 0.98 : 0.995;
+    } else if (err < -(this.rawMix === 0 ? this.sr * 0.02 : this.sr * 0.05)) {
+      this.rawStep = this.rawMix === 0 ? 0 : err < -this.sr * 0.2 ? 0.98 : 0.995;
     } else {
       this.rawStep = 1.0;
     }
@@ -385,7 +390,8 @@ class BgAudioProcessor extends AudioWorkletBase {
     }
 
     const step = this.playbackStep;
-    const rStep = this.rawStep;
+    // Never freeze Ring B while audible (wantRaw or fading out); fall back to gentle 0.98x
+    const rStep = this.rawStep === 0 && (wantRaw || this.rawMix > 0) ? 0.98 : this.rawStep;
     const mixDelta = this.rawMixStep;
 
     for (let i = 0; i < n; i++) {
@@ -434,7 +440,7 @@ class BgAudioProcessor extends AudioWorkletBase {
       }
 
       const rm = this.rawMix;
-      if (rm > 0 && rawAvailable) {
+      if (rm > 0 && rawAvailable && !this.gated) {
         this.rawPlayedThrough = this.rawTotalRead;
       }
       outL[i] = bgmL * (1 - rm) + rawL * rm;

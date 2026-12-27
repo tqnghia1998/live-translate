@@ -296,10 +296,12 @@ function videoLimits() {
 let isRunning = false;
 let isPaused = false;
 let pauseTransitioning = false;
+let hotkeyStartInFlight = false;
 let isSwitchingApp = false;
 let sessionSeq = 0;
 let pauseSeq = 0;
 let switchAppSeq = 0;
+let langSwitchSeq = 0;
 let selectedPid: number | null = null;
 let selectedAppName: string | null = null;
 let connectionState = 'disconnected';
@@ -517,6 +519,11 @@ function createWindow(): void {
     if (rooms.isJoined()) rooms.leave();
     youtubeCapture.stop();
     stopStickyOverlayTracking(true);
+    if (isRunning || startingPersonal) {
+      void stopPipeline();
+    } else if (viewMode === 'sticky' && mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+      mainWindow.show();
+    }
   });
   mainWindow.webContents.on('render-process-gone', () => {
     rooms.leave();
@@ -824,16 +831,10 @@ function applyViewMode(nextMode: ViewMode): void {
   const workArea = screen.getDisplayMatching(current).workArea;
   const isMac = process.platform === 'darwin';
 
-  if (nextMode === 'cinema') {
-    stopStickyOverlayTracking(false);
+  const restoreCinemaBounds = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
     mainWindow.setMaximumSize(0, 0);
     mainWindow.setMinimumSize(680, 480);
-    if (isMac) {
-      mainWindow.setVisibleOnAllWorkspaces(false);
-      mainWindow.setAlwaysOnTop(isPinned, 'floating');
-    } else {
-      mainWindow.setAlwaysOnTop(isPinned);
-    }
     const target = cinemaBounds ?? {
       x: workArea.x,
       y: workArea.y,
@@ -849,6 +850,17 @@ function applyViewMode(nextMode: ViewMode): void {
       },
       true,
     );
+  };
+
+  if (nextMode === 'cinema') {
+    stopStickyOverlayTracking(false);
+    if (isMac) {
+      mainWindow.setVisibleOnAllWorkspaces(false);
+      mainWindow.setAlwaysOnTop(isPinned, 'floating');
+    } else {
+      mainWindow.setAlwaysOnTop(isPinned);
+    }
+    restoreCinemaBounds();
     if (!mainWindow.isVisible()) mainWindow.show();
     mainWindow.focus();
   } else if (nextMode === 'audio') {
@@ -867,6 +879,9 @@ function applyViewMode(nextMode: ViewMode): void {
   } else {
     // Keep mainWindow visible while idle (or until the overlay actually attaches onto the browser video)
     // so clicking Stick to Video before Start never hides the app with nothing on screen!
+    if (prevMode === 'audio') {
+      restoreCinemaBounds();
+    }
     hasShownOverlayThisRun = false;
     syncStickyOverlayTracking();
   }
@@ -1226,6 +1241,7 @@ async function switchActiveApp(params: { pid: number; appName: string }): Promis
 
   const seq = ++switchAppSeq;
   const startSession = sessionSeq;
+  const startPause = pauseSeq;
   isSwitchingApp = true;
   selectedPid = params.pid;
   selectedAppName = params.appName;
@@ -1242,11 +1258,16 @@ async function switchActiveApp(params: { pid: number; appName: string }): Promis
 
   try {
     await processTap.stopCapture();
-    if (!isRunning || seq !== switchAppSeq || startSession !== sessionSeq) return;
+    if (!isRunning || isPaused || seq !== switchAppSeq || startSession !== sessionSeq || startPause !== pauseSeq) {
+      return;
+    }
     await attachAudioTapToApp(params.pid, params.appName);
-    if (!isRunning || seq !== switchAppSeq || startSession !== sessionSeq) {
-      // Stop or another switch happened while attaching -> never leave the newly tapped app muted!
-      await processTap.stopCapture();
+    if (!isRunning || isPaused || seq !== switchAppSeq || startSession !== sessionSeq || startPause !== pauseSeq) {
+      // Stop or Pause happened while attaching -> never leave the newly tapped app muted!
+      // If a newer switch or resumed session now owns processTap, leave its tap alone.
+      if (!isRunning || isPaused) {
+        await processTap.stopCapture().catch(() => {});
+      }
       return;
     }
     latestBrowserGeometry = null;
@@ -1386,6 +1407,7 @@ async function teardownAudioPipeline(opts: {
 async function stopPipeline(closeSockets = true): Promise<void> {
   sessionSeq++;
   pauseSeq++;
+  langSwitchSeq++;
   isRunning = false;
   isPaused = false;
   latestBrowserGeometry = null;
@@ -1406,6 +1428,8 @@ async function stopPipeline(closeSockets = true): Promise<void> {
 async function pausePipeline(): Promise<void> {
   if (!isRunning || isPaused) return;
   pauseSeq++;
+  switchAppSeq++;
+  isSwitchingApp = false;
   isPaused = true;
   // Drop incoming video packets while paused, but keep the browser tab connected so Stick-to-Video
   // geometry keeps tracking the player window seamlessly until Resume.
@@ -1435,15 +1459,32 @@ async function resumePipeline(): Promise<void> {
   const pid = selectedPid;
   const appName = selectedAppName;
 
+  const cleanupAbortedPipeline = () => {
+    if (seq === sessionSeq && pipeline) {
+      connectionState = 'disconnected';
+      pipeline.stop();
+      pipeline.removeAllListeners();
+      pipeline = null;
+      broadcastState();
+    }
+  };
+
   try {
     const active = ensurePipeline();
     if (active.getTargetLanguage() !== targetLanguage) {
       await active.setTargetLanguage(targetLanguage);
     }
-    if (!isRunning || seq !== sessionSeq || pSeq !== pauseSeq) return;
+    if (!isRunning || seq !== sessionSeq || pSeq !== pauseSeq) {
+      cleanupAbortedPipeline();
+      return;
+    }
     await active.start();
     if (!isRunning || seq !== sessionSeq || pSeq !== pauseSeq) {
-      active.stop();
+      if (seq === sessionSeq) {
+        cleanupAbortedPipeline();
+      } else {
+        active.stop();
+      }
       return;
     }
     if (playbackController.getSettings().removeVoiceOnly) {
@@ -1457,6 +1498,7 @@ async function resumePipeline(): Promise<void> {
       if (!isRunning || seq === sessionSeq) {
         await processTap.stopCapture().catch(() => {});
       }
+      cleanupAbortedPipeline();
       return;
     }
 
@@ -1467,16 +1509,12 @@ async function resumePipeline(): Promise<void> {
   } catch (err) {
     if (seq === sessionSeq && pSeq === pauseSeq) {
       isPaused = true;
-      if (pipeline) {
-        connectionState = 'disconnected';
-        pipeline.stop();
-        pipeline.removeAllListeners();
-        pipeline = null;
-      }
+      cleanupAbortedPipeline();
       await processTap.stopCapture().catch(() => {});
       broadcastState();
     } else if (!isRunning || seq === sessionSeq) {
       await processTap.stopCapture().catch(() => {});
+      cleanupAbortedPipeline();
     }
     throw err;
   }
@@ -1644,30 +1682,28 @@ function registerIpcHandlers(): void {
 
   const appIconCache = new Map<string, string | null>();
   ipcMain.handle('apps:list', async () => {
-    try {
-      let all = await processTap.listAudioApps({ includeIcons: appIconCache.size === 0 });
-      const needsIcons = all.some((a) => a.bundleId && !appIconCache.has(a.bundleId));
-      if (needsIcons && appIconCache.size > 0) {
-        all = await processTap.listAudioApps({ includeIcons: true });
-      }
-      for (const appInfo of all) {
-        if (appInfo.bundleId) {
-          if (appInfo.iconDataUrl !== null && appInfo.iconDataUrl !== undefined) {
-            appIconCache.set(appInfo.bundleId, appInfo.iconDataUrl);
-          } else if (appIconCache.has(appInfo.bundleId)) {
-            appInfo.iconDataUrl = appIconCache.get(appInfo.bundleId) ?? null;
-          }
+    const fetchedWithIcons = appIconCache.size === 0;
+    let all = await processTap.listAudioApps({ includeIcons: fetchedWithIcons });
+    let loadedIcons = fetchedWithIcons;
+    const needsIcons = all.some((a) => a.bundleId && !appIconCache.has(a.bundleId));
+    if (needsIcons && !loadedIcons) {
+      all = await processTap.listAudioApps({ includeIcons: true });
+      loadedIcons = true;
+    }
+    for (const appInfo of all) {
+      if (appInfo.bundleId) {
+        if (loadedIcons) {
+          appIconCache.set(appInfo.bundleId, appInfo.iconDataUrl ?? null);
+        } else if (appIconCache.has(appInfo.bundleId)) {
+          appInfo.iconDataUrl = appIconCache.get(appInfo.bundleId) ?? null;
         }
       }
-      const remembered = findRememberedApp(all, capturePreferences.lastApp);
-      return {
-        apps: all,
-        remembered,
-      };
-    } catch (err) {
-      emitToast('error', err instanceof Error ? err.message : String(err));
-      throw err;
     }
+    const remembered = findRememberedApp(all, capturePreferences.lastApp);
+    return {
+      apps: all,
+      remembered,
+    };
   });
 
   ipcMain.handle(
@@ -1809,11 +1845,13 @@ function registerIpcHandlers(): void {
     'video:startYoutube',
     async (_e, params: { pid: number; runId: number; browser?: unknown; tabId?: number }) => {
       const seq = sessionSeq;
+      const pSeq = pauseSeq;
       if (!isRunning || isPaused || params.pid !== selectedPid || !Number.isSafeInteger(params.runId)) {
         throw new Error('The translation source is no longer active.');
       }
       const browser = parseBrowser(params.browser) ?? BROWSER_PRESET_BUNDLE_IDS.chrome;
-      const active = () => isRunning && !isPaused && seq === sessionSeq && selectedPid === params.pid;
+      const active = () =>
+        isRunning && !isPaused && seq === sessionSeq && pSeq === pauseSeq && selectedPid === params.pid;
       const onFrame = (frame: NativeVideoFrame) => {
         if (active()) sendToUI('video:youtubeFrame', { runId: params.runId, frame });
       };
@@ -1831,6 +1869,10 @@ function registerIpcHandlers(): void {
           browser,
           onBrowserGeometry,
         );
+        if (!active()) {
+          youtubeCapture.setAcceptFrames(false);
+          throw new Error('The translation source is no longer active.');
+        }
       } else {
         youtubeCapture.updateCallbacks({
           onFrame,
@@ -1885,6 +1927,7 @@ function registerIpcHandlers(): void {
     'video:startNative',
     async (_e, params: { pid: number; windowId?: number; requireWindow?: boolean }) => {
       const seq = sessionSeq;
+      const pSeq = pauseSeq;
       if (!isRunning || isPaused) {
         throw new Error('The translation source is no longer active.');
       }
@@ -1894,14 +1937,14 @@ function registerIpcHandlers(): void {
 
       if (params.requireWindow && typeof params.windowId === 'number' && params.windowId > 0) {
         nativeVideoCapture.once('close', () => {
-          if (isRunning && !isPaused && seq === sessionSeq) {
+          if (isRunning && !isPaused && seq === sessionSeq && pSeq === pauseSeq) {
             sendToUI('video:windowClosed', params.windowId);
           }
         });
       }
 
       nativeVideoCapture.on('frame', (frame: NativeVideoFrame) => {
-        if (!isRunning || isPaused || seq !== sessionSeq) return;
+        if (!isRunning || isPaused || seq !== sessionSeq || pSeq !== pauseSeq) return;
         sendToUI('video:nativeFrame', {
           data: frame.data,
           timestampUs: frame.timestampUs,
@@ -1911,7 +1954,7 @@ function registerIpcHandlers(): void {
       });
 
       nativeVideoCapture.on('error', (err: Error) => {
-        if (seq === sessionSeq) {
+        if (seq === sessionSeq && pSeq === pauseSeq) {
           emitToast('error', `Video relay error: ${err.message}`);
         }
       });
@@ -1921,7 +1964,7 @@ function registerIpcHandlers(): void {
         windowId: params.windowId,
         requireWindow: params.requireWindow,
       });
-      if (!isRunning || seq !== sessionSeq) {
+      if (!isRunning || isPaused || seq !== sessionSeq || pSeq !== pauseSeq) {
         await nativeVideoCapture.stopCapture();
         throw new Error('Native video start cancelled.');
       }
@@ -1989,6 +2032,8 @@ function registerIpcHandlers(): void {
     const normalized = isSupportedLanguage(nextLang) ? nextLang : DEFAULT_TARGET_LANGUAGE;
     if (targetLanguage === normalized) return targetLanguage;
     const prevLang = targetLanguage;
+    const seq = ++langSwitchSeq;
+    const startSession = sessionSeq;
     targetLanguage = normalized;
     saveSettings();
     broadcastState();
@@ -1996,9 +2041,11 @@ function registerIpcHandlers(): void {
       try {
         await pipeline.setTargetLanguage(targetLanguage);
       } catch (err) {
-        targetLanguage = prevLang;
-        saveSettings();
-        emitToast('error', `Language switch failed: ${err instanceof Error ? err.message : String(err)}`);
+        if (seq === langSwitchSeq && startSession === sessionSeq && isRunning) {
+          targetLanguage = prevLang;
+          saveSettings();
+          emitToast('error', `Language switch failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
       }
     }
     broadcastState();
@@ -2160,7 +2207,7 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('window:togglePin', () => {
     isPinned = !isPinned;
-    if (mainWindow && viewMode !== 'sticky') {
+    if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.setAlwaysOnTop(isPinned, process.platform === 'darwin' ? 'floating' : 'normal');
     }
     broadcastState();
@@ -2215,19 +2262,25 @@ function registerShortcuts(): void {
       void stopPipeline(true).catch((err) => {
         emitToast('error', `Stop failed: ${err instanceof Error ? err.message : String(err)}`);
       });
-    } else {
+    } else if (!startingPersonal && !hotkeyStartInFlight) {
+      hotkeyStartInFlight = true;
       void (async () => {
         const available = await processTap.listAudioApps({ includeIcons: false });
-        const source = capturePreferences.lastApp
-          ? findRememberedApp(available, capturePreferences.lastApp)
-          : available.find((a) => a.pid === selectedPid);
+        if (isRunning || startingPersonal) return;
+        const source =
+          available.find((a) => a.pid === selectedPid) ??
+          findRememberedApp(available, capturePreferences.lastApp);
         if (!source) {
           emitToast('warn', 'Open your audio source or choose another app.');
           return;
         }
         rememberCapture({ app: source });
         await startPipeline({ pid: source.pid, appName: source.name, targetLanguage });
-      })().catch((err) => emitToast('error', err instanceof Error ? err.message : String(err)));
+      })()
+        .catch((err) => emitToast('error', err instanceof Error ? err.message : String(err)))
+        .finally(() => {
+          hotkeyStartInFlight = false;
+        });
     }
   });
 

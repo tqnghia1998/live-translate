@@ -223,5 +223,28 @@ describe('BgAudioProcessor (Vis-Synced AI BGM Playback)', () => {
 
     proc.port.onmessage?.({ data: { type: 'config', delayMs: 600 } });
     for (let i = 0; i < 8; i++) expect(pushAndRender(silence)).toBe(0);
+
+    // And Ring B catches up to the new 600ms delay within ~400ms of silence instead of crawling for 20s!
+    const lagMs = ((proc.rawTotalWritten - proc.rawTotalRead) / SR) * 1000;
+    expect(lagMs).toBeGreaterThanOrEqual(550);
+    expect(lagMs).toBeLessThanOrEqual(660);
+  });
+
+  it('does not lock rawPlayedThrough while output is gated during startup buffering', () => {
+    const proc = new BgAudioProcessor({ processorOptions: { sampleRate: SR } });
+    proc.port.onmessage?.({ data: { type: 'gated', gated: true } });
+    proc.port.onmessage?.({ data: { type: 'config', delayMs: 100, gain: 0 } });
+    proc.addPassWindow(1000, 1400);
+
+    const speech = new Float32Array(2400).fill(0.5);
+    const outL = new Float32Array(128);
+    const outR = new Float32Array(128);
+    let wallMs = 1000;
+    for (let i = 0; i < 6; i++) {
+      wallMs += 50;
+      proc.pushRawStereo(speech, speech, wallMs, 0);
+      for (let b = 0; b < 18; b++) proc.process([], [[outL, outR]]);
+    }
+    expect(proc.rawPlayedThrough).toBe(0);
   });
 });

@@ -64,16 +64,22 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [ttsSpeed, setTtsSpeed] = useState('1.15');
   const [saving, setSaving] = useState(false);
   const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
+  const hydratedRef = useRef(false);
 
   useEffect(() => {
-    if (!open || !state) return;
+    if (!open) {
+      hydratedRef.current = false;
+      return;
+    }
+    if (hydratedRef.current || !state) return;
+    hydratedRef.current = true;
     setTtsProvider(state.ttsProvider ?? 'soniox');
-    const speedStr = String(state.ttsSpeed ?? 1.15);
-    setTtsSpeed(['1', '1.15', '1.3'].includes(speedStr) ? speedStr : '1.15');
+    const savedSpeed = state.ttsSpeed ?? 1.15;
+    setTtsSpeed(String(savedSpeed));
     setApiKey('');
     setCartesiaKey('');
     void controller.refreshUsage();
-  }, [open, state?.ttsProvider, state?.ttsSpeed, controller]);
+  }, [open, state, controller]);
 
   useEffect(() => {
     if (open && activeTab === 'engine' && focusApiKeySeq > 0) {
@@ -383,6 +389,11 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     value={ttsSpeed}
                     onValueChange={setTtsSpeed}
                   >
+                    {!['1', '1.15', '1.3'].includes(ttsSpeed) && (
+                      <SegmentedControl.Item value={ttsSpeed} style={{ cursor: 'pointer' }}>
+                        {ttsSpeed}x
+                      </SegmentedControl.Item>
+                    )}
                     <SegmentedControl.Item value="1" style={{ cursor: 'pointer' }}>
                       1.0x
                     </SegmentedControl.Item>
