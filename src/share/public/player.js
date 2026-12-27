@@ -91,7 +91,7 @@ function play(message) {
 function connect() {
   retry = undefined;
   setStatus('Connecting');
-  const url = new URL('/stream', location.href);
+  const url = new URL('./stream', location.href);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   const current = new WebSocket(url);
   socket = current;

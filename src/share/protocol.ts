@@ -24,20 +24,52 @@ export interface RoomAccess {
   publisherToken: string;
 }
 
-export function parseOrigin(input: string): URL {
-  const url = new URL(input.trim());
-  if (url.href !== `${url.origin}/` ||
-      (url.protocol !== 'https:' &&
-       !(url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)))) {
-    throw new Error('Use an HTTPS server origin, or HTTP on this device only.');
+const BASE_PATH_PATTERN = /^\/(?:[A-Za-z0-9._~-]+(?:\/[A-Za-z0-9._~-]+)*)?$/;
+
+function normalizeServerPath(pathname: string): string {
+  const trimmed = pathname.replace(/\/+$/, '') || '';
+  if (!trimmed) return '';
+  if (!BASE_PATH_PATTERN.test(trimmed) || trimmed.split('/').some((seg) => seg === '.' || seg === '..')) {
+    throw new Error('Use a valid server URL path without query strings, fragments, or traversal.');
   }
-  return url;
+  return trimmed;
+}
+
+export function parseOrigin(input: string): URL {
+  const raw = input.trim();
+  if (/(?:^|[\\/])\.\.?(?:[\\/]|$)/.test(raw.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#]*/, '')) || raw.includes('\\')) {
+    throw new Error('Use a valid server URL path without traversal.');
+  }
+  const url = new URL(raw);
+  const isLoopbackHttp =
+    url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+  if (
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash ||
+    (url.protocol !== 'https:' && !isLoopbackHttp)
+  ) {
+    throw new Error('Use an HTTPS server address, or HTTP on this device only.');
+  }
+  const basePath = normalizeServerPath(url.pathname);
+  const normalized = new URL(url.origin);
+  normalized.pathname = basePath || '/';
+  return normalized;
+}
+
+export function parseServerBaseUrl(input: string): string {
+  const url = parseOrigin(input);
+  const basePath = url.pathname === '/' ? '' : url.pathname.replace(/\/+$/, '');
+  return `${url.origin}${basePath}`;
 }
 
 export function socketUrl(origin: string, pathname: string): URL {
   const url = parseOrigin(origin);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-  url.pathname = pathname;
+  const basePath = url.pathname === '/' ? '' : url.pathname.replace(/\/+$/, '');
+  const suffix = pathname.startsWith('/') ? pathname : `/${pathname}`;
+  url.pathname = `${basePath}${suffix}`;
   return url;
 }
 

@@ -7,6 +7,7 @@ import { resolveSonioxEndpointEnv } from '../src/config/constants';
 import { applyTranslationControls, parseTranslationControls } from '../src/soniox/controls';
 import type { TranslationPipelineLike } from '../src/soniox/types';
 import { DesktopRooms, readInvite } from '../src/share/desktopRooms';
+import { parseServerBaseUrl, PERSONAL_PATH, socketUrl, STREAM_PATH } from '../src/share/protocol';
 import { RemoteTranslationPipeline } from '../src/share/remotePipeline';
 import { createShareServer } from '../src/share/server';
 import { sonioxTranslation, type StartTranslation } from '../src/share/translation';
@@ -322,4 +323,34 @@ it('applies speedOverride synchronously before start and does not emit ready ear
   } finally {
     session.stop();
   }
+});
+
+it('supports reverse-proxy sub-path server URLs and room invitations', () => {
+  expect(parseServerBaseUrl('https://tools.example.com/devtools/live-translate/')).toBe(
+    'https://tools.example.com/devtools/live-translate'
+  );
+  expect(parseServerBaseUrl('http://127.0.0.1:3000/devtools/live-translate')).toBe(
+    'http://127.0.0.1:3000/devtools/live-translate'
+  );
+  expect(parseServerBaseUrl('http://127.0.0.1:8787/')).toBe('http://127.0.0.1:8787');
+  expect(socketUrl('https://tools.example.com/devtools/live-translate', PERSONAL_PATH).href).toBe(
+    'wss://tools.example.com/devtools/live-translate/v1/translate'
+  );
+  expect(socketUrl('http://127.0.0.1:3000/devtools/live-translate/', STREAM_PATH).href).toBe(
+    'ws://127.0.0.1:3000/devtools/live-translate/stream'
+  );
+  expect(() => parseServerBaseUrl('http://tools.example.com/devtools/live-translate')).toThrow();
+  expect(() => parseServerBaseUrl('https://tools.example.com/devtools/../escape')).toThrow();
+  expect(() => parseServerBaseUrl('https://tools.example.com/devtools/live-translate?x=1')).toThrow();
+
+  const invite = readInvite(
+    'https://tools.example.com/devtools/live-translate/#room=room_1234567890abcdef&language=vi&token=tok_1234567890abcdefghij&role=listen'
+  );
+  expect(invite).toEqual({
+    origin: 'https://tools.example.com/devtools/live-translate',
+    room: 'room_1234567890abcdef',
+    language: 'vi',
+    token: 'tok_1234567890abcdefghij',
+    role: 'listen',
+  });
 });

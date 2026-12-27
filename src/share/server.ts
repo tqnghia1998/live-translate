@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -17,6 +17,7 @@ export interface ShareOptions {
   listenerToken: string;
   publicOrigin: string;
   accessToken?: string;
+  publicDir?: string;
   startTranslation: StartTranslation;
 }
 
@@ -24,7 +25,12 @@ const MAX_BUFFERED = 64 * 1024;
 const MAX_ROOMS = 32;
 const MAX_PERSONAL = 16;
 const ROOM_LIFETIME_MS = 8 * 60 * 60 * 1000;
-const publicDir = path.resolve(__dirname, '../../src/share/public');
+function resolvePublicDir(explicit?: string): string {
+  if (explicit) return explicit;
+  const besideBundle = path.resolve(__dirname, 'public');
+  if (existsSync(path.join(besideBundle, 'index.html'))) return besideBundle;
+  return path.resolve(__dirname, '../../src/share/public');
+}
 const assets = new Map([
   ['/', ['index.html', 'text/html']],
   ['/player.js', ['player.js', 'text/javascript']],
@@ -37,11 +43,23 @@ export function createShareServer(options: ShareOptions) {
   if (tokens.some((token) => !token) || new Set(tokens).size !== tokens.length) {
     throw new Error('Server tokens must be distinct and non-empty.');
   }
+  const resolvedPublicDir = resolvePublicDir(options.publicDir);
   const publicAssets = new Map([...assets].map(([url, [file, mime]]) =>
-    [url, { body: readFileSync(path.join(publicDir, file)), mime }]
+    [url, { body: readFileSync(path.join(resolvedPublicDir, file)), mime }]
   ));
   const server = createServer((req, res) => {
-    const asset = req.method === 'GET' && publicAssets.get(req.url ?? '');
+    const pathname = (req.url ?? '').split('?')[0];
+    if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/health') {
+      const body = JSON.stringify({ status: 'ok' });
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Length': Buffer.byteLength(body),
+      }).end(req.method === 'HEAD' ? undefined : body);
+      return;
+    }
+    const asset = req.method === 'GET' && publicAssets.get(pathname);
     if (!asset) { res.writeHead(404).end(); return; }
     res.writeHead(200, {
       'Content-Type': `${asset.mime}; charset=utf-8`,

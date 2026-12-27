@@ -56,7 +56,7 @@ import {
 } from './soniox/types';
 import { UsageSnapshot, UsageTracker } from './soniox/usageTracker';
 import { DesktopRooms, readInvite } from './share/desktopRooms';
-import { parseOrigin, TOKEN_PATTERN, type ServerCredentials, type Speaking } from './share/protocol';
+import { parseServerBaseUrl, TOKEN_PATTERN, type ServerCredentials, type Speaking } from './share/protocol';
 import { RemoteTranslationPipeline } from './share/remotePipeline';
 import {
   listAppWindows,
@@ -320,7 +320,7 @@ function validateServerCredentials(params: ServerCredentials): ServerCredentials
   if (typeof params?.origin !== 'string' || typeof params?.token !== 'string' || !TOKEN_PATTERN.test(params.token.trim())) {
     throw new Error('Enter a valid server access token.');
   }
-  return { origin: parseOrigin(params.origin).origin, token: params.token.trim() };
+  return { origin: parseServerBaseUrl(params.origin), token: params.token.trim() };
 }
 
 function hasValidCartesiaKey(): boolean {
@@ -1627,7 +1627,7 @@ function registerIpcHandlers(): void {
     const token = typeof params?.token === 'string' ? params.token.trim() : '';
     let next = serverCredentials;
     if (origin || token) {
-      const normalized = parseOrigin(origin).origin;
+      const normalized = parseServerBaseUrl(origin);
       next = validateServerCredentials({ origin: normalized,
         token: token || (normalized === serverCredentials?.origin ? serverCredentials.token : '') });
     } else if (!enabled) {

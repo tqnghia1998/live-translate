@@ -27,6 +27,14 @@ it('fans one pipeline out to ten listeners and isolates handoff by language and 
     sharing.server.listen(0, '127.0.0.1');
     await once(sharing.server, 'listening');
     const { port } = sharing.server.address() as AddressInfo;
+    const health = await fetch(`http://127.0.0.1:${port}/health`);
+    expect(health.status).toBe(200);
+    expect(await health.json()).toEqual({ status: 'ok' });
+    const indexRes = await fetch(`http://127.0.0.1:${port}/`);
+    expect(indexRes.status).toBe(200);
+    const indexHtml = await indexRes.text();
+    expect(indexHtml).toContain('href="./player.css"');
+    expect(indexHtml).toContain('src="./player.js"');
     async function connect(role: string, language = 'vi', token = role, browser = false) {
       const ws = new WebSocket(`ws://127.0.0.1:${port}/stream`, browser ? { origin: 'https://translator.example' } : {});
       sockets.push(ws);

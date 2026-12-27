@@ -7,7 +7,7 @@ import { SilenceGate } from '../audio/vad';
 import { isSupportedLanguage, type SupportedLanguage } from '../config/constants';
 import { HEARTBEAT_MS, LEASE_MS, type ChannelState } from './election';
 import {
-  parseMessage, parseOrigin, ROOM_ID_PATTERN, STREAM_PATH, TOKEN_PATTERN,
+  parseMessage, parseServerBaseUrl, ROOM_ID_PATTERN, STREAM_PATH, TOKEN_PATTERN,
   type ProviderStatus, type RoomAccess, type RoomInvite, type ServerCredentials, type Speaking,
 } from './protocol';
 import { openStream, requestStream, sendStream } from './socket';
@@ -35,14 +35,16 @@ export interface RoomAudio {
 export function readInvite(input: string): RoomInvite {
   if (input.length > 2048) throw new Error('Invalid room invitation.');
   const url = new URL(input.trim());
-  const origin = parseOrigin(url.origin).origin;
+  if (url.username || url.password || url.search) {
+    throw new Error('Invalid room invitation.');
+  }
+  const origin = parseServerBaseUrl(`${url.origin}${url.pathname}`);
   const parts = new URLSearchParams(url.hash.slice(1));
   const room = parts.get('room') ?? '';
   const language = parts.get('language');
   const token = parts.get('token') ?? '';
   const role = parts.get('role') ?? 'listen';
-  if (url.username || url.password || url.pathname !== '/' || url.search ||
-      !ROOM_ID_PATTERN.test(room) || !TOKEN_PATTERN.test(token) ||
+  if (!ROOM_ID_PATTERN.test(room) || !TOKEN_PATTERN.test(token) ||
       !isSupportedLanguage(language) || (role !== 'listen' && role !== 'publish')) {
     throw new Error('Invalid room invitation.');
   }
