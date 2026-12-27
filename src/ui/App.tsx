@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useSyncExternalStore } from 'react';
-import { Callout, Card, Flex, IconButton, Text, Theme } from '@radix-ui/themes';
-import { AlertCircle, AlertTriangle, Info, X } from 'lucide-react';
+import { Button, Callout, Card, Flex, IconButton, Spinner, Text, Theme } from '@radix-ui/themes';
+import { AlertCircle, AlertTriangle, Info, Maximize2, Play, RefreshCw, X } from 'lucide-react';
 import type { MediaController } from './mediaController';
 import { TopBar } from './components/TopBar';
 import { Stage } from './components/Stage';
@@ -16,7 +16,6 @@ export const App: React.FC<AppProps> = ({ controller }) => {
   const snapshot = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
 
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [langOpen, setLangOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'controls' | 'engine' | 'usage'>('controls');
   const [roomsOpen, setRoomsOpen] = useState(false);
@@ -24,16 +23,14 @@ export const App: React.FC<AppProps> = ({ controller }) => {
   const [focusServerSeq, setFocusServerSeq] = useState(0);
 
   const isSticky = snapshot.viewMode === 'sticky';
+  const running = Boolean(snapshot.state?.running);
+  const paused = Boolean(snapshot.state?.paused);
+  const stickyPortalActive = isSticky && running;
 
   useEffect(() => {
     void controller.init();
     return () => controller.dispose();
   }, [controller]);
-
-  useEffect(() => {
-    if (!isSticky) return;
-    controller.setStickyBarExpanded(pickerOpen || langOpen || settingsOpen || roomsOpen);
-  }, [isSticky, pickerOpen, langOpen, settingsOpen, roomsOpen, controller]);
 
   // React to missing credentials prompts triggered by clicking Start
   useEffect(() => {
@@ -89,13 +86,69 @@ export const App: React.FC<AppProps> = ({ controller }) => {
           snapshot={snapshot}
           pickerOpen={pickerOpen}
           onPickerOpenChange={setPickerOpen}
-          onLangOpenChange={setLangOpen}
           onOpenSettings={handleOpenSettings}
           onOpenRooms={handleOpenRooms}
         />
 
-        {isSticky ? (
-          <StickyOverlay controller={controller} snapshot={snapshot} />
+        {stickyPortalActive ? (
+          <>
+            <StickyOverlay
+              controller={controller}
+              snapshot={snapshot}
+              onOpenSettings={() => handleOpenSettings('controls')}
+            />
+            <main className="stage-shell stage-idle-bg no-drag" style={{ padding: 24 }}>
+              <Flex direction="column" align="center" gap="3" style={{ maxWidth: 420, textAlign: 'center' }}>
+                {!paused && <Spinner size="3" />}
+                <Text size="3" weight="medium">
+                  {paused ? 'Translation paused' : 'Waiting for browser video player…'}
+                </Text>
+                <Text size="2" color="gray">
+                  {paused
+                    ? 'Original audio restored. Stick to Video stays armed for your browser player.'
+                    : snapshot.stageMessage ||
+                      'Bring your Chrome or Edge video tab into view to attach the Stick to Video overlay.'}
+                </Text>
+                <Flex align="center" gap="2" mt="1">
+                  {paused && (
+                    <Button
+                      size="2"
+                      variant="solid"
+                      color="teal"
+                      disabled={snapshot.pausePending !== null || snapshot.startStopPending !== null}
+                      onClick={() => void controller.togglePause()}
+                      style={{ cursor: 'pointer' }}
+                    >
+                      <Play size={13} strokeWidth={2.2} fill="currentColor" aria-hidden="true" />
+                      {snapshot.pausePending === 'resuming' ? 'Resuming…' : 'Resume'}
+                    </Button>
+                  )}
+                  {!paused && snapshot.showYoutubeRetry && (
+                    <Button
+                      size="2"
+                      variant="soft"
+                      color="teal"
+                      onClick={() => controller.retryYoutubeCapture()}
+                      style={{ cursor: 'pointer' }}
+                    >
+                      <RefreshCw size={14} strokeWidth={1.75} aria-hidden="true" />
+                      Retry connection
+                    </Button>
+                  )}
+                  <Button
+                    size="2"
+                    variant="soft"
+                    color="gray"
+                    onClick={() => void controller.setViewMode('cinema')}
+                    style={{ cursor: 'pointer' }}
+                  >
+                    <Maximize2 size={14} strokeWidth={1.75} aria-hidden="true" />
+                    Back to Cinema
+                  </Button>
+                </Flex>
+              </Flex>
+            </main>
+          </>
         ) : (
           <Stage
             controller={controller}

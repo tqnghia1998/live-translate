@@ -29,11 +29,14 @@ export interface OverlayLayoutPayload {
   occluded: boolean;
   crop: { left: number; top: number; right: number; bottom: number };
   hoverPeeking: boolean;
+  topBarVisible: boolean;
+  floatingBarOnly: boolean;
   isFullscreen: boolean;
 }
 
 export interface TranslatorStateSnapshot {
   running: boolean;
+  paused: boolean;
   prewarmed: boolean;
   selectedPid: number | null;
   selectedAppName: string | null;
@@ -171,7 +174,6 @@ export interface TranslatorAPI {
   stopYoutubeVideo(params?: { keepBridge?: boolean; browser?: SupportedBrowserBundleId }): Promise<void>;
   setSyncMode(enabled: boolean): Promise<void>;
   setViewMode(mode: ViewMode): Promise<ViewMode>;
-  setStickyBarExpanded(expanded: boolean): void;
   prewarmForApp(params: { pid: number; appName: string }): Promise<void>;
   switchApp(params: { pid: number; appName: string }): Promise<void>;
   startTranslation(params: {
@@ -180,6 +182,7 @@ export interface TranslatorAPI {
     targetLanguage: SupportedLanguage;
   }): Promise<void>;
   stopTranslation(): Promise<void>;
+  setPaused(paused: boolean): Promise<boolean>;
   setTargetLanguage(targetLanguage: SupportedLanguage): Promise<SupportedLanguage>;
   setSoundMode(mode: 'mute' | 'bgm', bgmVolume?: number): Promise<PlaybackSettings>;
   setOriginalMuted(muted: boolean): Promise<PlaybackSettings>;
@@ -256,11 +259,11 @@ const api: TranslatorAPI = {
   stopYoutubeVideo: (params) => ipcRenderer.invoke('video:stopYoutube', params),
   setSyncMode: (enabled) => ipcRenderer.invoke('window:setSyncMode', enabled),
   setViewMode: (mode) => ipcRenderer.invoke('window:setViewMode', mode),
-  setStickyBarExpanded: (expanded) => ipcRenderer.send('window:setStickyBarExpanded', expanded),
   prewarmForApp: (params) => ipcRenderer.invoke('translator:prewarm', params),
   switchApp: (params) => ipcRenderer.invoke('translator:switchApp', params),
   startTranslation: (params) => ipcRenderer.invoke('translator:start', params),
   stopTranslation: () => ipcRenderer.invoke('translator:stop'),
+  setPaused: (paused) => ipcRenderer.invoke('translator:setPaused', paused),
   setTargetLanguage: (targetLanguage) =>
     ipcRenderer.invoke('translator:setTargetLanguage', targetLanguage),
   setSoundMode: (mode, bgmVolume) => ipcRenderer.invoke('audio:setSoundMode', mode, bgmVolume),

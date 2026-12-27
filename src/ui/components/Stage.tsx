@@ -14,8 +14,11 @@ import {
 import {
   AppWindow,
   Headphones,
+  Pause,
+  PictureInPicture2,
   Play,
   RefreshCw,
+  Square,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -27,6 +30,55 @@ interface StageProps {
   snapshot: UISnapshot;
   onOpenPicker: () => void;
 }
+
+interface PausedNoticeProps {
+  busy: boolean;
+  resuming: boolean;
+  onResume: () => void;
+  onStop: () => void;
+}
+
+const PausedNotice: React.FC<PausedNoticeProps> = ({ busy, resuming, onResume, onStop }) => (
+  <Flex direction="column" align="center" gap="3" style={{ maxWidth: 420, textAlign: 'center' }}>
+    <Badge size="2" variant="soft" color="amber">
+      <Flex align="center" gap="1">
+        <Pause size={12} strokeWidth={2} aria-hidden="true" />
+        <span>Translation paused</span>
+      </Flex>
+    </Badge>
+    <Text size="2" color="gray">
+      Original audio restored — zero usage while paused.
+    </Text>
+    <Flex align="center" gap="2">
+      <Button
+        size="2"
+        variant="solid"
+        color="teal"
+        disabled={busy}
+        onClick={onResume}
+        style={{ cursor: 'pointer' }}
+      >
+        {resuming ? (
+          <Spinner size="1" />
+        ) : (
+          <Play size={13} strokeWidth={2.2} fill="currentColor" aria-hidden="true" />
+        )}
+        <span>{resuming ? 'Resuming…' : 'Resume'}</span>
+      </Button>
+      <Button
+        size="2"
+        variant="soft"
+        color="gray"
+        disabled={busy}
+        onClick={onStop}
+        style={{ cursor: 'pointer' }}
+      >
+        <Square size={12} strokeWidth={2} fill="currentColor" aria-hidden="true" />
+        <span>Stop</span>
+      </Button>
+    </Flex>
+  </Flex>
+);
 
 export const Stage: React.FC<StageProps> = ({ controller, snapshot, onOpenPicker }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -52,11 +104,14 @@ export const Stage: React.FC<StageProps> = ({ controller, snapshot, onOpenPicker
     translatedCaption,
     translatedCaptionFaded,
     startStopPending,
+    pausePending,
   } = snapshot;
 
   const running = Boolean(state?.running);
+  const paused = Boolean(state?.paused);
   const targetLangName = LANG_DISPLAY_NAMES[state?.targetLanguage ?? 'en'];
   const bgmOn = state?.playback.removeVoiceOnly !== false;
+  const busy = startStopPending !== null || pausePending !== null;
 
   const handleHeroPrimary = async () => {
     if (!selectedApp) {
@@ -93,6 +148,13 @@ export const Stage: React.FC<StageProps> = ({ controller, snapshot, onOpenPicker
               Audio-only mode · translating into {targetLangName}
             </Text>
           </Flex>
+        ) : paused ? (
+          <PausedNotice
+            busy={busy}
+            resuming={pausePending === 'resuming'}
+            onResume={() => void controller.togglePause()}
+            onStop={() => void controller.toggleStartStop()}
+          />
         ) : captionsEnabled ? (
           <Flex direction="column" justify="center" gap="3" style={{ width: '100%', maxWidth: 780 }}>
             <Text
@@ -223,6 +285,14 @@ export const Stage: React.FC<StageProps> = ({ controller, snapshot, onOpenPicker
             </Button>
 
             <Flex align="center" justify="center" gap="3" wrap="wrap" mt="1">
+              {snapshot.viewMode === 'sticky' && (
+                <Badge size="1" variant="soft" color="teal">
+                  <Flex align="center" gap="1">
+                    <PictureInPicture2 size={12} strokeWidth={1.8} aria-hidden="true" />
+                    <span>Stick to Video armed</span>
+                  </Flex>
+                </Badge>
+              )}
               <Badge size="1" variant="soft" color="gray">
                 <Flex align="center" gap="1">
                   {bgmOn ? (
@@ -265,7 +335,20 @@ export const Stage: React.FC<StageProps> = ({ controller, snapshot, onOpenPicker
         </div>
       )}
 
-      {stageMode === 'status' && (
+      {stageMode === 'status' && paused && (
+        <div className="stage-overlay stage-overlay-scrim">
+          <Card size="2" style={{ maxWidth: 420 }}>
+            <PausedNotice
+              busy={busy}
+              resuming={pausePending === 'resuming'}
+              onResume={() => void controller.togglePause()}
+              onStop={() => void controller.toggleStartStop()}
+            />
+          </Card>
+        </div>
+      )}
+
+      {stageMode === 'status' && !paused && (
         <div className="stage-overlay stage-overlay-scrim">
           <Card size="2" style={{ maxWidth: 420 }}>
             <Flex direction="column" align="center" gap="3" style={{ textAlign: 'center' }}>

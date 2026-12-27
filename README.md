@@ -109,7 +109,7 @@ For **Zoom** (`us.zoom.xos`), hover **Zoom** in the **Applications** dropdown an
 ## Global Hotkeys & Telemetry
 - `⌘/Ctrl + Shift + T` — Start / Stop live translation
 - `⌘/Ctrl + Shift + M` — Toggle Mute / BGM (AI Vocal Removal)
-- `⌘ + Shift + O` *(macOS)* — Toggle **Stick to Video** overlay (pins a click-through delayed video + subtitle overlay directly onto Chrome/Edge players with a bottom-56px hover peek and slim 52 px floating TopBar)
+- `⌘ + Shift + O` *(macOS)* — Toggle **Stick to Video** overlay (pins a click-through delayed video + subtitle overlay directly onto Chrome/Edge players with hover controls inside the top of the video and bottom-56px seek-bar peek)
 - The minimalist 52 px header houses the cascading Source picker on the left, target language selector + Start/Stop in the center, and split live status badges (`Synced`/`Syncing`/`Off sync`, realtime delay, and FPS with hover tooltips) plus Stick to Video, Rooms, and Settings (`Audio & View`, `Engine & Keys`, `Usage`) icons on the right; the console logs `[Telemetry]`, `[AudioTap]`, `[AudioRoute]`, and `[VocalAI]` events.
 
 ---

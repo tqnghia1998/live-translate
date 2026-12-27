@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  computeFloatingBarBounds,
   computeStickyOverlayLayout,
   HOVER_PEEK_BOTTOM_PX,
   isCursorInBottomPeekZone,
+  isCursorInTopBarZone,
 } from '../src/video/stickyOverlayMath';
 import type { TrackedWindowInfo } from '../src/video/windowCapture';
 import type { BrowserVideoGeometry } from '../src/video/youtubeCapture';
@@ -217,5 +219,72 @@ describe('computeStickyOverlayLayout', () => {
     expect(layout.visible).toBe(true);
     // Uses 88px fallback top inset instead of shifting down by 440px
     expect(layout.bounds?.y).toBe(60 + 88 + 56);
+  });
+
+  it('offsets X accurately when Chrome/Edge Vertical Tabs left sidebar is open', () => {
+    const geom = makeGeometry({
+      windowBounds: { left: 0, top: 38, width: 1512, height: 944 },
+      viewport: { width: 1300, height: 856 }, // 212px Vertical Tabs sidebar on left, 88px top toolbar
+      videoRect: { left: 24, top: 56, width: 854, height: 480 },
+      clipRect: { left: 24, top: 56, width: 854, height: 480 },
+    });
+    const layout = computeStickyOverlayLayout({
+      browserGeometry: geom,
+      trackedWindows: null,
+      hoverPeeking: false,
+    });
+    expect(layout.visible).toBe(true);
+    expect(layout.bounds).toEqual({
+      x: 0 + 212 + 24,
+      y: 38 + 88 + 56,
+      width: 854,
+      height: 480,
+    });
+  });
+
+  it('hit-tests the top hover zone for the in-video control bar with hysteresis', () => {
+    const box = { x: 200, y: 150, width: 854, height: 480 };
+    expect(isCursorInTopBarZone({ x: 400, y: 170 }, box, false)).toBe(true);
+    expect(isCursorInTopBarZone({ x: 400, y: 210 }, box, false)).toBe(false);
+    expect(isCursorInTopBarZone({ x: 400, y: 210 }, box, true)).toBe(true);
+    expect(isCursorInTopBarZone({ x: 400, y: 350 }, box, true)).toBe(false);
+  });
+
+  it('expands the top hover zone vertically for narrow portrait videos like YouTube Shorts', () => {
+    const shortBox = { x: 420, y: 140, width: 360, height: 640 };
+    // Row 2 of the wrapped compact toolbar (~72px from top) stays interactive on narrow Shorts
+    expect(isCursorInTopBarZone({ x: 560, y: 212 }, shortBox, false)).toBe(true);
+    expect(isCursorInTopBarZone({ x: 560, y: 240 }, shortBox, false)).toBe(false);
+    expect(isCursorInTopBarZone({ x: 560, y: 235 }, shortBox, true)).toBe(true);
+  });
+
+  it('computes a centered fallback floating pill on the browser window and hides it when occluded', () => {
+    const tracked: TrackedWindowInfo[] = [
+      { windowId: 77, x: 100, y: 60, width: 1280, height: 860, occluders: [] },
+    ];
+    const pill = computeFloatingBarBounds(tracked, null);
+    expect(pill).not.toBeNull();
+    expect(pill?.bounds).toEqual({ x: 450, y: 152, width: 580, height: 44 });
+
+    // Narrow browser window -> 2-row pill height (76px)
+    const narrowTracked: TrackedWindowInfo[] = [
+      { windowId: 78, x: 50, y: 60, width: 420, height: 700, occluders: [] },
+    ];
+    const narrowPill = computeFloatingBarBounds(narrowTracked, null);
+    expect(narrowPill?.bounds).toEqual({ x: 70, y: 152, width: 380, height: 76 });
+
+    // Fullscreen browser window -> preserves isFullscreen=true and anchors near top edge
+    const fsPill = computeFloatingBarBounds(tracked, null, true);
+    expect(fsPill).toEqual({
+      bounds: { x: 450, y: 74, width: 580, height: 44 },
+      isFullscreen: true,
+    });
+
+    // Occluded by another app covering the top-center of Chrome -> hidden
+    tracked[0].occluders = [{ x: 400, y: 120, width: 500, height: 200 }];
+    expect(computeFloatingBarBounds(tracked, null)).toBeNull();
+
+    // No tracked window on screen -> hidden
+    expect(computeFloatingBarBounds([], null)).toBeNull();
   });
 });

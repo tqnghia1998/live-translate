@@ -88,6 +88,7 @@ export interface UISnapshot {
   browserTabsState: YoutubeTabState;
   preferredBrowserTabByBundle: Partial<Record<SupportedBrowserBundleId, number>>;
   startStopPending: 'starting' | 'stopping' | null;
+  pausePending: 'pausing' | 'resuming' | null;
   cinemaOpen: boolean;
   viewMode: ViewMode;
   overlayLayout: OverlayLayoutPayload;
@@ -337,6 +338,7 @@ export class MediaController {
   private pendingBrowserTarget: { browser: SupportedBrowserBundleId; tabId: number } | null = null;
 
   private startStopPending: 'starting' | 'stopping' | null = null;
+  private pausePending: 'pausing' | 'resuming' | null = null;
   private cinemaOpen = true;
   private viewMode: ViewMode = 'cinema';
   private overlayLayout: OverlayLayoutPayload = {
@@ -344,6 +346,8 @@ export class MediaController {
     occluded: false,
     crop: { left: 0, top: 0, right: 0, bottom: 0 },
     hoverPeeking: false,
+    topBarVisible: false,
+    floatingBarOnly: false,
     isFullscreen: false,
   };
   private captionsEnabled = true;
@@ -377,6 +381,7 @@ export class MediaController {
   private appRefreshSeq = 0;
   private appSelectionSeq = 0;
   private lastRunningState = false;
+  private lastPausedState = false;
   private currentVideoSourceId: string | null = null;
   private nativeVideoActive = false;
   private lockedNativeWindowId: number | null = null;
@@ -481,6 +486,7 @@ export class MediaController {
       browserTabsState: this.browserTabsState,
       preferredBrowserTabByBundle: preferredTabs,
       startStopPending: this.startStopPending,
+      pausePending: this.pausePending,
       cinemaOpen: this.cinemaOpen,
       viewMode: this.viewMode,
       overlayLayout: this.overlayLayout,
@@ -851,7 +857,11 @@ export class MediaController {
       return;
     }
 
-    this.videoPreset = this.appSupportsPresets(app) ? this.chromePreset : 'window';
+    this.videoPreset = this.appSupportsPresets(app)
+      ? this.viewMode === 'sticky'
+        ? 'player'
+        : this.chromePreset
+      : 'window';
     if (!this.isZoomApp(app) || this.zoomWindowsPid !== app.pid) {
       this.selectedZoomWindowId = null;
     }
@@ -863,14 +873,15 @@ export class MediaController {
 
     if (this.state?.running) {
       this.clearMovieSubtitles();
-      this.sourceCaption = `Listening to ${app.name}…`;
+      this.sourceCaption = this.state.paused ? '' : `Listening to ${app.name}…`;
       this.translatedCaption = '';
       this.audioEngine.flushAll();
       this.lipSyncMath.resetForNewRun();
       this.emitChange();
 
       const tapPromise = this.api.switchApp({ pid: app.pid, appName: app.name });
-      const videoPromise = this.cinemaOpen ? this.syncVideoToApp(app) : Promise.resolve();
+      const videoPromise =
+        this.cinemaOpen && !this.state.paused ? this.syncVideoToApp(app) : Promise.resolve();
       try {
         await Promise.all([tapPromise, videoPromise]);
         this.showToast('info', `Switched to ${app.name}`);
@@ -916,7 +927,7 @@ export class MediaController {
     this.rememberAudioSource(browserApp);
     this.emitChange();
 
-    if (!this.state?.running) {
+    if (!this.state?.running || this.state?.paused) {
       this.syncBrowserBridgeAvailability();
       return;
     }
@@ -1039,6 +1050,23 @@ export class MediaController {
     return 'ok';
   }
 
+  async togglePause(): Promise<void> {
+    if (!this.state?.running || this.startStopPending !== null || this.pausePending !== null) {
+      return;
+    }
+    const nextPaused = !this.state.paused;
+    this.pausePending = nextPaused ? 'pausing' : 'resuming';
+    this.emitChange();
+    try {
+      await this.api.setPaused(nextPaused);
+    } catch (err) {
+      this.showToast('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      this.pausePending = null;
+      this.emitChange();
+    }
+  }
+
   async setTargetLanguage(nextLang: SupportedLanguage): Promise<void> {
     try {
       const applied = await this.api.setTargetLanguage(nextLang);
@@ -1121,10 +1149,12 @@ export class MediaController {
       this.audioEngine.setBackgroundDelayMs(
         Math.max(25, b.liveVisualDelayMs - 25 - this.audioEngine.getBgmHardwareOutputLatencyMs())
       );
-      if (this.state?.running && this.selectedApp) {
+      if (this.state?.running && !this.state?.paused && this.selectedApp) {
         await this.syncVideoToApp(this.selectedApp, true);
-      } else {
+      } else if (!this.state?.paused) {
         await this.stopVideoCapture(true);
+        this.syncBrowserBridgeAvailability();
+      } else {
         this.syncBrowserBridgeAvailability();
       }
     } else if (!this.cinemaOpen && prevCinema) {
@@ -1136,12 +1166,6 @@ export class MediaController {
     } else if (prevMode !== mode && this.cinemaOpen) {
       this.syncBrowserBridgeAvailability();
       if (this.lastRenderedFrame) this.drawFrameToCanvas(this.lastRenderedFrame);
-    }
-  }
-
-  setStickyBarExpanded(expanded: boolean): void {
-    if (typeof this.api.setStickyBarExpanded === 'function') {
-      this.api.setStickyBarExpanded(expanded);
     }
   }
 
@@ -1465,7 +1489,7 @@ export class MediaController {
           this.audioEngine.setBackgroundDelayMs(
             Math.max(25, b.liveVisualDelayMs - 25 - this.audioEngine.getBgmHardwareOutputLatencyMs())
           );
-          if (snapshot.running && this.selectedApp) {
+          if (snapshot.running && !snapshot.paused && this.selectedApp) {
             void this.syncVideoToApp(this.selectedApp, true);
           }
         } else if (!this.cinemaOpen && prevCinema) {
@@ -1523,31 +1547,52 @@ export class MediaController {
     this.audioEngine.setBackgroundGain(bgGain);
 
     const wasRunning = this.lastRunningState;
+    const wasPaused = this.lastPausedState;
     this.lastRunningState = snapshot.running;
+    this.lastPausedState = Boolean(snapshot.paused);
 
     if (!snapshot.running) {
-      this.backlogBoostActive = false;
-      this.backlogHighSincePerf = 0;
-      this.lastBacklogTogglePerf = 0;
-      this.audioEngine.flushAll();
-      this.clearMovieSubtitles();
-      this.syncStatus = EMPTY_SYNC_STATUS;
+      this.resetActivePlaybackState();
       if (wasRunning || this.isVideoRelayActive()) {
         void this.stopVideoCapture(true);
       }
-    } else if (!wasRunning && this.cinemaOpen && this.selectedApp) {
+    } else if (snapshot.paused && !wasPaused) {
+      this.resetActivePlaybackState();
+      // Keep the browser tab connected so Stick to Video keeps tracking window/video geometry
+      void this.stopVideoCapture(false, true);
+      this.stageMode = 'status';
+      this.stageMessage = 'Translation paused.';
+    } else if (!snapshot.paused && wasPaused) {
+      this.audioEngine.warmUp();
+      this.lipSyncMath.resetForNewRun(true);
+      this.lipSyncMath.setProviderPrior(snapshot.activeTtsProvider ?? snapshot.ttsProvider ?? 'soniox');
+      if (this.cinemaOpen && this.selectedApp) {
+        void this.syncVideoToApp(this.selectedApp, true);
+      } else if (!this.cinemaOpen) {
+        this.updateSyncStatusTooltip();
+      }
+    } else if (!wasRunning && !snapshot.paused && this.cinemaOpen && this.selectedApp) {
       this.audioEngine.warmUp();
       this.lipSyncMath.setProviderPrior(snapshot.activeTtsProvider ?? snapshot.ttsProvider ?? 'soniox');
       void this.syncVideoToApp(this.selectedApp);
-    } else if (!wasRunning && !this.cinemaOpen) {
+    } else if (!wasRunning && !snapshot.paused && !this.cinemaOpen) {
       this.audioEngine.warmUp();
       this.lipSyncMath.setProviderPrior(snapshot.activeTtsProvider ?? snapshot.ttsProvider ?? 'soniox');
       this.updateSyncStatusTooltip();
-    } else if (snapshot.running) {
+    } else if (snapshot.running && !snapshot.paused) {
       this.lipSyncMath.setProviderPrior(snapshot.activeTtsProvider ?? snapshot.ttsProvider ?? 'soniox');
     }
 
     this.emitChange();
+  }
+
+  private resetActivePlaybackState(): void {
+    this.backlogBoostActive = false;
+    this.backlogHighSincePerf = 0;
+    this.lastBacklogTogglePerf = 0;
+    this.audioEngine.flushAll();
+    this.clearMovieSubtitles();
+    this.syncStatus = EMPTY_SYNC_STATUS;
   }
 
   // MARK: - Subtitles & Spoken Queue
@@ -2097,7 +2142,7 @@ export class MediaController {
     }
   }
 
-  private async stopVideoCapture(showIdleMessage = false): Promise<void> {
+  private async stopVideoCapture(showIdleMessage = false, keepBrowserTab = false): Promise<void> {
     this.captureRunId++;
     window.clearTimeout(this.zoomPollTimer);
     this.zoomPollTimer = undefined;
@@ -2112,11 +2157,12 @@ export class MediaController {
     this.clearLastRenderedFrame();
     const activeBundle = this.browserBundleForApp(this.selectedApp);
     const keepBridge = this.cinemaOpen && activeBundle !== null && this.videoPreset === 'player';
-    const stop = wasYoutube
-      ? this.api.stopYoutubeVideo({ keepBridge, browser: activeBundle ?? undefined })
-      : wasNativeActive
-        ? this.api.stopNativeVideo()
-        : undefined;
+    const stop =
+      wasYoutube && !keepBrowserTab
+        ? this.api.stopYoutubeVideo({ keepBridge, browser: activeBundle ?? undefined })
+        : wasNativeActive
+          ? this.api.stopNativeVideo()
+          : undefined;
     const reader = this.activeVideoReader;
     this.activeVideoReader = null;
     const readerStop = reader?.cancel().catch(() => {});
@@ -2430,7 +2476,7 @@ export class MediaController {
     const stopped = this.stopVideoCapture(false);
     const runId = this.captureRunId;
     await stopped;
-    if (runId !== this.captureRunId || !this.cinemaOpen || !this.state?.running) return;
+    if (runId !== this.captureRunId || !this.cinemaOpen || !this.state?.running || this.state?.paused) return;
     if (!preserveLipSync) {
       this.lipSyncMath.resetForNewRun();
       this.audioEngine.setVideoBufferingGate(true);
@@ -2557,7 +2603,7 @@ export class MediaController {
         : `Click Live Translator in ${shortName}, or select a tab from the Source menu once connected.`
     );
     await stopped;
-    if (runId !== this.captureRunId || !this.cinemaOpen || !this.state?.running) return;
+    if (runId !== this.captureRunId || !this.cinemaOpen || !this.state?.running || this.state?.paused) return;
     this.youtubeRun = runId;
     try {
       const initialTabId = this.resolveAutoBrowserTabId(bundle, this.browserTabsState);
@@ -2914,9 +2960,13 @@ export class MediaController {
   }
 
   private async syncVideoToApp(app: AppInfo | null, preserveLipSync = false): Promise<void> {
-    if (!this.cinemaOpen || !this.state?.running) return;
+    if (!this.cinemaOpen || !this.state?.running || this.state?.paused) return;
     if (!preserveLipSync) {
-      this.videoPreset = this.appSupportsPresets(app) ? this.chromePreset : 'window';
+      this.videoPreset = this.appSupportsPresets(app)
+        ? this.viewMode === 'sticky'
+          ? 'player'
+          : this.chromePreset
+        : 'window';
       this.wholeWindowId = undefined;
     }
     this.emitChange();

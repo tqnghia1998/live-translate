@@ -16,6 +16,7 @@ import {
   Check,
   Clock,
   Languages,
+  Pause,
   PictureInPicture2,
   Play,
   RefreshCw,
@@ -33,7 +34,6 @@ interface TopBarProps {
   snapshot: UISnapshot;
   pickerOpen: boolean;
   onPickerOpenChange: (open: boolean) => void;
-  onLangOpenChange?: (open: boolean) => void;
   onOpenSettings: (tab?: 'controls' | 'engine' | 'usage') => void;
   onOpenRooms: () => void;
 }
@@ -45,17 +45,18 @@ export const TopBar: React.FC<TopBarProps> = ({
   snapshot,
   pickerOpen,
   onPickerOpenChange,
-  onLangOpenChange,
   onOpenSettings,
   onOpenRooms,
 }) => {
   const [langBusy, setLangBusy] = useState(false);
 
-  const { state, startStopPending, syncStatus, roomState, viewMode } = snapshot;
+  const { state, startStopPending, pausePending, syncStatus, roomState, viewMode } = snapshot;
   const running = Boolean(state?.running);
+  const paused = Boolean(state?.paused);
   const inRoom = Boolean(roomState?.language);
   const isSticky = viewMode === 'sticky';
   const showStickyButton = state?.platform === 'darwin';
+  const busy = startStopPending !== null || pausePending !== null;
 
   const badgeColor: 'teal' | 'amber' | 'red' | 'gray' =
     syncStatus.severity === 'synced'
@@ -100,7 +101,6 @@ export const TopBar: React.FC<TopBarProps> = ({
           size="2"
           value={state?.targetLanguage ?? 'en'}
           onValueChange={(val) => void handleLanguageChange(val)}
-          onOpenChange={onLangOpenChange}
           disabled={langBusy}
         >
           <Select.Trigger
@@ -123,13 +123,42 @@ export const TopBar: React.FC<TopBarProps> = ({
           </Select.Content>
         </Select.Root>
 
+        {running && (
+          <Button
+            size="2"
+            variant={paused ? 'solid' : 'soft'}
+            color={paused ? 'teal' : 'gray'}
+            disabled={busy}
+            onClick={() => void controller.togglePause()}
+            style={{ cursor: busy ? 'wait' : 'pointer' }}
+            aria-busy={pausePending !== null}
+          >
+            {pausePending ? (
+              <Spinner size="1" />
+            ) : paused ? (
+              <Play size={13} strokeWidth={2.2} fill="currentColor" aria-hidden="true" />
+            ) : (
+              <Pause size={13} strokeWidth={2} aria-hidden="true" />
+            )}
+            <span>
+              {pausePending === 'pausing'
+                ? 'Pausing…'
+                : pausePending === 'resuming'
+                  ? 'Resuming…'
+                  : paused
+                    ? 'Resume'
+                    : 'Pause'}
+            </span>
+          </Button>
+        )}
+
         <Button
           size="2"
           variant="solid"
           color={running || startStopPending === 'stopping' ? 'red' : 'teal'}
-          disabled={startStopPending !== null}
+          disabled={busy}
           onClick={() => void handleStartStop()}
-          style={{ minWidth: 96, cursor: startStopPending ? 'wait' : 'pointer' }}
+          style={{ minWidth: 96, cursor: busy ? 'wait' : 'pointer' }}
           aria-busy={startStopPending !== null}
         >
           {startStopPending ? (
@@ -153,7 +182,22 @@ export const TopBar: React.FC<TopBarProps> = ({
 
       {/* Right: Live status metrics + quiet secondary tools (Rooms & Settings) */}
       <Flex align="center" justify="end" gap="2" minWidth="0" className="app-topbar-right">
-        {syncStatus.visible && (
+        {running && paused && (
+          <>
+            <Badge
+              size="2"
+              variant="soft"
+              color="amber"
+              className="no-drag"
+              style={{ height: 32, padding: '0 10px', cursor: 'default' }}
+            >
+              <Pause size={12} strokeWidth={2} aria-hidden="true" />
+              <span>Paused</span>
+            </Badge>
+            <Separator orientation="vertical" size="1" style={{ height: 16 }} />
+          </>
+        )}
+        {!paused && syncStatus.visible && (
           <>
             <Flex align="center" gap="1" className="no-drag" style={{ flexShrink: 0 }}>
               {syncStatus.syncLabel && (

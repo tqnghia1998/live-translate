@@ -257,7 +257,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                 </Flex>
                 <Text size="1" color="gray">
                   {viewMode === 'sticky'
-                    ? 'Pins a click-through video overlay onto Chrome/Edge players with a slim floating bar.'
+                    ? 'Pins a click-through video overlay onto Chrome/Edge players with hover controls inside the video.'
                     : viewMode === 'cinema'
                       ? 'Shows lip-synced delayed video inside the Live Translator window.'
                       : 'Compact audio and captions view without delayed video relay.'}

@@ -33,6 +33,7 @@ Single UI library, single design system, one guiding principle: **Simple to use.
    - Never use `window.confirm()`, `window.prompt()`, or `window.alert()`; use Radix `AlertDialog` and `Dialog`.
    - Never hardcode hex colors inside React components (`src/ui/components/**`, `src/ui/App.tsx`); reference Radix tokens (`var(--gray-*)`, `var(--teal-*)`, `var(--accent-*)`, `var(--radius-*)`).
    - Keep `src/ui/app.css` strictly to Electron window drag regions, full-bleed canvas layout, and cinema subtitle scrim/shadow legibility.
+   - **Portal overlay exception (`src/ui/components/StickyOverlay.tsx`):** The frameless transparent Stick-to-Video overlay renders into a separate `about:blank` child document outside the root `<Theme>` stylesheet, so it injects minimal self-contained `rgba(...)` HUD & subtitle styles matching the slate + teal + `10px` radius contract (no hardcoded hex values).
 
 ## Verification
 

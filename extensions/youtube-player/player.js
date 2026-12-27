@@ -139,12 +139,22 @@
           payload = { type: 'geometry', visible: false };
         } else {
           const r = video.getBoundingClientRect();
-          // Compute true painted content rect inside `<video>` (`object-fit: contain` letterboxing/pillarboxing)
+          // Compute true painted content rect inside `<video>` (`object-fit: contain` letterboxing/pillarboxing).
+          // Videos using `object-fit: cover` or `fill` (e.g., YouTube Shorts / Reels) paint the full element box.
           let contentLeft = r.left + offsetX;
           let contentTop = r.top + offsetY;
           let contentW = r.width;
           let contentH = r.height;
-          if (video.videoWidth > 0 && video.videoHeight > 0 && contentW > 0 && contentH > 0) {
+          const objectFit = typeof win.getComputedStyle === 'function'
+            ? (win.getComputedStyle(video)?.objectFit || 'contain')
+            : 'contain';
+          if (
+            (objectFit === 'contain' || objectFit === 'scale-down') &&
+            video.videoWidth > 0 &&
+            video.videoHeight > 0 &&
+            contentW > 0 &&
+            contentH > 0
+          ) {
             const videoAR = video.videoWidth / video.videoHeight;
             const boxAR = contentW / contentH;
             if (Math.abs(videoAR - boxAR) > 0.02) {

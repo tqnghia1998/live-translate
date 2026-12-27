@@ -24,8 +24,14 @@ export interface StickyOverlayLayout {
 export const FULL_CROP: NormalizedCrop = { left: 0, top: 0, right: 0, bottom: 0 };
 export const HOVER_PEEK_BOTTOM_PX = 56;
 export const HOVER_PEEK_HYSTERESIS_PX = 12;
+export const TOP_BAR_HOVER_PX = 54;
+export const TOP_BAR_HOVER_NARROW_PX = 86;
+export const NARROW_OVERLAY_WIDTH_PX = 520;
+export const TOP_BAR_HYSTERESIS_PX = 14;
 const DEFAULT_CHROME_TOP_INSET_PX = 88;
 const MAX_CHROME_TOP_INSET_PX = 180;
+const MIN_CHROME_LEFT_INSET_PX = 20;
+const MAX_CHROME_LEFT_INSET_PX = 420;
 
 function clamp01(v: number): number {
   return Math.max(0, Math.min(1, v));
@@ -139,6 +145,76 @@ export function isCursorInBottomPeekZone(
 }
 
 /**
+ * Pure cursor hit-test against the top strip of `fullVisibleBounds` for the in-video floating control bar.
+ * Automatically expands vertically for narrow portrait videos (e.g. YouTube Shorts < 470px wide) where
+ * the HUD bar wraps cleanly onto two compact rows.
+ */
+export function isCursorInTopBarZone(
+  cursor: { x: number; y: number },
+  fullVisibleBounds: ScreenBox | null,
+  currentlyHovered: boolean,
+  topBarPx?: number,
+): boolean {
+  if (!fullVisibleBounds || fullVisibleBounds.height < 90) return false;
+  const baseTopPx =
+    topBarPx ??
+    (fullVisibleBounds.width < NARROW_OVERLAY_WIDTH_PX ? TOP_BAR_HOVER_NARROW_PX : TOP_BAR_HOVER_PX);
+  const padY = currentlyHovered ? TOP_BAR_HYSTERESIS_PX : 0;
+  const minX = fullVisibleBounds.x;
+  const maxX = fullVisibleBounds.x + fullVisibleBounds.width;
+  const minY = fullVisibleBounds.y;
+  const maxY = Math.min(
+    fullVisibleBounds.y + fullVisibleBounds.height - 24,
+    fullVisibleBounds.y + baseTopPx + padY,
+  );
+  return cursor.x >= minX && cursor.x <= maxX && cursor.y >= minY && cursor.y <= maxY;
+}
+
+/**
+ * Computes a sleek centered floating HUD pill anchored inside the frontmost visible browser window
+ * when Sticky mode is running (`mainWindow` hidden) but no `<video>` rect is currently visible
+ * (e.g. user opened a YouTube Short in another tab, scrolled into comments, or switched tabs).
+ * Returns `null` if the browser window is hidden/on another Space or covered by another app.
+ */
+export function computeFloatingBarBounds(
+  trackedWindows: readonly TrackedWindowInfo[] | null,
+  preferredBounds: { left: number; top: number; width: number; height: number } | null = null,
+  isFullscreen = false,
+): { bounds: ScreenBox; isFullscreen: boolean } | null {
+  if (!trackedWindows || trackedWindows.length === 0) return null;
+  let target: TrackedWindowInfo | null = pickMatchingTrackedWindow(trackedWindows, preferredBounds);
+  if (!target) {
+    let bestArea = 0;
+    for (const w of trackedWindows) {
+      if (w.width < 320 || w.height < 180) continue;
+      const area = w.width * w.height;
+      if (area > bestArea) {
+        bestArea = area;
+        target = w;
+      }
+    }
+  }
+  if (!target || target.width < 320 || target.height < 180) return null;
+
+  const pillW = Math.round(Math.min(580, Math.max(300, target.width - 40)));
+  const pillH = pillW < NARROW_OVERLAY_WIDTH_PX ? 76 : 44;
+  const x = Math.round(target.x + (target.width - pillW) / 2);
+  const topOffset = isFullscreen
+    ? 14
+    : Math.min(92, Math.max(12, target.height - pillH - 12));
+  const y = Math.round(target.y + topOffset);
+  const bounds: ScreenBox = { x, y, width: pillW, height: pillH };
+
+  const pillArea = bounds.width * bounds.height;
+  if (pillArea > 0 && target.occluders.length > 0) {
+    const covered = occludedUnionArea(bounds, target.occluders);
+    if (covered / pillArea >= 0.1) return null;
+  }
+
+  return { bounds, isFullscreen };
+}
+
+/**
  * Computes the exact OS screen bounds, canvas crop ratios, and visibility of the frameless
  * Stick-to-Video overlay by combining Chrome/Edge DOM geometry with macOS CoreGraphics bounds & z-order.
  */
@@ -199,8 +275,11 @@ export function computeStickyOverlayLayout(params: {
   const zoom = browserGeometry.zoomFactor > 0 ? browserGeometry.zoomFactor : 1;
   const isFullscreen =
     browserGeometry.isFullscreen || browserGeometry.windowState === 'fullscreen';
+  const contentW = browserGeometry.viewport.width * zoom;
   const contentH = browserGeometry.viewport.height * zoom;
   const rawTopDelta = winBox.height - contentH;
+  const rawLeftDelta = winBox.width - contentW;
+
   // Normal macOS Chrome tab+address+bookmarks bar is <= 180px; larger deltas indicate bottom-docked DevTools.
   const chromeTopInset =
     rawTopDelta <= 0
@@ -211,8 +290,16 @@ export function computeStickyOverlayLayout(params: {
           ? 0
           : DEFAULT_CHROME_TOP_INSET_PX;
 
+  // Account for Chrome/Edge Vertical Tabs left sidebar (typically 48–340px); ignore tiny deltas (scrollbars <= 20px)
+  const chromeLeftInset =
+    isFullscreen || rawLeftDelta <= MIN_CHROME_LEFT_INSET_PX
+      ? 0
+      : rawLeftDelta <= MAX_CHROME_LEFT_INSET_PX
+        ? rawLeftDelta
+        : 0;
+
   const { videoRect, clipRect } = browserGeometry;
-  const fullX = winBox.x + videoRect.left * zoom;
+  const fullX = winBox.x + chromeLeftInset + videoRect.left * zoom;
   const fullY = winBox.y + chromeTopInset + videoRect.top * zoom;
   const fullW = videoRect.width * zoom;
   const fullH = videoRect.height * zoom;
@@ -221,7 +308,7 @@ export function computeStickyOverlayLayout(params: {
     return hidden(false);
   }
 
-  const visX = winBox.x + clipRect.left * zoom;
+  const visX = winBox.x + chromeLeftInset + clipRect.left * zoom;
   const visY = winBox.y + chromeTopInset + clipRect.top * zoom;
   const visW = clipRect.width * zoom;
   const visH = clipRect.height * zoom;
