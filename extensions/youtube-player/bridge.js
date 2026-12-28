@@ -2,6 +2,8 @@ const maxPacketBytes = 2 * 1024 * 1024;
 const endpoint = 'ws://127.0.0.1:38947/youtube/';
 const webPage = /^https?:\/\//;
 const syncAlarm = 'live-translator-sync';
+const BACKOFF_MS = [15_000, 60_000, 300_000];
+const MAX_BG_FAILURES = BACKOFF_MS.length;
 
 function detectBrowserSlug() {
   const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
@@ -19,6 +21,8 @@ let currentLimits = null;
 let heartbeat = null;
 let connectPromise = null;
 let lastConnectAttemptAt = 0;
+let consecutiveFailures = 0;
+let bgPaused = false;
 let activePort = null;
 let activeTabId = null;
 let lastRawGeometry = null;
@@ -153,19 +157,41 @@ function ensureSocket(force = false) {
   if (phase === 'ready' && socket?.readyState === WebSocket.OPEN) {
     return Promise.resolve(true);
   }
+  if (force) {
+    bgPaused = false;
+    consecutiveFailures = 0;
+    ensureSyncAlarm();
+  }
+  if (!force && bgPaused) {
+    return Promise.resolve(false);
+  }
   if (connectPromise) return connectPromise;
   const now = Date.now();
-  if (!force && now - lastConnectAttemptAt < 5000) {
+  const minDelay = consecutiveFailures > 0
+    ? BACKOFF_MS[Math.min(consecutiveFailures - 1, BACKOFF_MS.length - 1)]
+    : 5000;
+  if (!force && now - lastConnectAttemptAt < minDelay) {
     return Promise.resolve(false);
   }
   lastConnectAttemptAt = now;
 
   connectPromise = new Promise((resolve) => {
     let settled = false;
+    let reachedReady = false;
     const finish = (ok) => {
       if (settled) return;
       settled = true;
       connectPromise = null;
+      if (ok) {
+        consecutiveFailures = 0;
+        bgPaused = false;
+      } else if (!reachedReady) {
+        consecutiveFailures++;
+        if (consecutiveFailures >= MAX_BG_FAILURES) {
+          bgPaused = true;
+          clearSyncAlarm();
+        }
+      }
       resolve(ok);
     };
 
@@ -216,6 +242,7 @@ function ensureSocket(force = false) {
               ws.send(new Uint8Array(answer).toHex());
             } else if (phase === 'limits') {
               phase = 'ready';
+              reachedReady = true;
               currentLimits = message;
               heartbeat = setInterval(() => {
                 if (socket === ws && ws.readyState === WebSocket.OPEN) ws.send('heartbeat');
@@ -419,7 +446,13 @@ chrome.runtime.onConnect.addListener((port) => {
 
 function ensureSyncAlarm() {
   try {
-    chrome.alarms?.create?.(syncAlarm, { periodInMinutes: 0.5 });
+    chrome.alarms?.create?.(syncAlarm, { periodInMinutes: 1 });
+  } catch {}
+}
+
+function clearSyncAlarm() {
+  try {
+    void chrome.alarms?.clear?.(syncAlarm)?.catch?.(() => {});
   } catch {}
 }
 
@@ -439,7 +472,6 @@ chrome.alarms?.onAlarm?.addListener?.((alarm) => {
 
 chrome.tabs?.onCreated?.addListener?.(() => {
   if (phase === 'ready') schedulePushTabs();
-  else void ensureSocket();
 });
 
 chrome.tabs?.onRemoved?.addListener?.((tabId) => {
@@ -451,8 +483,6 @@ chrome.tabs?.onActivated?.addListener?.(() => {
   if (phase === 'ready') {
     schedulePushTabs();
     if (activeTabId) void pushGeometry();
-  } else {
-    void ensureSocket();
   }
 });
 
@@ -475,7 +505,6 @@ chrome.tabs?.onUpdated?.addListener?.((_tabId, changeInfo) => {
   if (changeInfo.title !== undefined || changeInfo.url !== undefined ||
       changeInfo.audible !== undefined || changeInfo.status === 'complete') {
     if (phase === 'ready') schedulePushTabs();
-    else void ensureSocket();
   }
 });
 

@@ -823,4 +823,170 @@ describe('YouTube Player extension background-tab track capture', () => {
       }
     }
   });
+
+  it('bridge.js avoids tab-event reconnect spam, pauses after backoff, and reconnects on click', async () => {
+    let onClicked: ((tab: { id?: number; url?: string }) => Promise<void>) | undefined;
+    let onAlarm: ((alarm: { name: string }) => void) | undefined;
+    let onTabCreated: (() => void) | undefined;
+    let onTabActivated: (() => void) | undefined;
+    let onTabUpdated: ((tabId: number, info: { status?: string }) => void) | undefined;
+    let alarmCleared = 0;
+    let alarmCreated = 0;
+    let wsAttempts = 0;
+    let shouldRefuse = true;
+    let fakeNow = 1_000_000;
+
+    const hexKey = '09'.repeat(32);
+    const { createHmac, webcrypto } = await import('node:crypto');
+
+    class FlakyWebSocket {
+      static OPEN = 1;
+      readyState = 0;
+      onmessage?: (ev: { data: string }) => void;
+      onclose?: () => void;
+      onerror?: () => void;
+      private readonly clientNonce: string;
+      private readonly serverNonce = '22'.repeat(16);
+      private authed = false;
+
+      constructor(urlStr: string) {
+        wsAttempts++;
+        const match = /\/youtube\/([0-9a-f]{32})\/(chrome|edge)$/.exec(urlStr);
+        this.clientNonce = match?.[1] ?? '';
+        queueMicrotask(() => {
+          if (shouldRefuse) {
+            this.readyState = 3;
+            this.onerror?.();
+            this.onclose?.();
+            return;
+          }
+          this.readyState = 1;
+          const proof = createHmac('sha256', Buffer.from(hexKey, 'hex'))
+            .update(`live-translator/youtube/v1/desktop/${this.clientNonce}/${this.serverNonce}`)
+            .digest('hex');
+          this.onmessage?.({ data: JSON.stringify({ nonce: this.serverNonce, proof }) });
+        });
+      }
+
+      send(data: string) {
+        if (!this.authed && /^[0-9a-f]{64}$/.test(data)) {
+          this.authed = true;
+          queueMicrotask(() => {
+            this.onmessage?.({ data: JSON.stringify({ maxWidth: 1920, maxHeight: 1080, fps: 30 }) });
+          });
+        }
+      }
+
+      close() {
+        this.readyState = 3;
+        this.onclose?.();
+      }
+    }
+
+    const Uint8WithHex = Object.assign(Uint8Array, {
+      fromHex: (hex: string) => new Uint8Array(Buffer.from(hex, 'hex')),
+    });
+    const origToHex = (Uint8Array.prototype as unknown as { toHex?: () => string }).toHex;
+    (Uint8Array.prototype as unknown as { toHex: () => string }).toHex = function () {
+      return Buffer.from(this).toString('hex');
+    };
+
+    try {
+      vm.runInNewContext(bridgeSource, {
+        chrome: {
+          runtime: {
+            id: 'ext-backoff-test',
+            getURL: () => 'local.json',
+            onConnect: { addListener: () => {} },
+            onInstalled: { addListener: () => {} },
+            onStartup: { addListener: () => {} },
+          },
+          alarms: {
+            create: () => { alarmCreated++; },
+            clear: async () => { alarmCleared++; return true; },
+            onAlarm: { addListener: (cb: typeof onAlarm) => { onAlarm = cb; } },
+          },
+          action: {
+            onClicked: { addListener: (cb: typeof onClicked) => { onClicked = cb; } },
+            setBadgeText: async () => {},
+            setTitle: async () => {},
+          },
+          scripting: {
+            executeScript: async () => [{ frameId: 0, result: 1 }],
+          },
+          tabs: {
+            query: async () => [],
+            get: async (id: number) => ({ id, url: 'https://www.youtube.com/watch?v=1' }),
+            sendMessage: async () => ({ ok: true }),
+            onCreated: { addListener: (cb: typeof onTabCreated) => { onTabCreated = cb; } },
+            onRemoved: { addListener: () => {} },
+            onActivated: { addListener: (cb: typeof onTabActivated) => { onTabActivated = cb; } },
+            onUpdated: { addListener: (cb: typeof onTabUpdated) => { onTabUpdated = cb; } },
+          },
+        },
+        fetch: async () => ({ json: async () => ({ key: hexKey }) }),
+        navigator: { userAgent: 'Chrome/159.0.0.0' },
+        crypto: webcrypto,
+        WebSocket: FlakyWebSocket,
+        Date: { now: () => fakeNow },
+        Number,
+        String,
+        Boolean,
+        Uint8Array: Uint8WithHex,
+        TextEncoder,
+        setTimeout,
+        clearTimeout,
+        setInterval,
+        clearInterval,
+      });
+
+      // Attempt #1 happens on startup and fails
+      await vi.waitFor(() => expect(wsAttempts).toBe(1));
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Tab activity while disconnected must NOT trigger any WebSocket attempts
+      fakeNow += 30_000;
+      onTabCreated?.();
+      onTabActivated?.();
+      onTabUpdated?.(1, { status: 'complete' });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(wsAttempts).toBe(1);
+
+      // Alarm before 15s backoff window does nothing; after 15s -> attempt #2
+      fakeNow = 1_010_000;
+      onAlarm?.({ name: 'live-translator-sync' });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(wsAttempts).toBe(1);
+
+      fakeNow = 1_020_000;
+      onAlarm?.({ name: 'live-translator-sync' });
+      await vi.waitFor(() => expect(wsAttempts).toBe(2));
+      await new Promise((r) => setTimeout(r, 10));
+
+      // After 60s -> attempt #3 fails and pauses background polling + clears alarm
+      fakeNow += 65_000;
+      onAlarm?.({ name: 'live-translator-sync' });
+      await vi.waitFor(() => expect(wsAttempts).toBe(3));
+      await vi.waitFor(() => expect(alarmCleared).toBe(1));
+
+      // Further alarms (even hours later) must NOT open new sockets while paused
+      fakeNow += 60 * 60_000;
+      onAlarm?.({ name: 'live-translator-sync' });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(wsAttempts).toBe(3);
+
+      // Clicking the toolbar icon wakes up, re-creates alarm, and connects immediately
+      shouldRefuse = false;
+      const beforeAlarmCreates = alarmCreated;
+      await onClicked?.({ id: 1, url: 'https://www.youtube.com/watch?v=1' });
+      expect(wsAttempts).toBe(4);
+      expect(alarmCreated).toBeGreaterThan(beforeAlarmCreates);
+    } finally {
+      if (origToHex) {
+        (Uint8Array.prototype as unknown as { toHex: () => string }).toHex = origToHex;
+      } else {
+        delete (Uint8Array.prototype as unknown as { toHex?: () => string }).toHex;
+      }
+    }
+  });
 });
