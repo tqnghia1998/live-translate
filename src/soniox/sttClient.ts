@@ -363,16 +363,22 @@ export class SonioxSttClient extends EventEmitter {
   }
 
   private handleServerMessage(msg: SonioxSttResponseMessage): void {
-    if (msg.error_message || msg.error_code) {
+    if (msg.error_message || msg.error_code || msg.error_type) {
       // Recoverable 408 request_timeout (e.g. after laptop sleep or network stall):
       // reconnect silently instead of flashing a scary error toast.
       if (msg.error_code === 408 || msg.error_type === 'request_timeout') {
         this.emit('idleTimeout', msg.error_message || 'Request timeout.');
-        this.closeForReconnect();
+        this.closeForReconnect('Idle timeout reconnect');
         return;
       }
       const errText = msg.error_message || msg.error_type || `STT error ${msg.error_code ?? ''}`;
-      this.emit('error', new Error(`Soniox STT error: ${errText}`));
+      const terminalCode = msg.error_code === 401 || msg.error_code === 402 || msg.error_code === 403;
+      const terminal = terminalCode || /\b(?:401|402|403)\b|unauthori[sz]ed|invalid api key|credits exhausted/i.test(errText);
+      const ws = this.ws;
+      this.emit('error', new Error(`Soniox STT error${terminalCode ? ` (${msg.error_code})` : ''}: ${errText}`));
+      if (!terminal && this.ws === ws) {
+        this.closeForReconnect('Protocol error reconnect');
+      }
       return;
     }
 
@@ -672,10 +678,10 @@ export class SonioxSttClient extends EventEmitter {
   }
 
   /**
-   * Close the socket for a recoverable server timeout (e.g. 408) while keeping `this.ws`
+   * Close the socket for a recoverable server error while keeping `this.ws`
    * intact until the 'close' listener fires so pipeline reconnect logic runs reliably.
    */
-  private closeForReconnect(): void {
+  private closeForReconnect(reason: string): void {
     this.stopKeepalive();
     this.ready = false;
     this.lastKnownSpeaker = undefined;
@@ -683,7 +689,7 @@ export class SonioxSttClient extends EventEmitter {
     if (ws) {
       try {
         if (ws.readyState === 0 || ws.readyState === WS_OPEN) {
-          ws.close(1000, 'Idle timeout reconnect');
+          ws.close(1000, reason);
         }
       } catch {
         // Ignore

@@ -97,6 +97,11 @@ function sanitizeError(err: unknown, secret: string): Error {
   return clean;
 }
 
+function isRetryableSessionError({ code, status }: NonNullable<GeminiServerMessage['error']>): boolean {
+  if (code !== undefined) return code === 408 || code === 429 || (code >= 500 && code < 600);
+  return /^(?:DEADLINE_EXCEEDED|RESOURCE_EXHAUSTED|INTERNAL|UNAVAILABLE)$/.test(status ?? '');
+}
+
 function rawDataToUtf8(raw: WebSocket.RawData): string {
   if (typeof raw === 'string') return raw;
   if (Buffer.isBuffer(raw)) return raw.toString('utf8');
@@ -334,7 +339,7 @@ export class GeminiLivePipeline extends EventEmitter implements TranslationPipel
     }
   }
 
-  private async reconnectNow(): Promise<void> {
+  private async reconnectNow(retryOnFailure = false): Promise<void> {
     const epoch = ++this.lifecycleEpoch;
     this.cancelPendingConnect?.('Gemini Live reconnecting.');
     this.cancelPendingConnect = null;
@@ -348,7 +353,17 @@ export class GeminiLivePipeline extends EventEmitter implements TranslationPipel
     const prev = this.ws;
     this.ws = null;
     safeCloseSocket(prev);
-    const telemetry = await this.openSocket(epoch);
+    let telemetry: HandshakeTelemetry;
+    try {
+      telemetry = await this.openSocket(epoch);
+    } catch (err) {
+      if (!retryOnFailure) throw err;
+      if (this.started && epoch === this.lifecycleEpoch) {
+        this.emit('error', sanitizeError(err, this.config.geminiApiKey || ''));
+        if (epoch === this.lifecycleEpoch) this.scheduleReconnect();
+      }
+      return;
+    }
     if (this.started && epoch === this.lifecycleEpoch) {
       this.lastTelemetry = telemetry;
       this.emitStatus('connected');
@@ -515,8 +530,16 @@ export class GeminiLivePipeline extends EventEmitter implements TranslationPipel
           );
           if (!settled) {
             fail(err);
-          } else {
-            this.emit('error', err);
+          return;
+        }
+        this.emit('error', err);
+        if (this.ws === ws && this.started && epoch === this.lifecycleEpoch && isRetryableSessionError(msg.error)) {
+          this.ws = null;
+          this.ready = false;
+          this.stopKeepalive();
+          this.resetTurnState();
+          safeCloseSocket(ws);
+          this.scheduleReconnect();
           }
           return;
         }
@@ -564,12 +587,7 @@ export class GeminiLivePipeline extends EventEmitter implements TranslationPipel
         if (msg.goAway) {
           if (this.started && epoch === this.lifecycleEpoch && !this.goAwayPending) {
             this.goAwayPending = true;
-            void this.reconnectNow().catch((err) => {
-              if (this.started && epoch === this.lifecycleEpoch) {
-                this.emit('error', sanitizeError(err, apiKey));
-                this.scheduleReconnect();
-              }
-            });
+            void this.reconnectNow(true);
           }
           return;
         }

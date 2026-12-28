@@ -10,6 +10,11 @@ import type {
 import { parseMessage, PERSONAL_PATH, type ServerCredentials } from './protocol';
 import { openStream, sendStream } from './socket';
 
+const SETUP_DEADLINE_MS = 15_000;
+const HEARTBEAT_DEADLINE_MS = 4_500;
+// Allow two 15 s provider handshakes plus reconnect backoff.
+const PROVIDER_RECOVERY_DEADLINE_MS = 45_000;
+
 export class RemoteTranslationPipeline extends EventEmitter implements TranslationPipelineLike {
   private ws?: WebSocket;
   private pending?: Promise<void>;
@@ -66,8 +71,12 @@ export class RemoteTranslationPipeline extends EventEmitter implements Translati
     this.pending = pending;
     const renew = () => {
       clearTimeout(watchdog);
-      watchdog = setTimeout(() => ws.terminate(), authenticated ? 4500 : 15000);
+      watchdog = setTimeout(() => ws.terminate(), authenticated ? HEARTBEAT_DEADLINE_MS : SETUP_DEADLINE_MS);
     };
+    const armReadinessDeadline = (delay: number) => setTimeout(() => {
+      if (this.ws === ws && !this.ready) ws.terminate();
+    }, delay);
+    let readiness = armReadinessDeadline(SETUP_DEADLINE_MS);
     renew();
     ws.on('ping', renew);
     ws.on('message', (raw, binary) => {
@@ -83,6 +92,7 @@ export class RemoteTranslationPipeline extends EventEmitter implements Translati
           this.activeTtsProvider = msg.ttsProvider;
         }
         if (msg.status === 'ready') {
+          clearTimeout(readiness);
           authenticated = this.ready = true;
           this.pending = undefined;
           renew();
@@ -97,8 +107,12 @@ export class RemoteTranslationPipeline extends EventEmitter implements Translati
           if (wasReady) this.emit('error', new Error('Server translation is unavailable.'));
           return;
         }
-        if (this.ready) this.emit('interrupted');
+        const wasReady = this.ready;
         this.ready = false;
+        if (wasReady) {
+          readiness = armReadinessDeadline(PROVIDER_RECOVERY_DEADLINE_MS);
+          this.emit('interrupted');
+        }
         this.status(authenticated ? 'reconnecting' : 'connecting');
       } else if (msg?.type === 'language') {
         if (isSupportedLanguage(msg.language)) {
@@ -139,15 +153,9 @@ export class RemoteTranslationPipeline extends EventEmitter implements Translati
         this.emit('sameLangWindow', { startWallMs: msg.startWallMs, endWallMs: msg.endWallMs });
       }
     });
-    // Ping health alone is not sufficient during a provider outage.
-    const readiness = setInterval(() => {
-      if (this.ws === ws && !this.ready && Date.now() - lastReady > 15000) ws.terminate();
-      if (this.ready) lastReady = Date.now();
-    }, 1000);
-    let lastReady = Date.now();
     ws.once('close', (code, reason) => {
       clearTimeout(watchdog);
-      clearInterval(readiness);
+      clearTimeout(readiness);
       const err = new Error(code === 1008 ? 'Server access token was rejected.' :
         code === 1013 ? 'Translation server is at capacity.' :
         code === 1000 && reason.length ? reason.toString() : 'Translation server disconnected.');

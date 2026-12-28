@@ -435,21 +435,29 @@ export class SonioxTtsClient extends EventEmitter {
   }
 
   private handleServerMessage(msg: SonioxTtsResponseMessage): void {
-    if (msg.error_message || msg.error_code) {
-      if (msg.error_code === 408 || msg.error_type === 'request_timeout') {
-        this.emit('idleTimeout', msg.error_message || 'TTS request timeout.');
-        // Keep listeners attached so ws 'close' fires and triggers silent pipeline reconnect!
-        this.closeForReconnect();
-        return;
-      }
-      // If a specific stream errored, mark it ended so subsequent clauses aren't blocked
-      if (msg.stream_id && this.activeStreams.has(msg.stream_id)) {
-        const s = this.activeStreams.get(msg.stream_id)!;
-        s.ended = true;
+    if (msg.error_message || msg.error_code || msg.error_type) {
+      const ws = this.ws;
+      const timedOut = msg.error_code === 408 || msg.error_type === 'request_timeout';
+      // A stream ID scopes the failure to that clause, even if it already expired locally.
+      const stream = msg.stream_id ? this.activeStreams.get(msg.stream_id) : undefined;
+      if (stream) {
+        stream.ended = true;
         this.flushOrderedStreams();
       }
+      if (timedOut) {
+        if (!msg.stream_id) {
+          this.emit('idleTimeout', msg.error_message || 'TTS request timeout.');
+          if (this.ws === ws) this.closeForReconnect('Idle timeout reconnect');
+        }
+        return;
+      }
       const errText = msg.error_message || msg.error_type || `TTS error ${msg.error_code ?? ''}`;
-      this.emit('error', new Error(`Soniox TTS error: ${errText}`));
+      const terminalCode = msg.error_code === 401 || msg.error_code === 402 || msg.error_code === 403;
+      const terminal = terminalCode || /\b(?:401|402|403)\b|unauthori[sz]ed|invalid api key|credits exhausted/i.test(errText);
+      this.emit('error', new Error(`Soniox TTS error${terminalCode ? ` (${msg.error_code})` : ''}: ${errText}`));
+      if (!msg.stream_id && !terminal && this.ws === ws) {
+        this.closeForReconnect('Protocol error reconnect');
+      }
       return;
     }
 
@@ -575,17 +583,19 @@ export class SonioxTtsClient extends EventEmitter {
     this.streamOrder = [];
   }
 
-  private closeForReconnect(): void {
+  private closeForReconnect(reason: string): void {
     this.stopKeepalive();
     this.ready = false;
     this.clearActiveStreams();
-    const ws = this.ws;
+    const ws = this.ws as (WebSocketLike & { terminate?: () => void }) | null;
     if (!ws) return;
     try {
-      ws.close(1000, 'Idle timeout reconnect');
+      // Keep the close listener attached, but don't wait for the peer's close frame.
+      if (ws.terminate) ws.terminate();
+      else ws.close(1000, reason);
     } catch {
       this.ws = null;
-      this.emit('close', { code: 1006, reason: 'Idle timeout reconnect', manual: false });
+      this.emit('close', { code: 1006, reason, manual: false });
     }
   }
 

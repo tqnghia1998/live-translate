@@ -54,6 +54,9 @@ export type StartTranslation = (
 
 export type SonioxTranslationOptions = Pick<SonioxPipelineOptions, 'wsFactory' | 'ttsClientFactory'>;
 
+const TERMINAL_PROVIDER_ERROR =
+  /\b(?:401|402|403)\b|unauthori[sz]ed|invalid api key|credits exhausted|Gemini Live authentication failed/i;
+
 export function sonioxTranslation(
   configOrKey: SonioxEndpointConfig | string,
   pipelineOptions?: SonioxTranslationOptions,
@@ -124,11 +127,11 @@ export function sonioxTranslation(
           socket.terminate();
         }
       };
-      const recover = (err?: unknown) => {
+      const recover = (err: unknown) => {
         if (pipeline !== client) return;
         dispose?.();
-        status(err ? 'unavailable' : 'connecting');
-        if (/\b(?:401|402|403)\b|unauthori[sz]ed|invalid api key|credits exhausted/i.test(String(err))) {
+        status('unavailable');
+        if (TERMINAL_PROVIDER_ERROR.test(String(err))) {
           stopped = true;
           return;
         }
@@ -139,11 +142,17 @@ export function sonioxTranslation(
         if (pipeline !== client) return;
         if (event.state === 'connected' && event.sttConnected && event.ttsConnected) {
           status('ready', { ttsProvider: client.getActiveTtsProvider() });
+        } else if (event.state === 'reconnecting') {
+          status('connecting');
+        } else if (event.state === 'error') {
+          recover(event.message);
         }
-        // Let the existing pipeline finish scheduling before cancelling its reconnect.
-        if (event.state === 'reconnecting') queueMicrotask(() => recover());
       });
-      client.on('error', recover);
+      client.on('error', (err) => {
+        // A transport error can precede close and reconnect by another event-loop turn.
+        // Only known terminal errors should override the pipeline's lifecycle.
+        if (TERMINAL_PROVIDER_ERROR.test(String(err))) recover(err);
+      });
       client.on('audio', (event: TranslatedAudioEvent) => {
         if (pipeline !== client || !client.isWarmed()) return;
         delayMs = 1000;

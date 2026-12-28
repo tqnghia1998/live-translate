@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
-import { resolveGeminiWsUrl } from '../src/config/constants';
+import { GEMINI_CONFIG, resolveGeminiWsUrl } from '../src/config/constants';
 import { GeminiLivePipeline } from '../src/gemini/geminiLivePipeline';
 import type { WebSocketLike } from '../src/soniox/sttClient';
 import type { TranscriptEvent, TranslatedAudioEvent } from '../src/soniox/types';
@@ -163,6 +163,70 @@ describe('GeminiLivePipeline', () => {
     await expect(pipeline.start()).rejects.not.toThrow(secret);
     expect(pipeline.isWarmed()).toBe(false);
   });
+
+  it.each(['retry', 'stop', 'supersede'] as const)(
+    'handles a failed GoAway replacement when the next action is %s',
+    async (action) => {
+      vi.useFakeTimers();
+      const sockets: FakeGeminiSocket[] = [];
+      const pipeline = new GeminiLivePipeline({
+        apiKey: '',
+        geminiApiKey: 'gem-test-key',
+        targetLanguage: 'en',
+        wsFactory: () => {
+          const ws = new FakeGeminiSocket();
+          sockets.push(ws);
+          return ws;
+        },
+      });
+      const onError = vi.fn();
+      const onStatus = vi.fn();
+      pipeline.on('error', onError);
+      pipeline.on('status', onStatus);
+
+      const completeSetup = (ws: FakeGeminiSocket) => {
+        ws.emit('open');
+        ws.emit('message', JSON.stringify({ setupComplete: {} }));
+      };
+
+      try {
+        const start = pipeline.start();
+        completeSetup(sockets[0]);
+        await start;
+        sockets[0].emit('message', JSON.stringify({ goAway: { timeLeft: '30s' } }));
+        expect(sockets).toHaveLength(2);
+        sockets[1].emit('open');
+        sockets[1].close(1011, 'Replacement handshake failed');
+
+        if (action === 'stop') {
+          pipeline.stop();
+        } else if (action === 'supersede') {
+          const switchLanguage = pipeline.setTargetLanguage('vi');
+          completeSetup(sockets[2]);
+          await switchLanguage;
+        }
+
+        await vi.advanceTimersByTimeAsync(GEMINI_CONFIG.RECONNECT_BASE_MS);
+        expect(sockets).toHaveLength(action === 'stop' ? 2 : 3);
+        if (action === 'retry') {
+          expect(onError).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ message: expect.stringContaining('Replacement handshake failed') })
+          );
+          expect(onStatus).toHaveBeenLastCalledWith(expect.objectContaining({ state: 'reconnecting' }));
+          completeSetup(sockets[2]);
+          await vi.advanceTimersByTimeAsync(0);
+          expect(onStatus).toHaveBeenLastCalledWith(expect.objectContaining({ state: 'connected' }));
+        } else {
+          expect(onError).not.toHaveBeenCalled();
+          expect(onStatus).not.toHaveBeenCalledWith(expect.objectContaining({ state: 'reconnecting' }));
+        }
+        expect(pipeline.isWarmed()).toBe(action !== 'stop');
+      } finally {
+        pipeline.stop();
+        vi.useRealTimers();
+      }
+    }
+  );
 
   it('persists resumable handles across goAway/drops, clears stale handles on rejection, and resets on language/app switch', async () => {
     vi.useFakeTimers();

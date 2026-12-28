@@ -80,9 +80,18 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
 
   private sttClient: SonioxSttClient | null = null;
   private ttsClient: TtsClientLike | null = null;
+  private pendingTtsClient: TtsClientLike | null = null;
+  private readonly exhaustedTtsClients = new WeakMap<TtsClientLike, 'cartesia' | 'elevenlabs'>();
+  private ttsSettingsSwapSeq: number | null = null;
   private started = false;
   private lastTelemetry: HandshakeTelemetry | null = null;
   private pendingConnect: Promise<HandshakeTelemetry> | null = null;
+  private startupSettingsSwap: {
+    sttChanged: boolean;
+    ttsChanged: boolean;
+    sonioxKeyChanged: boolean;
+    done: Promise<void>;
+  } | null = null;
   private lifecycleEpoch = 0;
   private sttSeq = 0;
   private ttsSeq = 0;
@@ -239,19 +248,63 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     if (patch.ttsSpeed !== undefined) {
       this.runtimeSpeedOverride = null;
       this.ttsClient?.setSpeed?.(patch.ttsSpeed);
+      this.pendingTtsClient?.setSpeed?.(patch.ttsSpeed);
     }
 
     if (this.started) {
-      if (sonioxKeyChanged) {
-        await this.hotSwapBothClients();
-      } else {
-        if (multiSpeakerChanged || translationTermsChanged) {
-          await this.hotSwapSttClient();
+      const sttChanged = multiSpeakerChanged || translationTermsChanged;
+      if (!sonioxKeyChanged && !sttChanged && !ttsChanged) return;
+
+      if (this.pendingConnect) {
+        // Startup owns both handshakes. Merge reconnect needs while it is still pending.
+        if (this.startupSettingsSwap) {
+          this.startupSettingsSwap.sttChanged ||= sttChanged;
+          this.startupSettingsSwap.ttsChanged ||= ttsChanged;
+          this.startupSettingsSwap.sonioxKeyChanged ||= sonioxKeyChanged;
+          return this.startupSettingsSwap.done;
         }
-        if (ttsChanged) {
-          await this.hotSwapTtsClient();
-        }
+        const epoch = this.lifecycleEpoch;
+        const swap = {
+          sttChanged,
+          ttsChanged,
+          sonioxKeyChanged,
+          done: this.pendingConnect.then(async () => {
+            if (epoch !== this.lifecycleEpoch || !this.started) return;
+            this.startupSettingsSwap = null;
+            await this.applyConnectionSettings(swap.sonioxKeyChanged, swap.sttChanged, swap.ttsChanged);
+          }, () => {
+            // The settings are saved; the next Start will use them after a failed startup.
+          }),
+        };
+        this.startupSettingsSwap = swap;
+        return swap.done;
       }
+      await this.applyConnectionSettings(sonioxKeyChanged, sttChanged, ttsChanged);
+    }
+  }
+
+  private async applyConnectionSettings(
+    sonioxKeyChanged: boolean,
+    sttChanged: boolean,
+    ttsChanged: boolean,
+  ): Promise<void> {
+    if (sonioxKeyChanged) {
+      await this.hotSwapBothClients();
+      return;
+    }
+    // Claim TTS before awaiting STT so quota events are retained throughout the save.
+    const epoch = this.lifecycleEpoch;
+    const ttsSeq = ttsChanged ? this.beginTtsSettingsSwap() : null;
+    if (sttChanged) {
+      try {
+        await this.hotSwapSttClient();
+      } catch (err) {
+        if (ttsSeq !== null) this.recoverFailedTtsSettingsSwap(epoch, ttsSeq);
+        throw err;
+      }
+    }
+    if (ttsSeq !== null && this.isCurrentTtsAttempt(epoch, ttsSeq)) {
+      await this.hotSwapTtsClient(epoch, ttsSeq);
     }
   }
 
@@ -278,6 +331,7 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     const effective =
       this.runtimeSpeedOverride ?? this.config.ttsSpeed ?? SONIOX_CONFIG.DEFAULT_TTS_SPEED;
     this.ttsClient?.setSpeed?.(effective);
+    this.pendingTtsClient?.setSpeed?.(effective);
   }
 
   async prewarm(): Promise<HandshakeTelemetry> {
@@ -400,6 +454,7 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     this.ttsSeq++;
     this.started = false;
     this.pendingConnect = null;
+    this.startupSettingsSwap = null;
     this.pendingSpeechOnsetMs = null;
     this.latestFinalSourceWallMs = null;
     this.awaitingNewUtterance = true;
@@ -419,6 +474,7 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
       this.sttClient = null;
     }
     this.teardownTtsClient();
+    this.ttsReconnectAttempts = 0;
     this.emitStatus('disconnected');
   }
 
@@ -478,11 +534,16 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
       prevStt.close();
     }
 
-    if (!this.ttsClient?.isReady()) {
+    if (
+      !this.ttsClient?.isReady() &&
+      this.ttsSettingsSwapSeq !== this.ttsSeq &&
+      !this.pendingTtsClient &&
+      !this.ttsReconnectTimer
+    ) {
       await this.openTtsClient(epoch);
     }
     if (this.started && epoch === this.lifecycleEpoch) {
-      this.emitStatus('connected');
+      this.emitStatus(this.ttsClient?.isReady() ? 'connected' : 'reconnecting');
     }
   }
 
@@ -555,59 +616,96 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     });
   }
 
-  private async connectTtsWithFallback(): Promise<{
-    client: TtsClientLike;
-    handshakeMs: number;
-  }> {
-    let client = this.createTtsClient();
+  private isCurrentTtsAttempt(epoch: number, seq: number): boolean {
+    return this.started && epoch === this.lifecycleEpoch && seq === this.ttsSeq;
+  }
+
+  private cancelPendingTtsConnect(): void {
+    const client = this.pendingTtsClient;
+    this.pendingTtsClient = null;
+    client?.close();
+  }
+
+  private async connectTts(): Promise<{ client: TtsClientLike; handshakeMs: number; provider: TtsProvider }> {
+    this.cancelPendingTtsConnect();
+    const provider = this.getActiveTtsProvider();
+    const client = this.createTtsClient();
+    this.pendingTtsClient = client;
     try {
-      const res = await client.connect();
-      return { client, handshakeMs: res.handshakeMs };
+      const { handshakeMs } = await client.connect();
+      return { client, handshakeMs, provider };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (
-        this.getActiveTtsProvider() === 'cartesia' &&
-        /\b402\b/.test(msg) &&
-        (this.config.apiKey || '').trim()
-      ) {
-        client.removeAllListeners();
-        client.close();
-        this.config = { ...this.config, ttsProvider: 'soniox' };
-        this.emit(
-          'fallback',
-          'Cartesia credits exhausted (HTTP 402) — switched automatically to Soniox TTS (tts-rt-v2).'
-        );
-        client = this.createTtsClient();
-        try {
-          const res = await client.connect();
-          return { client, handshakeMs: res.handshakeMs };
-        } catch (fallbackErr) {
-          client.removeAllListeners();
-          client.close();
-          throw fallbackErr;
-        }
-      }
-      client.removeAllListeners();
-      client.close();
+      if (this.pendingTtsClient === client) client.close();
       throw err;
+    } finally {
+      if (this.pendingTtsClient === client) this.pendingTtsClient = null;
     }
   }
 
-  private async hotSwapTtsClient(): Promise<void> {
-    const epoch = this.lifecycleEpoch;
+  private async connectTtsWithFallback(epoch: number, seq: number): Promise<{
+    client: TtsClientLike;
+    handshakeMs: number;
+    provider: TtsProvider;
+  }> {
+    while (true) {
+      const provider = this.getActiveTtsProvider();
+      const cartesiaKey = (this.config.cartesiaApiKey || '').trim();
+      try {
+        return await this.connectTts();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!this.isCurrentTtsAttempt(epoch, seq) || provider !== 'cartesia' || !/\b402\b/.test(msg)) {
+          throw err;
+        }
+        if (
+          this.getActiveTtsProvider() !== provider ||
+          (this.config.cartesiaApiKey || '').trim() !== cartesiaKey
+        ) {
+          // Startup keeps ownership of the handshake. Consume only the queued TTS change
+          // here; STT changes and any saves during the retry still apply after startup.
+          const swap = this.startupSettingsSwap;
+          if (!swap?.ttsChanged) throw err;
+          swap.ttsChanged = false;
+          continue;
+        }
+        if ((this.config.apiKey || '').trim()) {
+          this.config = { ...this.config, ttsProvider: 'soniox' };
+          this.emit(
+            'fallback',
+            'Cartesia credits exhausted (HTTP 402) — switched automatically to Soniox TTS (tts-rt-v2).'
+          );
+          if (this.isCurrentTtsAttempt(epoch, seq)) {
+            return this.connectTts();
+          }
+        }
+        throw err;
+      }
+    }
+  }
+
+  private beginTtsSettingsSwap(): number {
     const seq = ++this.ttsSeq;
+    this.ttsSettingsSwapSeq = seq;
     this.clearTtsReconnectTimer();
+    this.cancelPendingTtsConnect();
+    return seq;
+  }
 
-    const { client: nextTts } = await this.connectTtsWithFallback();
+  private async hotSwapTtsClient(epoch: number, seq: number): Promise<void> {
+    const { client: nextTts, provider } = await this.connectTtsWithFallback(epoch, seq).catch((err) => {
+      this.recoverFailedTtsSettingsSwap(epoch, seq);
+      throw err;
+    });
 
-    if (!this.started || epoch !== this.lifecycleEpoch || seq !== this.ttsSeq) {
+    if (this.ttsSettingsSwapSeq === seq) this.ttsSettingsSwapSeq = null;
+    if (!this.isCurrentTtsAttempt(epoch, seq)) {
       nextTts.removeAllListeners();
       nextTts.close();
       return;
     }
 
     const prevTts = this.ttsClient;
-    this.attachTtsEvents(nextTts);
+    this.attachTtsEvents(nextTts, provider);
     this.ttsClient = nextTts;
     this.ttsReconnectAttempts = 0;
 
@@ -621,9 +719,8 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
   private async hotSwapBothClients(): Promise<void> {
     const epoch = this.lifecycleEpoch;
     const sttSeq = ++this.sttSeq;
-    const ttsSeq = ++this.ttsSeq;
+    const ttsSeq = this.beginTtsSettingsSwap();
     this.clearSttReconnectTimer();
-    this.clearTtsReconnectTimer();
 
     const nextStt = new SonioxSttClient({
       apiKey: this.config.apiKey,
@@ -638,7 +735,7 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
 
     const [sttSettled, ttsSettled] = await Promise.allSettled([
       nextStt.connect(),
-      this.connectTtsWithFallback(),
+      this.connectTtsWithFallback(epoch, ttsSeq),
     ]);
 
     if (sttSettled.status === 'rejected' || ttsSettled.status === 'rejected') {
@@ -648,6 +745,7 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
         ttsSettled.value.client.removeAllListeners();
         ttsSettled.value.client.close();
       }
+      this.recoverFailedTtsSettingsSwap(epoch, ttsSeq);
       throw sttSettled.status === 'rejected' ? sttSettled.reason : (ttsSettled as PromiseRejectedResult).reason;
     }
 
@@ -662,8 +760,10 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
       nextStt.close();
       nextTts.removeAllListeners();
       nextTts.close();
+      this.recoverFailedTtsSettingsSwap(epoch, ttsSeq);
       return;
     }
+    this.ttsSettingsSwapSeq = null;
 
     const prevStt = this.sttClient;
     const prevTts = this.ttsClient;
@@ -671,7 +771,7 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     this.resetSttClockState();
     this.rollingOriginalContext = '';
     this.attachSttEvents(nextStt);
-    this.attachTtsEvents(nextTts);
+    this.attachTtsEvents(nextTts, ttsSettled.value.provider);
     this.sttClient = nextStt;
     this.ttsClient = nextTts;
     this.sttReconnectAttempts = 0;
@@ -697,12 +797,45 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
 
   private teardownTtsClient(): void {
     this.clearTtsReconnectTimer();
-    this.ttsReconnectAttempts = 0;
+    this.cancelPendingTtsConnect();
     if (this.ttsClient) {
       this.ttsClient.removeAllListeners();
       this.ttsClient.stopSpeaking();
       this.ttsClient.close();
       this.ttsClient = null;
+    }
+  }
+
+  private recoverFailedTtsSettingsSwap(epoch: number, seq: number): void {
+    if (this.ttsSettingsSwapSeq === seq) this.ttsSettingsSwapSeq = null;
+    if (!this.isCurrentTtsAttempt(epoch, seq)) return;
+    const exhaustedProvider = this.ttsClient && this.exhaustedTtsClients.get(this.ttsClient);
+    if (exhaustedProvider) {
+      if (exhaustedProvider === this.getActiveTtsProvider() && (this.config.apiKey || '').trim()) {
+        this.fallBackFromExhaustedTts(exhaustedProvider);
+        return;
+      }
+      // A newer provider choice wins, but the exhausted client cannot serve as its backup.
+      this.teardownTtsClient();
+    }
+    if (!this.ttsClient?.isReady()) this.scheduleTtsReconnect();
+  }
+
+  private fallBackFromExhaustedTts(provider: 'cartesia' | 'elevenlabs'): void {
+    const epoch = this.lifecycleEpoch;
+    const seq = this.ttsSeq;
+    const label = provider === 'elevenlabs' ? 'ElevenLabs' : 'Cartesia';
+    this.config = { ...this.config, ttsProvider: 'soniox' };
+    // A credit-exhausted client can still report ready, but cannot synthesize.
+    this.teardownTtsClient();
+    this.ttsReconnectAttempts = 0;
+    this.emit(
+      'fallback',
+      `${label} credits exhausted — switched automatically to Soniox TTS (tts-rt-v2).`
+    );
+    if (this.isCurrentTtsAttempt(epoch, seq)) {
+      this.reconnectTts(epoch);
+      this.emitStatus('reconnecting', 'Connecting to Soniox TTS...');
     }
   }
 
@@ -791,18 +924,17 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     return res;
   }
 
-  private async openTtsClient(epoch: number): Promise<{ handshakeMs: number }> {
-    const seq = ++this.ttsSeq;
+  private async openTtsClient(epoch: number, seq = ++this.ttsSeq): Promise<{ handshakeMs: number }> {
     this.teardownTtsClient();
-    const { client, handshakeMs } = await this.connectTtsWithFallback();
+    const { client, handshakeMs, provider } = await this.connectTtsWithFallback(epoch, seq);
 
-    if (!this.started || epoch !== this.lifecycleEpoch || seq !== this.ttsSeq) {
+    if (!this.isCurrentTtsAttempt(epoch, seq)) {
       client.removeAllListeners();
       client.stopSpeaking();
       client.close();
       return { handshakeMs };
     }
-    this.attachTtsEvents(client);
+    this.attachTtsEvents(client, provider);
     this.ttsClient = client;
     this.ttsReconnectAttempts = 0;
     return { handshakeMs };
@@ -962,7 +1094,7 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     });
   }
 
-  private attachTtsEvents(client: TtsClientLike): void {
+  private attachTtsEvents(client: TtsClientLike, provider: TtsProvider): void {
     client.on('audio', (evt: TranslatedAudioEvent) => {
       const now = Date.now();
       let latencyMs: number | undefined;
@@ -981,17 +1113,17 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
 
     client.on('creditsExhausted', () => {
       if (this.ttsClient !== client || !this.started) return;
-      const activeProvider = this.getActiveTtsProvider();
-      if ((activeProvider === 'cartesia' || activeProvider === 'elevenlabs') && (this.config.apiKey || '').trim()) {
-        const label = activeProvider === 'elevenlabs' ? 'ElevenLabs' : 'Cartesia';
-        this.config = { ...this.config, ttsProvider: 'soniox' };
-        this.emit(
-          'fallback',
-          `${label} credits exhausted — switched automatically to Soniox TTS (tts-rt-v2).`
-        );
-        void this.hotSwapTtsClient().catch((err) => {
-          this.emit('error', err instanceof Error ? err : new Error(String(err)));
-        });
+      if (provider !== 'cartesia' && provider !== 'elevenlabs') return;
+      if (this.ttsSettingsSwapSeq === this.ttsSeq) {
+        this.exhaustedTtsClients.set(client, provider);
+        return;
+      }
+      if (
+        provider === this.getActiveTtsProvider() &&
+        !this.pendingTtsClient &&
+        (this.config.apiKey || '').trim()
+      ) {
+        this.fallBackFromExhaustedTts(provider);
       }
     });
 
@@ -1057,8 +1189,9 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
   }
 
   private scheduleTtsReconnect(): void {
-    if (!this.started) return;
+    if (!this.started || this.ttsSettingsSwapSeq === this.ttsSeq) return;
     const epoch = this.lifecycleEpoch;
+    const seq = this.ttsSeq;
     this.clearTtsReconnectTimer();
     this.ttsReconnectAttempts += 1;
     const delay = Math.min(
@@ -1068,21 +1201,23 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     const activeTts = this.getActiveTtsProvider();
     const ttsLabel =
       activeTts === 'elevenlabs' ? 'ElevenLabs TTS' : activeTts === 'cartesia' ? 'Cartesia TTS' : 'Soniox TTS';
-    this.emitStatus('reconnecting', `Reconnecting ${ttsLabel} in ${Math.round(delay / 1000)}s...`);
-
     this.ttsReconnectTimer = setTimeout(() => {
-      if (!this.started || epoch !== this.lifecycleEpoch) return;
-      this.openTtsClient(epoch)
-        .then(() => {
-          if (!this.started || epoch !== this.lifecycleEpoch) return;
-          this.emitStatus(this.sttClient?.isReady() ? 'connected' : 'reconnecting');
-        })
-        .catch((err) => {
-          if (!this.started || epoch !== this.lifecycleEpoch) return;
-          this.emit('error', err instanceof Error ? err : new Error(String(err)));
-          this.scheduleTtsReconnect();
-        });
+      if (this.isCurrentTtsAttempt(epoch, seq)) this.reconnectTts(epoch);
     }, delay);
+    this.emitStatus('reconnecting', `Reconnecting ${ttsLabel} in ${Math.round(delay / 1000)}s...`);
+  }
+
+  private reconnectTts(epoch: number): void {
+    const seq = ++this.ttsSeq;
+    this.openTtsClient(epoch, seq)
+      .then(() => {
+        if (!this.isCurrentTtsAttempt(epoch, seq)) return;
+        this.emitStatus(this.sttClient?.isReady() ? 'connected' : 'reconnecting');
+      }, (err) => {
+        if (!this.isCurrentTtsAttempt(epoch, seq)) return;
+        this.emit('error', err instanceof Error ? err : new Error(String(err)));
+        if (this.isCurrentTtsAttempt(epoch, seq)) this.scheduleTtsReconnect();
+      });
   }
 
   private clearSttReconnectTimer(): void {
