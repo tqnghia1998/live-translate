@@ -632,22 +632,30 @@ export class SpeakerVoiceAssigner {
       return profile.activeSlot;
     }
 
-    let gender: SpeakerGender;
-    let medianPitchHz: number | undefined;
-    let pitchConfirmed = false;
     const pitchHz = computeProfilePitchHz(profile);
     if (pitchHz !== null) {
-      medianPitchHz = Math.round(pitchHz);
-      gender = pitchHz < MALE_FEMALE_SPLIT_HZ ? 'male' : 'female';
-      pitchConfirmed = true;
-    } else {
-      // Provisional fallback when first utterance was unvoiced/too short; upgrades once real F0 arrives
-      gender = this.totalAssigned % 2 === 0 ? 'female' : 'male';
+      const slot = this.getOrCreateGenderSlot(
+        profile,
+        speakerId,
+        pitchHz < MALE_FEMALE_SPLIT_HZ ? 'male' : 'female',
+        Math.round(pitchHz),
+        true
+      );
+      profile.activeSlot = slot;
+      return slot;
     }
 
-    const slot = this.getOrCreateGenderSlot(profile, speakerId, gender, medianPitchHz, pitchConfirmed);
-    profile.activeSlot = slot;
-    return slot;
+    // Provisional fallback when first utterance was unvoiced/too short:
+    // do NOT store in `slotByGender` or increment pool counters until real F0 confirms gender.
+    const provisional: SpeakerVoiceSlot = {
+      speakerId,
+      gender: this.totalAssigned % 2 === 0 ? 'female' : 'male',
+      index: 0,
+      medianPitchHz: undefined,
+      pitchConfirmed: false,
+    };
+    profile.activeSlot = provisional;
+    return provisional;
   }
 
   /**

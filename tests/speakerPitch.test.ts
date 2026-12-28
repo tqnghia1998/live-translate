@@ -170,6 +170,34 @@ describe('SpeakerPitch & SpeakerVoiceAssigner (Bandpass YIN F0 + VTL Formant Gen
     expect(confirmed).toMatchObject({ speakerId: '1', gender: 'male', index: 0, pitchConfirmed: true });
   });
 
+  it('does not burn gender voice pool indices on unconfirmed provisional slots', () => {
+    const assigner = new SpeakerVoiceAssigner(true);
+
+    // Mirror the On_OX2oZgZE sequence:
+    // spk1 provisional F -> confirmed F (199 Hz) => F#0
+    expect(assigner.resolveSlot('1')).toMatchObject({ gender: 'female', index: 0, pitchConfirmed: false });
+    assigner.pushAudioFrame(makeVoicedPcm16k(199, 600));
+    assigner.observeSpeakerSegment('1', 0, 600);
+    expect(assigner.resolveSlot('1')).toMatchObject({ gender: 'female', index: 0, pitchConfirmed: true });
+
+    // spk2 provisional M -> confirmed F (210 Hz) => F#1 (must NOT burn M#0!)
+    expect(assigner.resolveSlot('2')).toMatchObject({ gender: 'male', index: 0, pitchConfirmed: false });
+    assigner.pushAudioFrame(makeVoicedPcm16k(210, 600));
+    assigner.observeSpeakerSegment('2', 600, 1200);
+    expect(assigner.resolveSlot('2')).toMatchObject({ gender: 'female', index: 1, pitchConfirmed: true });
+
+    // spk3 provisional F -> confirmed M (145 Hz) => M#0 (must NOT skip to M#1 or burn F#2!)
+    expect(assigner.resolveSlot('3')).toMatchObject({ gender: 'female', index: 0, pitchConfirmed: false });
+    assigner.pushAudioFrame(makeVoicedPcm16k(145, 600));
+    assigner.observeSpeakerSegment('3', 1200, 1800);
+    expect(assigner.resolveSlot('3')).toMatchObject({ gender: 'male', index: 0, pitchConfirmed: true });
+
+    // A later confirmed female gets F#2 (not F#3)
+    assigner.pushAudioFrame(makeVoicedPcm16k(225, 600));
+    assigner.observeSpeakerSegment('4', 1800, 2400);
+    expect(assigner.resolveSlot('4')).toMatchObject({ gender: 'female', index: 2, pitchConfirmed: true });
+  });
+
   it('self-corrects an early short high-pitched exclamation once normal male speech accumulates', () => {
     const assigner = new SpeakerVoiceAssigner(true);
 
