@@ -827,7 +827,7 @@ describe('YouTube Player extension background-tab track capture', () => {
     }
   });
 
-  it('bridge.js avoids tab-event reconnect spam, pauses after backoff, and reconnects on click', async () => {
+  it.each([204, 426])('bridge.js avoids tab-event reconnect spam, pauses after backoff, and reconnects on click with probe status %i', async (probeStatus) => {
     let onClicked: ((tab: { id?: number; url?: string }) => Promise<void>) | undefined;
     let onAlarm: ((alarm: { name: string }) => void) | undefined;
     let onTabCreated: (() => void) | undefined;
@@ -939,7 +939,7 @@ describe('YouTube Player extension background-tab track capture', () => {
           if (String(url).endsWith('/youtube/ping')) {
             pingAttempts++;
             if (shouldRefuse) throw new TypeError('Failed to fetch');
-            return { status: 204 };
+            return { status: probeStatus };
           }
           return { status: 200, json: async () => ({ key: hexKey }) };
         },
@@ -999,7 +999,7 @@ describe('YouTube Player extension background-tab track capture', () => {
       expect(wsAttempts).toBe(0);
       expect(sessionStore.liveTranslatorBridgeState).toMatchObject({ bgPaused: true, consecutiveFailures: 3 });
 
-      // Clicking the toolbar icon wakes up, probes (204), re-creates alarm, and opens WebSocket!
+      // A successful probe, including a legacy desktop's 426, re-creates the alarm and opens the WebSocket.
       shouldRefuse = false;
       const beforeAlarmCreates = alarmCreated;
       await onClicked?.({ id: 1, url: 'https://www.youtube.com/watch?v=1' });

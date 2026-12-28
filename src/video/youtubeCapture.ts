@@ -305,16 +305,17 @@ export class YoutubeCapture {
   ): Promise<number> {
     this.stop();
     const httpServer = http.createServer((req, res) => {
-      const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
       if (req.method === 'HEAD' && req.url === '/youtube/ping') {
-        if (!EXTENSION_ORIGIN.test(origin)) {
+        // Host-permitted extension HEAD requests can omit Origin.
+        const { origin } = req.headers;
+        if (origin !== undefined && !EXTENSION_ORIGIN.test(origin)) {
           res.writeHead(403, { Connection: 'close', 'Cache-Control': 'no-store' }).end();
           return;
         }
         res.writeHead(204, {
           Connection: 'close',
           'Cache-Control': 'no-store',
-          'Access-Control-Allow-Origin': origin,
+          ...(origin === undefined ? {} : { 'Access-Control-Allow-Origin': origin }),
         }).end();
         return;
       }

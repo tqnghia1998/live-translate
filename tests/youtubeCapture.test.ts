@@ -52,6 +52,7 @@ describe('YouTube video connection', () => {
     const address = url(port, '0'.repeat(32));
     const untrusted = new WebSocket(address, { origin: 'https://www.youtube.com' });
     await expect(once(untrusted, 'open')).rejects.toThrow('401');
+    await expect(once(new WebSocket(address), 'open')).rejects.toThrow('401');
     const invalidPath = new WebSocket(`${address}0`, { origin: extensionOrigin });
     await expect(once(invalidPath, 'open')).rejects.toThrow('401');
 
@@ -276,7 +277,7 @@ describe('YouTube video connection', () => {
     expect(geometries[3]).toBeNull();
   });
 
-  it('answers HEAD /youtube/ping only for extension origins, rejects EADDRINUSE cleanly, and frees port on stop()', async () => {
+  it('answers HEAD /youtube/ping for extension or omitted origins, rejects EADDRINUSE cleanly, and frees port on stop()', async () => {
     const http = await import('node:http');
     const request = (port: number, method: string, reqPath: string, headers: Record<string, string> = {}) =>
       new Promise<{ status: number; headers: Record<string, string | string[] | undefined> }>((resolve, reject) => {
@@ -301,7 +302,12 @@ describe('YouTube video connection', () => {
       expect(webOriginPing.status).toBe(403);
 
       const noOriginPing = await request(port, 'HEAD', '/youtube/ping');
-      expect(noOriginPing.status).toBe(403);
+      expect(noOriginPing.status).toBe(204);
+      expect(noOriginPing.headers['access-control-allow-origin']).toBeUndefined();
+      expect(noOriginPing.headers['cache-control']).toBe('no-store');
+
+      const blankOriginPing = await request(port, 'HEAD', '/youtube/ping', { Origin: '' });
+      expect(blankOriginPing.status).toBe(403);
 
       const getPing = await request(port, 'GET', '/youtube/ping', { Origin: extensionOrigin });
       expect(getPing.status).toBe(426);
