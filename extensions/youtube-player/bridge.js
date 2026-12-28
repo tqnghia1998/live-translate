@@ -1,9 +1,13 @@
 const maxPacketBytes = 2 * 1024 * 1024;
 const endpoint = 'ws://127.0.0.1:38947/youtube/';
+const pingEndpoint = 'http://127.0.0.1:38947/youtube/ping';
 const webPage = /^https?:\/\//;
 const syncAlarm = 'live-translator-sync';
-const BACKOFF_MS = [15_000, 60_000, 300_000];
-const MAX_BG_FAILURES = BACKOFF_MS.length;
+const STATE_KEY = 'liveTranslatorBridgeState';
+const BACKOFF_MS = [15_000, 60_000];
+const MAX_BG_FAILURES = BACKOFF_MS.length + 1;
+const PING_TIMEOUT_MS = 2000;
+const HANDSHAKE_TIMEOUT_MS = 5000;
 
 function detectBrowserSlug() {
   const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
@@ -23,6 +27,7 @@ let connectPromise = null;
 let lastConnectAttemptAt = 0;
 let consecutiveFailures = 0;
 let bgPaused = false;
+let stateLoaded = false;
 let activePort = null;
 let activeTabId = null;
 let lastRawGeometry = null;
@@ -41,6 +46,49 @@ function indicate(tabId, text, title) {
 function sendJson(payload) {
   if (phase === 'ready' && socket?.readyState === WebSocket.OPEN) {
     socket.send(JSON.stringify(payload));
+  }
+}
+
+async function loadBackoffState() {
+  if (stateLoaded) return;
+  stateLoaded = true;
+  try {
+    const stored = await chrome.storage?.session?.get?.(STATE_KEY);
+    const s = stored?.[STATE_KEY];
+    if (s && typeof s === 'object') {
+      if (Number.isInteger(s.consecutiveFailures) && s.consecutiveFailures >= 0) {
+        consecutiveFailures = s.consecutiveFailures;
+      }
+      if (typeof s.bgPaused === 'boolean') bgPaused = s.bgPaused;
+      if (typeof s.lastConnectAttemptAt === 'number' && Number.isFinite(s.lastConnectAttemptAt)) {
+        lastConnectAttemptAt = s.lastConnectAttemptAt;
+      }
+    }
+  } catch {}
+}
+
+function saveBackoffState() {
+  try {
+    void chrome.storage?.session?.set?.({
+      [STATE_KEY]: { consecutiveFailures, bgPaused, lastConnectAttemptAt },
+    })?.catch?.(() => {});
+  } catch {}
+}
+
+async function isDesktopListening() {
+  try {
+    const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(PING_TIMEOUT_MS)
+      : undefined;
+    const res = await fetch(pingEndpoint, {
+      method: 'HEAD',
+      mode: 'cors',
+      cache: 'no-store',
+      ...(signal ? { signal } : {}),
+    });
+    return res.status === 204 || res.status === 426;
+  } catch {
+    return false;
   }
 }
 
@@ -153,17 +201,19 @@ function disconnectActivePort(notifyEnded = false) {
   }
 }
 
-function ensureSocket(force = false) {
+async function ensureSocket(force = false) {
   if (phase === 'ready' && socket?.readyState === WebSocket.OPEN) {
-    return Promise.resolve(true);
+    return true;
   }
+  await loadBackoffState();
   if (force) {
     bgPaused = false;
     consecutiveFailures = 0;
+    saveBackoffState();
     ensureSyncAlarm();
   }
   if (!force && bgPaused) {
-    return Promise.resolve(false);
+    return false;
   }
   if (connectPromise) return connectPromise;
   const now = Date.now();
@@ -171,16 +221,22 @@ function ensureSocket(force = false) {
     ? BACKOFF_MS[Math.min(consecutiveFailures - 1, BACKOFF_MS.length - 1)]
     : 5000;
   if (!force && now - lastConnectAttemptAt < minDelay) {
-    return Promise.resolve(false);
+    return false;
   }
   lastConnectAttemptAt = now;
+  saveBackoffState();
 
   connectPromise = new Promise((resolve) => {
     let settled = false;
     let reachedReady = false;
+    let handshakeTimer = null;
     const finish = (ok) => {
       if (settled) return;
       settled = true;
+      if (handshakeTimer) {
+        clearTimeout(handshakeTimer);
+        handshakeTimer = null;
+      }
       connectPromise = null;
       if (ok) {
         consecutiveFailures = 0;
@@ -192,16 +248,30 @@ function ensureSocket(force = false) {
           clearSyncAlarm();
         }
       }
+      saveBackoffState();
       resolve(ok);
     };
 
     (async () => {
       try {
+        // Probe over HTTP first: in MV3 service workers a refused fetch() only rejects
+        // the JS promise (caught cleanly), whereas a refused new WebSocket() always logs
+        // a hard ERR_CONNECTION_REFUSED entry to chrome://extensions Errors.
+        if (!await isDesktopListening()) {
+          finish(false);
+          return;
+        }
         const key = await loadHmacKey();
         const clientNonce = crypto.getRandomValues(new Uint8Array(16)).toHex();
         const ws = new WebSocket(`${endpoint}${clientNonce}/${browserSlug}`);
         socket = ws;
         phase = 'challenge';
+        handshakeTimer = setTimeout(() => {
+          if (socket === ws && phase !== 'ready') {
+            try { ws.close(); } catch {}
+          }
+          finish(false);
+        }, HANDSHAKE_TIMEOUT_MS);
 
         ws.onerror = () => {
           if (socket === ws) {
@@ -508,5 +578,10 @@ chrome.tabs?.onUpdated?.addListener?.((_tabId, changeInfo) => {
   }
 });
 
-ensureSyncAlarm();
-void ensureSocket();
+void (async () => {
+  await loadBackoffState();
+  if (!bgPaused) {
+    ensureSyncAlarm();
+    await ensureSocket();
+  }
+})();

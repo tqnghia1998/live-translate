@@ -275,4 +275,50 @@ describe('YouTube video connection', () => {
     capture.stopTab('com.google.Chrome');
     expect(geometries[3]).toBeNull();
   });
+
+  it('answers HEAD /youtube/ping only for extension origins, rejects EADDRINUSE cleanly, and frees port on stop()', async () => {
+    const http = await import('node:http');
+    const request = (port: number, method: string, reqPath: string, headers: Record<string, string> = {}) =>
+      new Promise<{ status: number; headers: Record<string, string | string[] | undefined> }>((resolve, reject) => {
+        const req = http.request({ host: '127.0.0.1', port, method, path: reqPath, headers }, (res) => {
+          res.resume();
+          res.once('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers }));
+        });
+        req.once('error', reject);
+        req.end();
+      });
+
+    const extra: YoutubeCapture[] = [];
+    try {
+      const port = await capture.start(key, limits, () => {}, () => {});
+
+      const okPing = await request(port, 'HEAD', '/youtube/ping', { Origin: extensionOrigin });
+      expect(okPing.status).toBe(204);
+      expect(okPing.headers.connection).toBe('close');
+      expect(okPing.headers['access-control-allow-origin']).toBe(extensionOrigin);
+
+      const webOriginPing = await request(port, 'HEAD', '/youtube/ping', { Origin: 'https://evil.example' });
+      expect(webOriginPing.status).toBe(403);
+
+      const noOriginPing = await request(port, 'HEAD', '/youtube/ping');
+      expect(noOriginPing.status).toBe(403);
+
+      const getPing = await request(port, 'GET', '/youtube/ping', { Origin: extensionOrigin });
+      expect(getPing.status).toBe(426);
+
+      // Second instance on the same port must reject start() cleanly without an unhandled WSS error
+      const duplicate = new YoutubeCapture(port);
+      extra.push(duplicate);
+      await expect(duplicate.start(key, limits, () => {}, () => {})).rejects.toThrow(/EADDRINUSE|address already in use/i);
+
+      // Stopping after HTTP probes closes sockets so the same port can be re-bound immediately
+      capture.stop();
+      const restarted = new YoutubeCapture(port);
+      extra.push(restarted);
+      const reboundPort = await restarted.start(key, limits, () => {}, () => {});
+      expect(reboundPort).toBe(port);
+    } finally {
+      for (const item of extra) item.stop();
+    }
+  });
 });

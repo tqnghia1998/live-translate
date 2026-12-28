@@ -752,7 +752,10 @@ describe('YouTube Player extension background-tab track capture', () => {
             onUpdated: { addListener: () => {} },
           },
         },
-        fetch: async () => ({ json: async () => ({ key: hexKey }) }),
+        fetch: async (url: string) => {
+          if (String(url).endsWith('/youtube/ping')) return { status: 204 };
+          return { status: 200, json: async () => ({ key: hexKey }) };
+        },
         navigator: { userAgent: 'Mozilla/5.0 (Macintosh) AppleWebKit/537.36 Chrome/159.0.0.0 Safari/537.36 Edg/159.0.4402.72' },
         crypto: webcrypto,
         WebSocket: FakeWebSocket,
@@ -832,9 +835,11 @@ describe('YouTube Player extension background-tab track capture', () => {
     let onTabUpdated: ((tabId: number, info: { status?: string }) => void) | undefined;
     let alarmCleared = 0;
     let alarmCreated = 0;
+    let pingAttempts = 0;
     let wsAttempts = 0;
     let shouldRefuse = true;
     let fakeNow = 1_000_000;
+    const sessionStore: Record<string, unknown> = {};
 
     const hexKey = '09'.repeat(32);
     const { createHmac, webcrypto } = await import('node:crypto');
@@ -906,6 +911,12 @@ describe('YouTube Player extension background-tab track capture', () => {
             clear: async () => { alarmCleared++; return true; },
             onAlarm: { addListener: (cb: typeof onAlarm) => { onAlarm = cb; } },
           },
+          storage: {
+            session: {
+              get: async (k: string) => ({ [k]: sessionStore[k] }),
+              set: async (obj: Record<string, unknown>) => { Object.assign(sessionStore, obj); },
+            },
+          },
           action: {
             onClicked: { addListener: (cb: typeof onClicked) => { onClicked = cb; } },
             setBadgeText: async () => {},
@@ -924,7 +935,14 @@ describe('YouTube Player extension background-tab track capture', () => {
             onUpdated: { addListener: (cb: typeof onTabUpdated) => { onTabUpdated = cb; } },
           },
         },
-        fetch: async () => ({ json: async () => ({ key: hexKey }) }),
+        fetch: async (url: string) => {
+          if (String(url).endsWith('/youtube/ping')) {
+            pingAttempts++;
+            if (shouldRefuse) throw new TypeError('Failed to fetch');
+            return { status: 204 };
+          }
+          return { status: 200, json: async () => ({ key: hexKey }) };
+        },
         navigator: { userAgent: 'Chrome/159.0.0.0' },
         crypto: webcrypto,
         WebSocket: FlakyWebSocket,
@@ -940,46 +958,53 @@ describe('YouTube Player extension background-tab track capture', () => {
         clearInterval,
       });
 
-      // Attempt #1 happens on startup and fails
-      await vi.waitFor(() => expect(wsAttempts).toBe(1));
+      // Attempt #1 probes /youtube/ping and fails WITHOUT constructing a noisy WebSocket
+      await vi.waitFor(() => expect(pingAttempts).toBe(1));
       await new Promise((r) => setTimeout(r, 10));
+      expect(wsAttempts).toBe(0);
 
-      // Tab activity while disconnected must NOT trigger any WebSocket attempts
+      // Tab activity while disconnected must NOT trigger any probes or WebSocket attempts
       fakeNow += 30_000;
       onTabCreated?.();
       onTabActivated?.();
       onTabUpdated?.(1, { status: 'complete' });
       await new Promise((r) => setTimeout(r, 10));
-      expect(wsAttempts).toBe(1);
+      expect(pingAttempts).toBe(1);
+      expect(wsAttempts).toBe(0);
 
-      // Alarm before 15s backoff window does nothing; after 15s -> attempt #2
+      // Alarm before 15s backoff window does nothing; after 15s -> probe #2
       fakeNow = 1_010_000;
       onAlarm?.({ name: 'live-translator-sync' });
       await new Promise((r) => setTimeout(r, 10));
-      expect(wsAttempts).toBe(1);
+      expect(pingAttempts).toBe(1);
 
       fakeNow = 1_020_000;
       onAlarm?.({ name: 'live-translator-sync' });
-      await vi.waitFor(() => expect(wsAttempts).toBe(2));
+      await vi.waitFor(() => expect(pingAttempts).toBe(2));
       await new Promise((r) => setTimeout(r, 10));
+      expect(wsAttempts).toBe(0);
 
-      // After 60s -> attempt #3 fails and pauses background polling + clears alarm
+      // After 60s -> probe #3 fails and pauses background polling + clears alarm
       fakeNow += 65_000;
       onAlarm?.({ name: 'live-translator-sync' });
-      await vi.waitFor(() => expect(wsAttempts).toBe(3));
+      await vi.waitFor(() => expect(pingAttempts).toBe(3));
       await vi.waitFor(() => expect(alarmCleared).toBe(1));
+      expect(wsAttempts).toBe(0);
 
-      // Further alarms (even hours later) must NOT open new sockets while paused
+      // Further alarms (even hours later) must NOT probe while paused
       fakeNow += 60 * 60_000;
       onAlarm?.({ name: 'live-translator-sync' });
       await new Promise((r) => setTimeout(r, 10));
-      expect(wsAttempts).toBe(3);
+      expect(pingAttempts).toBe(3);
+      expect(wsAttempts).toBe(0);
+      expect(sessionStore.liveTranslatorBridgeState).toMatchObject({ bgPaused: true, consecutiveFailures: 3 });
 
-      // Clicking the toolbar icon wakes up, re-creates alarm, and connects immediately
+      // Clicking the toolbar icon wakes up, probes (204), re-creates alarm, and opens WebSocket!
       shouldRefuse = false;
       const beforeAlarmCreates = alarmCreated;
       await onClicked?.({ id: 1, url: 'https://www.youtube.com/watch?v=1' });
-      expect(wsAttempts).toBe(4);
+      expect(pingAttempts).toBe(4);
+      expect(wsAttempts).toBe(1);
       expect(alarmCreated).toBeGreaterThan(beforeAlarmCreates);
     } finally {
       if (origToHex) {

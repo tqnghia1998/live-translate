@@ -1,4 +1,5 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import http from 'node:http';
 import { WebSocketServer, type VerifyClientCallbackSync, type WebSocket } from 'ws';
 import {
   BROWSER_PRESET_BUNDLE_IDS,
@@ -155,6 +156,7 @@ function parseBrowserGeometry(
 
 export class YoutubeCapture {
   private current: {
+    httpServer: http.Server;
     server: WebSocketServer;
     clients: Map<SupportedBrowserBundleId, BrowserClient>;
     activeBrowser: SupportedBrowserBundleId;
@@ -302,12 +304,32 @@ export class YoutubeCapture {
     onGeometry?: (geometry: BrowserVideoGeometry | null) => void,
   ): Promise<number> {
     this.stop();
+    const httpServer = http.createServer((req, res) => {
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+      if (req.method === 'HEAD' && req.url === '/youtube/ping') {
+        if (!EXTENSION_ORIGIN.test(origin)) {
+          res.writeHead(403, { Connection: 'close', 'Cache-Control': 'no-store' }).end();
+          return;
+        }
+        res.writeHead(204, {
+          Connection: 'close',
+          'Cache-Control': 'no-store',
+          'Access-Control-Allow-Origin': origin,
+        }).end();
+        return;
+      }
+      res.writeHead(426, { Connection: 'close', 'Content-Type': 'text/plain' }).end('Upgrade Required');
+    });
     const verifyClient: VerifyClientCallbackSync = ({ origin, req }) =>
       EXTENSION_ORIGIN.test(origin) && NONCE_PATH.test(req.url ?? '') && server.clients.size < 8;
     const server = new WebSocketServer({
-      host: '127.0.0.1', port: this.port, maxPayload: MAX_PACKET_BYTES, perMessageDeflate: false, verifyClient,
+      server: httpServer, maxPayload: MAX_PACKET_BYTES, perMessageDeflate: false, verifyClient,
     });
+    // ws re-emits httpServer errors onto WebSocketServer; absorb here so httpServer's
+    // error listener owns startup rejection and runtime failure without uncaught throws.
+    server.on('error', () => {});
     const session: NonNullable<YoutubeCapture['current']> = {
+      httpServer,
       server,
       clients: new Map(),
       activeBrowser,
@@ -472,12 +494,12 @@ export class YoutubeCapture {
 
     await new Promise<void>((resolve, reject) => {
       const onClose = () => reject(new Error('The browser video connection was cancelled.'));
-      server.once('close', onClose);
-      server.once('error', reject);
-      server.once('listening', () => {
-        server.off('close', onClose);
-        server.off('error', reject);
-        server.on('error', () => {
+      httpServer.once('close', onClose);
+      httpServer.once('error', reject);
+      httpServer.listen(this.port, '127.0.0.1', () => {
+        httpServer.off('close', onClose);
+        httpServer.off('error', reject);
+        httpServer.on('error', () => {
           if (this.current !== session) return;
           const notifyStatus = session.acceptFrames;
           const statusCb = session.onStatus;
@@ -491,7 +513,7 @@ export class YoutubeCapture {
       throw err;
     });
     if (this.current !== session) throw new Error('The browser video connection was cancelled.');
-    const address = server.address();
+    const address = httpServer.address();
     if (!address || typeof address === 'string') {
       this.stop();
       throw new Error('Could not open the local browser video connection.');
@@ -507,6 +529,8 @@ export class YoutubeCapture {
     session.onGeometry?.(null);
     for (const socket of session.server.clients) socket.terminate();
     session.server.close();
+    session.httpServer.close();
+    session.httpServer.closeAllConnections?.();
     session.onTabs?.({
       activeBrowser: session.activeBrowser,
       browsers: {
