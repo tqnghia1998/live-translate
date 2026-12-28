@@ -1606,6 +1606,9 @@ export class MediaController {
     this.lastRunningState = snapshot.running;
     this.lastPausedState = Boolean(snapshot.paused);
 
+    const activeProvider = snapshot.activeTtsProvider ??
+      (snapshot.translationMode === 'gemini-sts' ? 'gemini-sts' : snapshot.ttsProvider ?? 'soniox');
+
     if (!snapshot.running) {
       this.resetActivePlaybackState();
       if (wasRunning || this.isVideoRelayActive()) {
@@ -1619,10 +1622,6 @@ export class MediaController {
       this.stageMessage = 'Translation paused.';
     } else if (!snapshot.paused && wasPaused) {
       this.lipSyncMath.resetForNewRun(true);
-      const activeProvider =
-        snapshot.translationMode === 'gemini-sts'
-          ? 'gemini-sts'
-          : (snapshot.activeTtsProvider ?? snapshot.ttsProvider ?? 'soniox');
       this.lipSyncMath.setProviderPrior(activeProvider);
       if (this.cinemaOpen) {
         this.primeCinemaAudioDelay();
@@ -1634,10 +1633,6 @@ export class MediaController {
         this.updateSyncStatusTooltip();
       }
     } else if (!wasRunning && !snapshot.paused && this.cinemaOpen && this.selectedApp) {
-      const activeProvider =
-        snapshot.translationMode === 'gemini-sts'
-          ? 'gemini-sts'
-          : (snapshot.activeTtsProvider ?? snapshot.ttsProvider ?? 'soniox');
       this.lipSyncMath.setProviderPrior(activeProvider);
       this.lipSyncMath.resetForNewRun(true);
       this.primeCinemaAudioDelay();
@@ -1646,17 +1641,9 @@ export class MediaController {
     } else if (!wasRunning && !snapshot.paused && !this.cinemaOpen) {
       this.audioEngine.setBackgroundDelayMs(25);
       this.audioEngine.warmUp();
-      const activeProvider =
-        snapshot.translationMode === 'gemini-sts'
-          ? 'gemini-sts'
-          : (snapshot.activeTtsProvider ?? snapshot.ttsProvider ?? 'soniox');
       this.lipSyncMath.setProviderPrior(activeProvider);
       this.updateSyncStatusTooltip();
     } else if (snapshot.running && !snapshot.paused) {
-      const activeProvider =
-        snapshot.translationMode === 'gemini-sts'
-          ? 'gemini-sts'
-          : (snapshot.activeTtsProvider ?? snapshot.ttsProvider ?? 'soniox');
       this.lipSyncMath.setProviderPrior(activeProvider);
     }
 

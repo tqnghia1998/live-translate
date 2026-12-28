@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import {
   AUDIO_CONFIG,
+  clampElevenLabsSpeed,
   ELEVENLABS_CONFIG,
   isValidElevenLabsVoiceId,
   normalizeApiBaseUrl,
@@ -63,11 +64,6 @@ interface PendingElevenLabsPhrase {
 const MAX_IN_FLIGHT = 2;
 const MAX_PENDING_QUEUE = 6;
 const MAX_ERROR_BODY_BYTES = 4096;
-
-function clampElevenLabsSpeed(speed: number): number {
-  if (!Number.isFinite(speed)) return 1.15;
-  return Math.max(0.7, Math.min(1.2, speed));
-}
 
 async function readCappedErrorText(res: Response, maxBytes = MAX_ERROR_BODY_BYTES): Promise<string> {
   const reader = res.body?.getReader?.();

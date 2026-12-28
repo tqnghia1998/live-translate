@@ -22,6 +22,7 @@ import {
 } from '@radix-ui/themes';
 import { ChevronDown, ChevronRight, ExternalLink, RotateCcw, X } from 'lucide-react';
 import {
+  clampElevenLabsSpeed,
   ELEVENLABS_CONFIG,
   ELEVENLABS_MODELS,
   formatTranslationTermsText,
@@ -132,6 +133,18 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   }, [open, activeTab, controller]);
 
   const soundMode = state?.playback.removeVoiceOnly ? 'bgm' : 'mute';
+  // Before the server reports a provider, activeTtsProvider can still reflect local settings.
+  const serverProvider = state?.useServer &&
+    (state.connectionState === 'connected' || state.connectionState === 'reconnecting')
+    ? state.activeTtsProvider
+    : undefined;
+  const activeGemini = (state?.useServer
+    ? serverProvider
+    : state?.activeTtsProvider ?? state?.translationMode) === 'gemini-sts';
+  const canEditGlossary = !state?.useServer && translationMode === 'modular';
+  const isElevenLabs = (state?.useServer ? serverProvider : ttsProvider) === 'elevenlabs';
+  const effectiveTtsSpeed = isElevenLabs ? String(clampElevenLabsSpeed(Number(ttsSpeed))) : ttsSpeed;
+  const speedPresets = ['1', '1.15', isElevenLabs ? String(ELEVENLABS_CONFIG.MAX_TTS_SPEED) : '1.3'];
 
   const handleSaveEngine = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -152,7 +165,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         geminiModel,
         geminiVoice,
         ttsSpeed: Number(ttsSpeed) || 1.15,
-        translationTerms: parseTranslationTermsText(translationTermsText),
+        ...(canEditGlossary ? { translationTerms: parseTranslationTermsText(translationTermsText) } : {}),
       });
       if (ok) {
         setApiKey('');
@@ -182,6 +195,31 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         </Text>
       </Flex>
       <Switch checked={checked} onCheckedChange={onCheckedChange} style={{ cursor: 'pointer' }} />
+    </Flex>
+  );
+
+  const renderVoiceSpeed = (label: string) => (
+    <Flex align="center" justify="between" gap="3" pt="1">
+      <Text size="2" weight="medium">
+        {label}
+      </Text>
+      <SegmentedControl.Root
+        size="1"
+        aria-label={label}
+        value={effectiveTtsSpeed}
+        onValueChange={setTtsSpeed}
+      >
+        {!speedPresets.includes(effectiveTtsSpeed) && (
+          <SegmentedControl.Item value={effectiveTtsSpeed} style={{ cursor: 'pointer' }}>
+            {effectiveTtsSpeed}x
+          </SegmentedControl.Item>
+        )}
+        {speedPresets.map((speed) => (
+          <SegmentedControl.Item key={speed} value={speed} style={{ cursor: 'pointer' }}>
+            {speed === '1' ? '1.0' : speed}x
+          </SegmentedControl.Item>
+        ))}
+      </SegmentedControl.Root>
     </Flex>
   );
 
@@ -332,7 +370,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   state?.playback.playTranslatedVoice !== false,
                   (checked) => void controller.setPlayTranslatedVoice(checked)
                 )}
-                {renderSwitchRow(
+                {!activeGemini && renderSwitchRow(
                   'Multi-Speaker Voices',
                   'Detect speakers and assign pitch-matched voices',
                   state?.multiSpeakerVoices !== false,
@@ -429,7 +467,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                               : 'Enter SONIOX_API_KEY'
                           }
                         />
-                        {(() => {
+                        {canEditGlossary ? (() => {
                           const parsedCount = parseTranslationTermsText(translationTermsText).length;
                           return (
                             <Flex direction="column" gap="2">
@@ -468,13 +506,15 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                                     style={{ resize: 'vertical' }}
                                   />
                                   <Text size="1" color="gray">
-                                    Sent as <Code size="1">context.translation_terms</Code>. Keep phrasing concise; saving hot-swaps STT live.
+                                    Applies to local STT + Voice only.
                                   </Text>
                                 </Flex>
                               )}
                             </Flex>
                           );
-                        })()}
+                        })() : (
+                          <Text size="1" color="gray">Glossary is available only in local STT + Voice mode.</Text>
+                        )}
                       </Flex>
                     </Card>
 
@@ -593,7 +633,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                             {showElevenAdvanced && (
                               <Flex direction="column" gap="2">
                                 <Flex align="center" justify="between" gap="3">
-                                  <Text size="1" color="gray">
+                                  <Text id="elevenlabs-model-label" size="1" color="gray">
                                     Model
                                   </Text>
                                   <Select.Root
@@ -601,7 +641,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                                     value={elevenLabsModel}
                                     onValueChange={setElevenLabsModel}
                                   >
-                                    <Select.Trigger variant="soft" color="gray" />
+                                    <Select.Trigger aria-labelledby="elevenlabs-model-label" variant="soft" color="gray" />
                                     <Select.Content>
                                       {ELEVENLABS_MODELS.map((m) => (
                                         <Select.Item key={m.id} value={m.id}>
@@ -630,31 +670,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                           </Flex>
                         )}
 
-                        <Flex align="center" justify="between" gap="3" pt="1">
-                          <Text size="2" weight="medium">
-                            Voice Speed
-                          </Text>
-                          <SegmentedControl.Root
-                            size="1"
-                            value={ttsSpeed}
-                            onValueChange={setTtsSpeed}
-                          >
-                            {!['1', '1.15', '1.3'].includes(ttsSpeed) && (
-                              <SegmentedControl.Item value={ttsSpeed} style={{ cursor: 'pointer' }}>
-                                {ttsSpeed}x
-                              </SegmentedControl.Item>
-                            )}
-                            <SegmentedControl.Item value="1" style={{ cursor: 'pointer' }}>
-                              1.0x
-                            </SegmentedControl.Item>
-                            <SegmentedControl.Item value="1.15" style={{ cursor: 'pointer' }}>
-                              1.15x
-                            </SegmentedControl.Item>
-                            <SegmentedControl.Item value="1.3" style={{ cursor: 'pointer' }}>
-                              1.3x
-                            </SegmentedControl.Item>
-                          </SegmentedControl.Root>
-                        </Flex>
+                        {!state?.useServer && renderVoiceSpeed('Voice Speed')}
                       </Flex>
                     </Card>
                   </>
@@ -697,11 +713,11 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                       </Flex>
 
                       <Flex align="center" justify="between" gap="3">
-                        <Text size="2" weight="medium">
+                        <Text id="gemini-voice-label" size="2" weight="medium">
                           Voice
                         </Text>
                         <Select.Root size="1" value={geminiVoice} onValueChange={setGeminiVoice}>
-                          <Select.Trigger variant="soft" color="gray" />
+                          <Select.Trigger aria-labelledby="gemini-voice-label" variant="soft" color="gray" />
                           <Select.Content>
                             {GEMINI_VOICES.map((v) => (
                               <Select.Item key={v} value={v}>
@@ -759,6 +775,12 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                         </Flex>
                       )}
                     </Flex>
+                  </Card>
+                )}
+
+                {state?.useServer && serverProvider !== 'gemini-sts' && (
+                  <Card size="1" variant="surface">
+                    {renderVoiceSpeed(serverProvider ? 'Server Voice Speed' : 'Preferred Server Voice Speed')}
                   </Card>
                 )}
 

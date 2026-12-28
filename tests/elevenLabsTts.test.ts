@@ -84,9 +84,11 @@ describe('ElevenLabsTtsClient', () => {
     });
 
     // A follow-up sentence on speaker 1 receives speaker 1's prior sentence as previous_text
+    client.setSpeed(0.5);
     client.sendTextChunk('Third sentence.', 'en', Date.now() - 60, '1');
     await vi.waitFor(() => expect(calls).toHaveLength(3));
     expect(calls[2].body.previous_text).toBe('First sentence.');
+    expect((calls[2].body.voice_settings as { speed: number }).speed).toBe(0.7);
 
     const firstStreamEvents = events.filter((e) => e.streamId === 'el-1');
     const secondStreamEvents = events.filter((e) => e.streamId === 'el-2');

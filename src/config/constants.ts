@@ -125,6 +125,8 @@ export const ELEVENLABS_CONFIG = {
   DEFAULT_VOICE_ID: 'EXAVITQu4vr4xnSDxMaL', // Sarah
   OUTPUT_FORMAT: 'pcm_24000',
   REQUEST_TIMEOUT_MS: 20_000,
+  MIN_TTS_SPEED: 0.7,
+  MAX_TTS_SPEED: 1.2,
 } as const;
 
 export const GEMINI_VOICES = [
@@ -176,6 +178,11 @@ export const SONIOX_CONFIG = {
 
 export function clampTtsSpeed(value: number): number {
   return Math.max(0.7, Math.min(1.3, value));
+}
+
+export function clampElevenLabsSpeed(value: number): number {
+  if (!Number.isFinite(value)) return SONIOX_CONFIG.DEFAULT_TTS_SPEED;
+  return Math.max(ELEVENLABS_CONFIG.MIN_TTS_SPEED, Math.min(ELEVENLABS_CONFIG.MAX_TTS_SPEED, value));
 }
 
 export interface TranslationTerm {
