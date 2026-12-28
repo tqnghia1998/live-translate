@@ -3,6 +3,7 @@ import {
   Badge,
   Box,
   Button,
+  Callout,
   Card,
   Code,
   Dialog,
@@ -20,7 +21,7 @@ import {
   TextArea,
   TextField,
 } from '@radix-ui/themes';
-import { ChevronDown, ChevronRight, ExternalLink, RotateCcw, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, ExternalLink, RotateCcw, Server, X } from 'lucide-react';
 import {
   clampElevenLabsSpeed,
   ELEVENLABS_CONFIG,
@@ -42,6 +43,7 @@ interface SettingsDialogProps {
   activeTab: 'controls' | 'engine' | 'usage';
   onTabChange: (tab: 'controls' | 'engine' | 'usage') => void;
   focusApiKeySeq: number;
+  focusServerSeq?: number;
 }
 
 function formatUsd(usd: number): string {
@@ -67,9 +69,14 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   activeTab,
   onTabChange,
   focusApiKeySeq,
+  focusServerSeq = 0,
 }) => {
   const { state, usage, viewMode, captionsEnabled, preferredBgmVolumePct } = snapshot;
 
+  const [engineSource, setEngineSource] = useState<'local' | 'server'>('local');
+  const [serverOrigin, setServerOrigin] = useState('');
+  const [serverToken, setServerToken] = useState('');
+  const [serverError, setServerError] = useState('');
   const [translationMode, setTranslationMode] = useState<TranslationMode>('modular');
   const [apiKey, setApiKey] = useState('');
   const [cartesiaKey, setCartesiaKey] = useState('');
@@ -89,15 +96,24 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [showGlossary, setShowGlossary] = useState(false);
   const [saving, setSaving] = useState(false);
   const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
+  const serverOriginInputRef = useRef<HTMLInputElement | null>(null);
+  const lastFocusedApiKeySeqRef = useRef(0);
+  const lastFocusedServerSeqRef = useRef(0);
   const hydratedRef = useRef(false);
 
   useEffect(() => {
     if (!open) {
       hydratedRef.current = false;
+      setServerToken('');
+      setServerError('');
       return;
     }
     if (hydratedRef.current || !state) return;
     hydratedRef.current = true;
+    setEngineSource(state.useServer ? 'server' : 'local');
+    setServerOrigin(state.serverOrigin ?? '');
+    setServerToken('');
+    setServerError('');
     setTranslationMode(state.translationMode ?? 'modular');
     setTtsProvider(state.ttsProvider ?? 'soniox');
     const savedSpeed = state.ttsSpeed ?? 1.15;
@@ -120,11 +136,22 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   }, [open, state, controller]);
 
   useEffect(() => {
-    if (open && activeTab === 'engine' && focusApiKeySeq > 0) {
+    if (open && activeTab === 'engine' && focusApiKeySeq > lastFocusedApiKeySeqRef.current) {
+      lastFocusedApiKeySeqRef.current = focusApiKeySeq;
+      setEngineSource('local');
       const id = window.setTimeout(() => apiKeyInputRef.current?.focus(), 60);
       return () => window.clearTimeout(id);
     }
   }, [open, activeTab, focusApiKeySeq]);
+
+  useEffect(() => {
+    if (open && activeTab === 'engine' && focusServerSeq > lastFocusedServerSeqRef.current) {
+      lastFocusedServerSeqRef.current = focusServerSeq;
+      setEngineSource('server');
+      const id = window.setTimeout(() => serverOriginInputRef.current?.focus(), 60);
+      return () => window.clearTimeout(id);
+    }
+  }, [open, activeTab, focusServerSeq]);
 
   useEffect(() => {
     if (open && activeTab === 'usage') {
@@ -149,8 +176,86 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const handleSaveEngine = async (e: React.FormEvent) => {
     e.preventDefault();
     if (saving) return;
+    setServerError('');
+    const prevUseServer = Boolean(state?.useServer);
+    const wantsServer = engineSource === 'server';
+    const switchingSource = wantsServer !== prevUseServer;
+
+    if (switchingSource && state?.running) {
+      setServerError(
+        wantsServer
+          ? 'Stop translation before switching to Translation Server.'
+          : 'Stop translation before switching to Own API Keys.'
+      );
+      return;
+    }
+
     setSaving(true);
     try {
+      if (wantsServer) {
+        const trimmedOrigin = serverOrigin.trim();
+        const normalizedOrigin = trimmedOrigin.replace(/\/+$/, '');
+        const savedOrigin = (state?.serverOrigin ?? '').replace(/\/+$/, '');
+        const trimmedToken = serverToken.trim();
+        const serverChanged =
+          !prevUseServer ||
+          normalizedOrigin !== savedOrigin ||
+          trimmedToken.length > 0;
+
+        if (serverChanged) {
+          if (!trimmedOrigin) {
+            setServerError('Enter the translation server address.');
+            serverOriginInputRef.current?.focus();
+            return;
+          }
+          if (!trimmedToken && normalizedOrigin !== savedOrigin) {
+            setServerError('Enter the access token for this translation server.');
+            return;
+          }
+          await controller.setTranslationServer({
+            origin: trimmedOrigin,
+            token: trimmedToken,
+            enabled: true,
+          });
+          setServerToken('');
+        }
+
+        if (prevUseServer && serverProvider !== 'gemini-sts') {
+          const ok = await controller.saveCredentials({
+            translationMode,
+            ttsProvider,
+            ttsSpeed: Number(ttsSpeed) || 1.15,
+          });
+          if (!ok) return;
+        }
+        onOpenChange(false);
+        return;
+      }
+
+      if (prevUseServer) {
+        if (translationMode === 'gemini-sts') {
+          if (!geminiKey.trim() && !state?.hasGeminiKey) {
+            setServerError('Enter your Gemini API key to switch to Own API Keys.');
+            apiKeyInputRef.current?.focus();
+            return;
+          }
+        } else {
+          if (!apiKey.trim() && !state?.hasApiKey) {
+            setServerError('Enter your Soniox API key to switch to Own API Keys.');
+            apiKeyInputRef.current?.focus();
+            return;
+          }
+          if (ttsProvider === 'cartesia' && !cartesiaKey.trim() && !state?.hasCartesiaKey) {
+            setServerError('Enter your Cartesia API key or choose Soniox voice output.');
+            return;
+          }
+          if (ttsProvider === 'elevenlabs' && !elevenLabsKey.trim() && !state?.hasElevenLabsKey) {
+            setServerError('Enter your ElevenLabs API key or choose Soniox voice output.');
+            return;
+          }
+        }
+      }
+
       const ok = await controller.saveCredentials({
         translationMode,
         apiKey,
@@ -167,13 +272,23 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         ttsSpeed: Number(ttsSpeed) || 1.15,
         ...(canEditGlossary ? { translationTerms: parseTranslationTermsText(translationTermsText) } : {}),
       });
-      if (ok) {
-        setApiKey('');
-        setCartesiaKey('');
-        setElevenLabsKey('');
-        setGeminiKey('');
-        onOpenChange(false);
+      if (!ok) return;
+
+      if (prevUseServer) {
+        await controller.setTranslationServer({
+          origin: state?.serverOrigin ?? '',
+          token: '',
+          enabled: false,
+        });
       }
+
+      setApiKey('');
+      setCartesiaKey('');
+      setElevenLabsKey('');
+      setGeminiKey('');
+      onOpenChange(false);
+    } catch (err) {
+      setServerError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
@@ -411,29 +526,121 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                 <Flex direction="column" gap="1">
                   <Flex align="center" justify="between" gap="3">
                     <Text size="2" weight="medium">
-                      Pipeline Mode
+                      Connection
                     </Text>
                     <SegmentedControl.Root
                       size="1"
-                      value={translationMode}
-                      onValueChange={(val) =>
-                        setTranslationMode(val === 'gemini-sts' ? 'gemini-sts' : 'modular')
-                      }
+                      aria-label="Translation connection source"
+                      value={engineSource}
+                      onValueChange={(val) => {
+                        setServerError('');
+                        setEngineSource(val === 'server' ? 'server' : 'local');
+                      }}
                     >
-                      <SegmentedControl.Item value="modular" style={{ cursor: 'pointer' }}>
-                        STT + Voice
+                      <SegmentedControl.Item value="server" style={{ cursor: 'pointer' }}>
+                        Translation Server
                       </SegmentedControl.Item>
-                      <SegmentedControl.Item value="gemini-sts" style={{ cursor: 'pointer' }}>
-                        Gemini Live STS
+                      <SegmentedControl.Item value="local" style={{ cursor: 'pointer' }}>
+                        Own API Keys
                       </SegmentedControl.Item>
                     </SegmentedControl.Root>
                   </Flex>
                   <Text size="1" color="gray">
-                    {translationMode === 'gemini-sts'
-                      ? 'Direct end-to-end speech-to-speech translation via Gemini Live API.'
-                      : 'Soniox real-time translation paired with your choice of voice engine.'}
+                    {engineSource === 'server'
+                      ? 'Connect to a shared translation server — no personal API keys needed.'
+                      : 'Translate directly using your own Soniox or Gemini credentials.'}
                   </Text>
                 </Flex>
+
+                {engineSource === 'server' ? (
+                  <Card size="1" variant="surface">
+                    <Flex direction="column" gap="3">
+                      <Flex align="center" justify="between" gap="2">
+                        <Flex align="center" gap="2">
+                          <Server size={14} strokeWidth={1.75} aria-hidden="true" />
+                          <Text size="2" weight="medium">
+                            Translation Server
+                          </Text>
+                        </Flex>
+                        {state?.serverOrigin && (
+                          <Badge size="1" variant="soft" color={state.useServer ? 'teal' : 'gray'}>
+                            {state.useServer ? 'Active' : 'Saved'}
+                          </Badge>
+                        )}
+                      </Flex>
+
+                      <Flex direction="column" gap="1">
+                        <Text as="label" size="1" color="gray" htmlFor="settings-server-origin">
+                          Server address
+                        </Text>
+                        <TextField.Root
+                          ref={serverOriginInputRef}
+                          id="settings-server-origin"
+                          type="url"
+                          autoComplete="off"
+                          placeholder="https://translate.example.com"
+                          value={serverOrigin}
+                          onChange={(e) => {
+                            setServerError('');
+                            setServerOrigin(e.target.value);
+                          }}
+                        />
+                      </Flex>
+
+                      <Flex direction="column" gap="1">
+                        <Text as="label" size="1" color="gray" htmlFor="settings-server-token">
+                          Access token
+                        </Text>
+                        <TextField.Root
+                          id="settings-server-token"
+                          type="password"
+                          autoComplete="off"
+                          placeholder={
+                            state?.serverOrigin
+                              ? '•••••••• (saved — enter new token to replace)'
+                              : 'Enter access token'
+                          }
+                          value={serverToken}
+                          onChange={(e) => {
+                            setServerError('');
+                            setServerToken(e.target.value);
+                          }}
+                        />
+                      </Flex>
+
+                      <Text size="1" color="gray">
+                        Shared rooms also use this server.
+                      </Text>
+                    </Flex>
+                  </Card>
+                ) : (
+                  <>
+                    <Flex direction="column" gap="1">
+                      <Flex align="center" justify="between" gap="3">
+                        <Text size="2" weight="medium">
+                          Pipeline Mode
+                        </Text>
+                        <SegmentedControl.Root
+                          size="1"
+                          value={translationMode}
+                          onValueChange={(val) =>
+                            setTranslationMode(val === 'gemini-sts' ? 'gemini-sts' : 'modular')
+                          }
+                        >
+                          <SegmentedControl.Item value="modular" style={{ cursor: 'pointer' }}>
+                            STT + Voice
+                          </SegmentedControl.Item>
+                          <SegmentedControl.Item value="gemini-sts" style={{ cursor: 'pointer' }}>
+                            Gemini Live STS
+                          </SegmentedControl.Item>
+                        </SegmentedControl.Root>
+                      </Flex>
+                      <Text size="1" color="gray">
+                        {translationMode === 'gemini-sts'
+                          ? 'Direct end-to-end speech-to-speech translation via Gemini Live API.'
+                          : 'Soniox real-time translation paired with your choice of voice engine.'}
+                      </Text>
+                    </Flex>
 
                 {translationMode === 'modular' ? (
                   <>
@@ -777,11 +984,19 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     </Flex>
                   </Card>
                 )}
+                  </>
+                )}
 
                 {state?.useServer && serverProvider !== 'gemini-sts' && (
                   <Card size="1" variant="surface">
                     {renderVoiceSpeed(serverProvider ? 'Server Voice Speed' : 'Preferred Server Voice Speed')}
                   </Card>
+                )}
+
+                {serverError && (
+                  <Callout.Root size="1" color="red" variant="soft">
+                    <Callout.Text>{serverError}</Callout.Text>
+                  </Callout.Root>
                 )}
 
                 <Separator size="4" />

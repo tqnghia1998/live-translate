@@ -13,13 +13,10 @@ import {
   Select,
   Separator,
   Slider,
-  Switch,
   Text,
   TextField,
 } from '@radix-ui/themes';
 import {
-  ChevronDown,
-  ChevronRight,
   Copy,
   Info,
   LogOut,
@@ -36,7 +33,7 @@ interface RoomsDialogProps {
   snapshot: UISnapshot;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  focusServerSeq: number;
+  onOpenServerSettings: () => void;
 }
 
 const ALL_LANGUAGES: SupportedLanguage[] = SUPPORTED_LANGUAGES.map((l) => l.code);
@@ -46,7 +43,7 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
   snapshot,
   open,
   onOpenChange,
-  focusServerSeq,
+  onOpenServerSettings,
 }) => {
   const { state, selectedApp, roomState, roomCaption } = snapshot;
 
@@ -57,17 +54,11 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
   const [speaking, setSpeaking] = useState<Speaking>('listen-only');
   const [consent, setConsent] = useState(false);
 
-  const [serverOpen, setServerOpen] = useState(false);
-  const [serverOrigin, setServerOrigin] = useState('');
-  const [serverToken, setServerToken] = useState('');
-  const [useServer, setUseServer] = useState(false);
-
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [confirmEndOpen, setConfirmEndOpen] = useState(false);
   const [pendingChannelSwitch, setPendingChannelSwitch] = useState<SupportedLanguage | null>(null);
 
-  const originInputRef = useRef<HTMLInputElement | null>(null);
   const hydratedRef = useRef(false);
   const prevRoomLangRef = useRef<SupportedLanguage | null | undefined>(undefined);
   const prevConsentSourceRef = useRef<string | undefined>(undefined);
@@ -76,29 +67,17 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
     if (!open) {
       if (hydratedRef.current) {
         hydratedRef.current = false;
-        setServerToken('');
         setInvite('');
       }
       return;
     }
     if (hydratedRef.current || !state) return;
     hydratedRef.current = true;
-    setServerOrigin(state.serverOrigin ?? '');
-    setServerToken('');
-    setUseServer(state.useServer ?? false);
     setInvite('');
     setNotice(roomState?.notice ?? '');
     const fallback = state.targetLanguage ?? 'en';
     setSelectedLangs((prev) => (prev.length > 0 ? prev : [fallback]));
   }, [open, state, roomState?.notice]);
-
-  useEffect(() => {
-    if (open && focusServerSeq > 0) {
-      setServerOpen(true);
-      const id = window.setTimeout(() => originInputRef.current?.focus(), 60);
-      return () => window.clearTimeout(id);
-    }
-  }, [open, focusServerSeq]);
 
   useEffect(() => {
     if (!roomState) return;
@@ -288,8 +267,8 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
                     e.preventDefault();
                     void runAction(async () => {
                       if (!state?.serverOrigin) {
-                        setServerOpen(true);
-                        throw new Error('Save a translation server address and token first.');
+                        onOpenServerSettings();
+                        return;
                       }
                       await controller.createRoom(selectedLangs);
                     });
@@ -561,99 +540,27 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
 
             <Separator size="4" />
 
-            {/* Collapsible Translation Server Settings */}
-            <Flex direction="column" gap="3">
-              <Button
-                variant="ghost"
-                color="gray"
-                size="2"
-                type="button"
-                onClick={() => setServerOpen((v) => !v)}
-                style={{ justifyContent: 'flex-start', cursor: 'pointer' }}
-              >
-                {serverOpen ? (
-                  <ChevronDown size={15} strokeWidth={1.75} aria-hidden="true" />
-                ) : (
-                  <ChevronRight size={15} strokeWidth={1.75} aria-hidden="true" />
-                )}
+            {/* Translation server link (configured in Settings -> Engine & Keys) */}
+            <Flex align="center" justify="between" gap="3">
+              <Flex align="center" gap="2" minWidth="0">
                 <Server size={14} strokeWidth={1.75} aria-hidden="true" />
-                <span>Translation server</span>
-                {state?.serverOrigin && (
-                  <Badge size="1" variant="soft" color={state.useServer ? 'teal' : 'gray'} ml="auto">
-                    {state.useServer ? 'Active' : 'Configured'}
-                  </Badge>
-                )}
+                <Text size="2" weight="medium">
+                  Translation server
+                </Text>
+                <Badge size="1" variant="soft" color={state?.useServer ? 'teal' : state?.serverOrigin ? 'gray' : 'amber'}>
+                  {state?.useServer ? 'Active' : state?.serverOrigin ? 'Saved' : 'Not set'}
+                </Badge>
+              </Flex>
+              <Button
+                variant="soft"
+                color="gray"
+                size="1"
+                type="button"
+                onClick={onOpenServerSettings}
+                style={{ cursor: 'pointer' }}
+              >
+                {state?.serverOrigin ? 'Manage in Settings' : 'Set up in Settings'}
               </Button>
-
-              {serverOpen && (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void runAction(async () => {
-                      await controller.setTranslationServer({
-                        origin: serverOrigin,
-                        token: serverToken,
-                        enabled: useServer,
-                      });
-                      setServerToken('');
-                      setServerOpen(false);
-                    }, 'Server settings saved.');
-                  }}
-                >
-                  <Flex direction="column" gap="3" pl="2">
-                    <Flex direction="column" gap="1">
-                      <Text as="label" size="1" color="gray" htmlFor="room-origin-input">
-                        Server address
-                      </Text>
-                      <TextField.Root
-                        ref={originInputRef}
-                        id="room-origin-input"
-                        type="url"
-                        autoComplete="off"
-                        placeholder="https://translate.example.com"
-                        value={serverOrigin}
-                        onChange={(e) => setServerOrigin(e.target.value)}
-                      />
-                    </Flex>
-
-                    <Flex direction="column" gap="1">
-                      <Text as="label" size="1" color="gray" htmlFor="room-token-input">
-                        Access token
-                      </Text>
-                      <TextField.Root
-                        id="room-token-input"
-                        type="password"
-                        autoComplete="off"
-                        placeholder={state?.serverOrigin ? 'Saved token' : 'Enter access token'}
-                        value={serverToken}
-                        onChange={(e) => setServerToken(e.target.value)}
-                      />
-                    </Flex>
-
-                    <Flex align="center" justify="between" gap="3">
-                      <Text size="2">Use this server for personal translation</Text>
-                      <Switch
-                        checked={useServer}
-                        onCheckedChange={setUseServer}
-                        style={{ cursor: 'pointer' }}
-                      />
-                    </Flex>
-
-                    <Box>
-                      <Button
-                        type="submit"
-                        size="2"
-                        variant="soft"
-                        color="teal"
-                        disabled={busy}
-                        style={{ cursor: 'pointer' }}
-                      >
-                        Save server settings
-                      </Button>
-                    </Box>
-                  </Flex>
-                </form>
-              )}
             </Flex>
 
             {notice && (

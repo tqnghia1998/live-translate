@@ -13,13 +13,15 @@ into the call. Leave the original call audio audible, and use headphones.
    token printed by the server at startup.
 2. Run `npm run build`, then `npm run share:serve`. The default address is
    `http://127.0.0.1:8787`. In a separate terminal, run `npm start`.
-3. In Electron, open **Rooms > Translation server** and save the server address
-   and access token. Select **Use this server for personal translation** to use
-   server credentials when pressing **Start**. Leave it unchecked to keep
-   using your own Soniox key in **Settings**. Personal streams can use local
-   video, source timing, and same-language passthrough. The server reads the
-   same shared env config (`resolveSonioxEndpointEnv`) for Soniox/Cartesia TTS,
-   voice ID, models, and default speed.
+3. In Electron, open **Settings > Engine & Keys**, choose **Translation Server**,
+   and save the server address and access token to use server credentials when
+   pressing **Start** (shared rooms use the same saved server). To use your own
+   Soniox or Gemini credentials instead, choose **Own API Keys** in the same
+   tab. **Rooms** also links straight to this view via **Set up in Settings** /
+   **Manage in Settings**. Personal streams can use local video, source timing,
+   and same-language passthrough. The server reads the same shared env config
+   (`resolveSonioxEndpointEnv`) for Soniox/Cartesia TTS, voice ID, models, and
+   default speed.
 
 For callers on other machines, set `SHARE_ORIGIN` to your HTTPS origin. Put the
 backend behind an HTTPS reverse proxy that forwards WebSocket upgrades and

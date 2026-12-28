@@ -48,6 +48,24 @@ describe('settings engine controls', () => {
 
   it('keeps the local voice speed on the local modular settings path', () => {
     expect(settings).toContain("{!state?.useServer && renderVoiceSpeed('Voice Speed')}");
-    expect(settings).toMatch(/id="gemini-base-url"[\s\S]*?<\/Card>\s+\)\}\s+\{state\?\.useServer && serverProvider !== 'gemini-sts'/);
+    expect(settings).toMatch(/id="gemini-base-url"[\s\S]*?<\/Card>\s+\)\}\s+<\/>\s+\)\}\s+\{state\?\.useServer && serverProvider !== 'gemini-sts'/);
+  });
+
+  it('unifies Translation Server and Own API Keys in SettingsDialog and removes the duplicate form from RoomsDialog', () => {
+    const rooms = readFileSync(
+      resolve(__dirname, '../src/ui/components/RoomsDialog.tsx'),
+      'utf8'
+    );
+    expect(settings).toContain('aria-label="Translation connection source"');
+    expect(settings).toContain('Translation Server');
+    expect(settings).toContain('Own API Keys');
+    expect(settings).toContain('id="settings-server-origin"');
+    expect(settings).toContain('id="settings-server-token"');
+    expect(settings).toContain('controller.setTranslationServer');
+    expect(rooms).not.toContain('id="room-origin-input"');
+    expect(rooms).not.toContain('controller.setTranslationServer');
+    expect(rooms).toContain('onOpenServerSettings');
+    expect(settings).toContain('lastFocusedApiKeySeqRef');
+    expect(settings).toContain('lastFocusedServerSeqRef');
   });
 });

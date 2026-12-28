@@ -43,8 +43,9 @@ export const App: React.FC<AppProps> = ({ controller }) => {
       setSettingsOpen(true);
       setFocusApiKeySeq((n) => n + 1);
     } else {
-      setSettingsOpen(false);
-      setRoomsOpen(true);
+      setRoomsOpen(false);
+      setSettingsTab('engine');
+      setSettingsOpen(true);
       setFocusServerSeq((n) => n + 1);
     }
     controller.clearCredentialsPrompt();
@@ -61,6 +62,14 @@ export const App: React.FC<AppProps> = ({ controller }) => {
     setPickerOpen(false);
     setSettingsOpen(false);
     setRoomsOpen(true);
+  };
+
+  const handleOpenServerSettings = () => {
+    setPickerOpen(false);
+    setRoomsOpen(false);
+    setSettingsTab('engine');
+    setSettingsOpen(true);
+    setFocusServerSeq((n) => n + 1);
   };
 
   const toastColor: 'teal' | 'amber' | 'red' =
@@ -165,6 +174,7 @@ export const App: React.FC<AppProps> = ({ controller }) => {
           activeTab={settingsTab}
           onTabChange={setSettingsTab}
           focusApiKeySeq={focusApiKeySeq}
+          focusServerSeq={focusServerSeq}
         />
 
         <RoomsDialog
@@ -172,7 +182,7 @@ export const App: React.FC<AppProps> = ({ controller }) => {
           snapshot={snapshot}
           open={roomsOpen}
           onOpenChange={setRoomsOpen}
-          focusServerSeq={focusServerSeq}
+          onOpenServerSettings={handleOpenServerSettings}
         />
 
         {snapshot.roomCaption && !roomsOpen && (
