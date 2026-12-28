@@ -1092,11 +1092,11 @@ function ensurePipeline(): TranslationPipelineLike {
     }
   });
 
-  next.on('inputAudio', (evt: { bytes: number }) => {
-    if (!isRemote) {
+  if (next instanceof SonioxTranslationPipeline) {
+    next.on('inputAudio', (evt: { bytes: number }) => {
       usageTracker?.recordInputAudioBytes(evt.bytes);
-    }
-  });
+    });
+  }
 
   next.on('inputTranscript', (evt: TranscriptEvent) => {
     sendToUI('translator:subtitle', {
