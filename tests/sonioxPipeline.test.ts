@@ -1,9 +1,20 @@
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import type { ClientOptions } from 'ws';
-import { CARTESIA_VOICE_POOLS } from '../src/config/constants';
+import {
+  CARTESIA_VOICE_POOLS,
+  formatTranslationTermsText,
+  parseTranslationTermsText,
+  SONIOX_CONFIG,
+} from '../src/config/constants';
 import { SonioxTranslationPipeline } from '../src/soniox/pipeline';
-import type { WebSocketLike } from '../src/soniox/sttClient';
+import {
+  appendRollingContext,
+  normalizeContextText,
+  normalizeTranslationTerms,
+  SonioxSttClient,
+  type WebSocketLike,
+} from '../src/soniox/sttClient';
 import type {
   SonioxLanguageCode,
   TranscriptEvent,
@@ -569,6 +580,243 @@ describe('Soniox Dual-WebSocket Pipeline (stt-rt-v6 + tts-rt-v2)', () => {
       ],
     });
     expect(ttsClient.chunks).toEqual([{ text: 'How are you?', language: 'en' }]);
+
+    pipeline.stop();
+  });
+
+  it('injects rolling finalized original transcript into context.text on language switch and 408 reconnect, and clears it on app switch, API key change, and stop', async () => {
+    vi.useFakeTimers();
+    try {
+      const sockets: FakeWebSocket[] = [];
+      const pipeline = new SonioxTranslationPipeline({
+        apiKey: 'snx-ctx-key',
+        targetLanguage: 'en',
+        wsFactory: (url, opts) => {
+          const ws = new FakeWebSocket(url, opts);
+          sockets.push(ws);
+          return ws;
+        },
+        ttsClientFactory: () => new FakeTtsClient(),
+      });
+
+      const startPromise = pipeline.start();
+      await vi.advanceTimersByTimeAsync(10);
+      await startPromise;
+
+      // Initial socket has no context
+      expect(JSON.parse(sockets[0].sent[0] as string).context).toBeUndefined();
+
+      // Emit finalized original + same-lang none + interim + translation tokens
+      sockets[0].receiveJson({
+        tokens: [
+          { text: '我们先讨论', is_final: true, translation_status: 'original', language: 'zh' },
+          { text: '季度预算。', is_final: false, translation_status: 'original', language: 'zh' },
+          { text: 'Let us discuss ', is_final: true, translation_status: 'translation', language: 'en' },
+        ],
+      });
+      sockets[0].receiveJson({
+        tokens: [
+          { text: ' Q4 targets.', is_final: true, translation_status: 'none', language: 'en' },
+        ],
+      });
+
+      // Language switch hot-swap receives ONLY finalized original/same-lang tokens (no interim, no translation)
+      const switchPromise = pipeline.setTargetLanguage('vi');
+      await vi.advanceTimersByTimeAsync(10);
+      await switchPromise;
+      expect(sockets).toHaveLength(2);
+      expect(JSON.parse(sockets[1].sent[0] as string).context).toEqual({
+        text: '我们先讨论 Q4 targets.',
+      });
+
+      // Silent 408 timeout reconnect also carries the rolling original context
+      sockets[1].receiveJson({
+        tokens: [{ text: ' 接下来看路线图。', is_final: true, translation_status: 'original', language: 'zh' }],
+      });
+      sockets[1].receiveJson({
+        error_code: 408,
+        error_type: 'request_timeout',
+        error_message: 'Request timeout.',
+      });
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(sockets).toHaveLength(3);
+      expect(JSON.parse(sockets[2].sent[0] as string).context).toEqual({
+        text: '我们先讨论 Q4 targets. 接下来看路线图。',
+      });
+
+      // App switch (resetSpeakerVoices) clears rolling context so nothing bleeds across apps
+      pipeline.resetSpeakerVoices();
+      const switchAfterReset = pipeline.setTargetLanguage('zh');
+      await vi.advanceTimersByTimeAsync(10);
+      await switchAfterReset;
+      expect(sockets).toHaveLength(4);
+      expect(JSON.parse(sockets[3].sent[0] as string).context).toBeUndefined();
+
+      // API key change does not forward prior account transcript to the new API key
+      sockets[3].receiveJson({
+        tokens: [{ text: 'Private call notes.', is_final: true, translation_status: 'original', language: 'en' }],
+      });
+      const keySwapPromise = pipeline.updateConfig({ apiKey: 'snx-other-account-key' });
+      await vi.advanceTimersByTimeAsync(10);
+      await keySwapPromise;
+      expect(sockets).toHaveLength(5);
+      expect(JSON.parse(sockets[4].sent[0] as string).context).toBeUndefined();
+
+      // Stopping clears rolling context before restarting
+      sockets[4].receiveJson({
+        tokens: [{ text: 'Session one.', is_final: true, translation_status: 'original', language: 'en' }],
+      });
+      pipeline.stop();
+      const restartPromise = pipeline.start();
+      await vi.advanceTimersByTimeAsync(10);
+      await restartPromise;
+      expect(sockets).toHaveLength(6);
+      expect(JSON.parse(sockets[5].sent[0] as string).context).toBeUndefined();
+
+      pipeline.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('bounds rolling context safely across spaces, word boundaries, CJK, and surrogate pairs', () => {
+    // Preserves trailing space between appends; trims only on outbound normalizeContextText
+    let buf = appendRollingContext('', 'Hello ', 100);
+    buf = appendRollingContext(buf, 'world.', 100);
+    expect(buf).toBe('Hello world.');
+    expect(normalizeContextText(buf, 100)).toBe('Hello world.');
+
+    // Advances past severed word boundary when slicing English text
+    const trimmed = appendRollingContext('', 'alpha beta gamma delta', 15);
+    expect(trimmed).toBe('gamma delta');
+    expect(trimmed.length).toBeLessThanOrEqual(15);
+
+    // Does not drop large CJK spans when no ASCII whitespace exists
+    const cjk = '你好世界'.repeat(20);
+    const cjkTrimmed = normalizeContextText(cjk, 20);
+    expect(cjkTrimmed).toBeDefined();
+    expect(cjkTrimmed!.length).toBe(20);
+
+    // Never emits an unpaired trailing surrogate when slicing at an emoji boundary
+    const emojiText = 'abc😀defgh';
+    const emojiTrimmed = normalizeContextText(emojiText, 6);
+    expect(emojiTrimmed).toBe('defgh');
+    expect(normalizeContextText('a😀', 1)).toBeUndefined();
+
+    // Default cap stays safely under Soniox's ~10k-char limit
+    const huge = 'word '.repeat(2000);
+    const capped = normalizeContextText(huge);
+    expect(capped).toBeDefined();
+    expect(capped!.length).toBeLessThanOrEqual(SONIOX_CONFIG.CONTEXT_MAX_CHARS);
+  });
+
+  it('normalizes and emits context.translation_terms cleanly on SonioxSttClient', () => {
+    expect(
+      normalizeTranslationTerms([
+        { source: ' 熔断 ', target: ' circuit break ' },
+        { source: '', target: 'ignored' },
+        { source: 'ignored', target: '   ' },
+        { source: '熔断', target: 'circuit breaking' },
+      ])
+    ).toEqual([{ source: '熔断', target: 'circuit breaking' }]);
+
+    const client = new SonioxSttClient({
+      apiKey: 'snx-terms-key',
+      targetLanguage: 'en',
+      contextText: 'Kubernetes microservices postmortem.',
+      translationTerms: [
+        { source: '熔断', target: 'circuit breaking' },
+        { source: '限流', target: 'rate limiting' },
+      ],
+    });
+    expect(client.buildConfigMessage().context).toEqual({
+      text: 'Kubernetes microservices postmortem.',
+      translation_terms: [
+        { source: '熔断', target: 'circuit breaking' },
+        { source: '限流', target: 'rate limiting' },
+      ],
+    });
+
+    const termsOnly = new SonioxSttClient({
+      apiKey: 'snx-terms-key',
+      targetLanguage: 'en',
+      translationTerms: [{ source: '熔断', target: 'circuit breaking' }],
+    });
+    expect(termsOnly.buildConfigMessage().context).toEqual({
+      translation_terms: [{ source: '熔断', target: 'circuit breaking' }],
+    });
+
+    // Parser / formatter round-trip supports ->, =>, →, and = while ignoring blanks/# comments
+    const parsed = parseTranslationTermsText(
+      '\n# Domain terms\n熔断 -> circuit breaking\n限流 => rate limiting\nKestrelDB = KestrelDB\n幂等 → idempotency\nE=mc^2 -> energy formula\ninvalid line\n熔断 -> circuit breaker\n'
+    );
+    expect(parsed).toEqual([
+      { source: '熔断', target: 'circuit breaker' },
+      { source: '限流', target: 'rate limiting' },
+      { source: 'KestrelDB', target: 'KestrelDB' },
+      { source: '幂等', target: 'idempotency' },
+      { source: 'E=mc^2', target: 'energy formula' },
+    ]);
+    expect(formatTranslationTermsText(parsed)).toBe(
+      '熔断 -> circuit breaker\n限流 -> rate limiting\nKestrelDB -> KestrelDB\n幂等 -> idempotency\nE=mc^2 -> energy formula'
+    );
+  });
+
+  it('forwards translationTerms through SonioxTranslationPipeline and hot-swaps only STT on live updates', async () => {
+    const sockets: FakeWebSocket[] = [];
+    const ttsInstances: FakeTtsClient[] = [];
+    const pipeline = new SonioxTranslationPipeline({
+      apiKey: 'snx-pipeline-terms-key',
+      targetLanguage: 'en',
+      translationTerms: [{ source: '熔断', target: 'circuit breaking' }],
+      wsFactory: (url, opts) => {
+        const ws = new FakeWebSocket(url, opts);
+        sockets.push(ws);
+        return ws;
+      },
+      ttsClientFactory: () => {
+        const c = new FakeTtsClient();
+        ttsInstances.push(c);
+        return c;
+      },
+    });
+
+    await pipeline.start();
+    expect(sockets).toHaveLength(1);
+    expect(JSON.parse(sockets[0].sent[0] as string).context).toEqual({
+      translation_terms: [{ source: '熔断', target: 'circuit breaking' }],
+    });
+
+    // Updating translationTerms live hot-swaps ONLY STT and keeps TTS open
+    await pipeline.updateConfig({
+      translationTerms: [
+        { source: '熔断', target: 'circuit breaking' },
+        { source: '限流', target: 'rate limiting' },
+      ],
+    });
+    expect(sockets).toHaveLength(2);
+    expect(sockets[0].closed).toBe(true);
+    expect(ttsInstances[0].closed).toBe(0);
+    expect(JSON.parse(sockets[1].sent[0] as string).context).toEqual({
+      translation_terms: [
+        { source: '熔断', target: 'circuit breaking' },
+        { source: '限流', target: 'rate limiting' },
+      ],
+    });
+
+    // Identical terms (even with surrounding whitespace) do NOT cause an unnecessary reconnect
+    await pipeline.updateConfig({
+      translationTerms: [
+        { source: ' 熔断 ', target: 'circuit breaking' },
+        { source: '限流', target: ' rate limiting ' },
+      ],
+    });
+    expect(sockets).toHaveLength(2);
+
+    // Clearing terms hot-swaps STT without translation_terms
+    await pipeline.updateConfig({ translationTerms: [] });
+    expect(sockets).toHaveLength(3);
+    expect(JSON.parse(sockets[2].sent[0] as string).context).toBeUndefined();
 
     pipeline.stop();
   });

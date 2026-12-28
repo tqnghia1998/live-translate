@@ -5,6 +5,7 @@ import {
   GEMINI_CONFIG,
   type SupportedLanguage,
   type TranslationMode,
+  type TranslationTerm,
   type TtsProvider,
 } from '../config/constants';
 import type { UsageSnapshot } from '../soniox/usageTracker';
@@ -1215,6 +1216,7 @@ export class MediaController {
     geminiModel?: string;
     geminiVoice?: string;
     ttsSpeed: number;
+    translationTerms?: TranslationTerm[];
   }): Promise<boolean> {
     const key = params.apiKey?.trim() || '';
     const cartesiaKey = params.cartesiaApiKey?.trim() || '';
@@ -1258,6 +1260,9 @@ export class MediaController {
         geminiModel: params.geminiModel?.trim() || GEMINI_CONFIG.DEFAULT_MODEL,
         geminiVoice: params.geminiVoice?.trim() || GEMINI_CONFIG.DEFAULT_VOICE,
         ttsSpeed: params.ttsSpeed,
+        ...(params.translationTerms !== undefined
+          ? { translationTerms: params.translationTerms }
+          : {}),
       });
       this.backlogBoostActive = false;
       this.backlogHighSincePerf = 0;

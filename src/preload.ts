@@ -1,7 +1,13 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { AppInfo } from './audio/appDiscovery';
 import type { PlaybackSettings } from './audio/playback';
-import type { ActiveVoiceProvider, SupportedLanguage, TranslationMode, TtsProvider } from './config/constants';
+import type {
+  ActiveVoiceProvider,
+  SupportedLanguage,
+  TranslationMode,
+  TranslationTerm,
+  TtsProvider,
+} from './config/constants';
 import type {
   CapturePreferences,
   RememberedApp,
@@ -57,6 +63,7 @@ export interface TranslatorStateSnapshot {
   geminiVoice: string;
   ttsSpeed: number;
   multiSpeakerVoices: boolean;
+  translationTerms: TranslationTerm[];
   hasApiKey: boolean;
   serverOrigin: string;
   useServer: boolean;
@@ -214,6 +221,7 @@ export interface TranslatorAPI {
     geminiModel?: string;
     geminiVoice?: string;
     ttsSpeed?: number;
+    translationTerms?: TranslationTerm[];
   }): Promise<{ hasCredentials: boolean; providerLabel: string }>;
   togglePin(): Promise<{ pinned: boolean }>;
   getUsageSnapshot(): Promise<UsageSnapshot | null>;

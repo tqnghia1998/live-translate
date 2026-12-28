@@ -17,14 +17,17 @@ import {
   Switch,
   Tabs,
   Text,
+  TextArea,
   TextField,
 } from '@radix-ui/themes';
 import { ChevronDown, ChevronRight, ExternalLink, RotateCcw, X } from 'lucide-react';
 import {
   ELEVENLABS_CONFIG,
   ELEVENLABS_MODELS,
+  formatTranslationTermsText,
   GEMINI_CONFIG,
   GEMINI_VOICES,
+  parseTranslationTermsText,
   type TranslationMode,
   type TtsProvider,
 } from '../../config/constants';
@@ -81,6 +84,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [showGeminiAdvanced, setShowGeminiAdvanced] = useState(false);
   const [ttsProvider, setTtsProvider] = useState<TtsProvider>('soniox');
   const [ttsSpeed, setTtsSpeed] = useState('1.15');
+  const [translationTermsText, setTranslationTermsText] = useState('');
+  const [showGlossary, setShowGlossary] = useState(false);
   const [saving, setSaving] = useState(false);
   const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
   const hydratedRef = useRef(false);
@@ -108,6 +113,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     setGeminiModel(state.geminiModel || GEMINI_CONFIG.DEFAULT_MODEL);
     setGeminiVoice(state.geminiVoice || GEMINI_CONFIG.DEFAULT_VOICE);
     setShowGeminiAdvanced(false);
+    setTranslationTermsText(formatTranslationTermsText(state.translationTerms));
+    setShowGlossary(false);
     void controller.refreshUsage();
   }, [open, state, controller]);
 
@@ -145,6 +152,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         geminiModel,
         geminiVoice,
         ttsSpeed: Number(ttsSpeed) || 1.15,
+        translationTerms: parseTranslationTermsText(translationTermsText),
       });
       if (ok) {
         setApiKey('');
@@ -421,6 +429,52 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                               : 'Enter SONIOX_API_KEY'
                           }
                         />
+                        {(() => {
+                          const parsedCount = parseTranslationTermsText(translationTermsText).length;
+                          return (
+                            <Flex direction="column" gap="2">
+                              <Button
+                                type="button"
+                                size="1"
+                                variant="ghost"
+                                color="gray"
+                                onClick={() => setShowGlossary((v) => !v)}
+                                style={{ alignSelf: 'flex-start', cursor: 'pointer' }}
+                              >
+                                {showGlossary ? (
+                                  <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />
+                                ) : (
+                                  <ChevronRight size={14} strokeWidth={1.75} aria-hidden="true" />
+                                )}
+                                <span>
+                                  {parsedCount > 0
+                                    ? `Glossary (${parsedCount} ${parsedCount === 1 ? 'term' : 'terms'})`
+                                    : 'Glossary (optional)'}
+                                </span>
+                              </Button>
+
+                              {showGlossary && (
+                                <Flex direction="column" gap="1">
+                                  <Text as="label" size="1" color="gray" htmlFor="soniox-translation-terms">
+                                    Translation terms (<Code size="1">source -&gt; target</Code>, one per line)
+                                  </Text>
+                                  <TextArea
+                                    id="soniox-translation-terms"
+                                    size="1"
+                                    rows={3}
+                                    value={translationTermsText}
+                                    onChange={(e) => setTranslationTermsText(e.target.value)}
+                                    placeholder={'熔断 -> circuit breaking\n限流 -> rate limiting'}
+                                    style={{ resize: 'vertical' }}
+                                  />
+                                  <Text size="1" color="gray">
+                                    Sent as <Code size="1">context.translation_terms</Code>. Keep phrasing concise; saving hot-swaps STT live.
+                                  </Text>
+                                </Flex>
+                              )}
+                            </Flex>
+                          );
+                        })()}
                       </Flex>
                     </Card>
 

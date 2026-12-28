@@ -48,6 +48,13 @@ interface GeminiServerMessage {
     interrupted?: boolean;
   };
   error?: { code?: number; message?: string; status?: string };
+  sessionResumptionUpdate?: {
+    newHandle?: string;
+    resumable?: boolean;
+  };
+  goAway?: {
+    timeLeft?: string;
+  };
 }
 
 const WS_OPEN = 1;
@@ -146,6 +153,9 @@ export class GeminiLivePipeline extends EventEmitter implements TranslationPipel
   private activeInputFinalized = false;
   private activeTurnText = '';
   private activeTurnOutputFinalized = false;
+  /** In-memory Gemini Live resumption handle for seamless reconnects / GoAway rotation. */
+  private resumptionHandle: string | null = null;
+  private goAwayPending = false;
 
   constructor(options: GeminiLivePipelineOptions) {
     super();
@@ -228,6 +238,8 @@ export class GeminiLivePipeline extends EventEmitter implements TranslationPipel
     this.stopKeepalive();
     this.pendingPcmChunks = [];
     this.pendingPcmBytes = 0;
+    this.resumptionHandle = null;
+    this.goAwayPending = false;
     this.resetTurnState();
     const prev = this.ws;
     this.ws = null;
@@ -255,6 +267,7 @@ export class GeminiLivePipeline extends EventEmitter implements TranslationPipel
     const prevLanguage = this.targetLanguage;
     this.targetLanguage = language;
     if (this.started) {
+      this.resumptionHandle = null;
       try {
         await this.reconnectNow();
       } catch (err) {
@@ -282,6 +295,8 @@ export class GeminiLivePipeline extends EventEmitter implements TranslationPipel
   resetSpeakerVoices(): void {
     this.pendingPcmChunks = [];
     this.pendingPcmBytes = 0;
+    this.resumptionHandle = null;
+    this.goAwayPending = false;
     this.resetTurnState();
   }
 
@@ -307,6 +322,7 @@ export class GeminiLivePipeline extends EventEmitter implements TranslationPipel
       (this.config.geminiVoice || '').trim() !== prevVoice;
 
     if (this.started && changed) {
+      this.resumptionHandle = null;
       try {
         await this.reconnectNow();
       } catch (err) {
@@ -325,6 +341,7 @@ export class GeminiLivePipeline extends EventEmitter implements TranslationPipel
     this.clearReconnectTimer();
     this.stopKeepalive();
     this.ready = false;
+    this.goAwayPending = false;
     this.pendingPcmChunks = [];
     this.pendingPcmBytes = 0;
     this.resetTurnState();
@@ -379,6 +396,7 @@ export class GeminiLivePipeline extends EventEmitter implements TranslationPipel
       return Promise.reject(sanitizeError(err, apiKey));
     }
     const startMs = performance.now();
+    const attemptedHandle = this.resumptionHandle;
 
     return new Promise<HandshakeTelemetry>((resolve, reject) => {
       let settled = false;
@@ -412,6 +430,10 @@ export class GeminiLivePipeline extends EventEmitter implements TranslationPipel
         safeCloseSocket(ws);
         if (!settled) {
           settled = true;
+          // Drop a rejected/expired resumption handle so the next retry opens a fresh session.
+          if (attemptedHandle && this.resumptionHandle === attemptedHandle) {
+            this.resumptionHandle = null;
+          }
           reject(sanitizeError(err, apiKey));
         }
       };
@@ -460,6 +482,10 @@ export class GeminiLivePipeline extends EventEmitter implements TranslationPipel
                 },
                 systemInstruction: {
                   parts: [{ text: buildInterpreterInstruction(this.targetLanguage) }],
+                },
+                sessionResumption: attemptedHandle ? { handle: attemptedHandle } : {},
+                contextWindowCompression: {
+                  slidingWindow: {},
                 },
                 inputAudioTranscription: {},
                 outputAudioTranscription: {},
@@ -520,8 +546,32 @@ export class GeminiLivePipeline extends EventEmitter implements TranslationPipel
           return;
         }
 
+        if (msg.sessionResumptionUpdate) {
+          const update = msg.sessionResumptionUpdate;
+          if (
+            update.resumable !== false &&
+            typeof update.newHandle === 'string' &&
+            update.newHandle.trim().length > 0
+          ) {
+            this.resumptionHandle = update.newHandle.trim();
+          }
+        }
+
         if (msg.serverContent) {
           this.handleServerContent(msg.serverContent);
+        }
+
+        if (msg.goAway) {
+          if (this.started && epoch === this.lifecycleEpoch && !this.goAwayPending) {
+            this.goAwayPending = true;
+            void this.reconnectNow().catch((err) => {
+              if (this.started && epoch === this.lifecycleEpoch) {
+                this.emit('error', sanitizeError(err, apiKey));
+                this.scheduleReconnect();
+              }
+            });
+          }
+          return;
         }
       });
 

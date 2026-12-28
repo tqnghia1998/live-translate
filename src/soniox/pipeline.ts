@@ -10,6 +10,7 @@ import {
   isSupportedLanguage,
   isValidCartesiaApiKey,
   isValidElevenLabsApiKey,
+  normalizeTranslationTerms,
   SONIOX_CONFIG,
   SONIOX_VOICE_POOLS,
   SupportedLanguage,
@@ -17,7 +18,7 @@ import {
 } from '../config/constants';
 import { CartesiaTtsClient } from '../tts/cartesiaTtsClient';
 import { ElevenLabsTtsClient } from '../tts/elevenLabsTtsClient';
-import { SonioxSttClient, WebSocketFactory } from './sttClient';
+import { appendRollingContext, SonioxSttClient, WebSocketFactory } from './sttClient';
 import { SonioxTtsClient, SonioxTtsClientOptions } from './ttsClient';
 import {
   ConnectionState,
@@ -101,6 +102,8 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
   private lastAudioFrameWallMs = 0;
   private audioClockSamples: Array<{ streamMs: number; wallMs: number }> = [];
   private runtimeSpeedOverride: number | null = null;
+  /** In-memory rolling tail of finalized original speech injected on STT reconnect/hot-swap. */
+  private rollingOriginalContext = '';
 
   constructor(options: SonioxPipelineOptions) {
     super();
@@ -117,6 +120,7 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
       elevenLabsVoiceId: options.elevenLabsVoiceId || ELEVENLABS_CONFIG.DEFAULT_VOICE_ID,
       ttsSpeed: options.ttsSpeed ?? SONIOX_CONFIG.DEFAULT_TTS_SPEED,
       multiSpeakerVoices: options.multiSpeakerVoices ?? true,
+      translationTerms: normalizeTranslationTerms(options.translationTerms),
       sttModel: options.sttModel || SONIOX_CONFIG.STT_MODEL,
       ttsModel: options.ttsModel || SONIOX_CONFIG.TTS_MODEL,
       cartesiaModel: options.cartesiaModel || CARTESIA_CONFIG.TTS_MODEL,
@@ -156,6 +160,7 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     this.latestFinalSourceWallMs = null;
     this.pendingSpeechOnsetMs = null;
     this.awaitingNewUtterance = true;
+    this.rollingOriginalContext = '';
   }
 
   getSpeakerVoiceSnapshot(): SpeakerVoiceSlot[] {
@@ -190,8 +195,15 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     const prevElevenModel = (this.config.elevenLabsModel || '').trim();
     const prevElevenVoice = (this.config.elevenLabsVoiceId || '').trim();
     const prevMultiSpeaker = this.isMultiSpeakerEnabled();
+    const prevTermsKey = JSON.stringify(normalizeTranslationTerms(this.config.translationTerms));
 
-    this.config = { ...this.config, ...patch };
+    this.config = {
+      ...this.config,
+      ...patch,
+      ...(patch.translationTerms !== undefined
+        ? { translationTerms: normalizeTranslationTerms(patch.translationTerms) }
+        : {}),
+    };
 
     const nextKey = (this.config.apiKey || '').trim();
     const nextProvider = this.getActiveTtsProvider();
@@ -202,9 +214,11 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     const nextElevenModel = (this.config.elevenLabsModel || '').trim();
     const nextElevenVoice = (this.config.elevenLabsVoiceId || '').trim();
     const nextMultiSpeaker = this.isMultiSpeakerEnabled();
+    const nextTermsKey = JSON.stringify(normalizeTranslationTerms(this.config.translationTerms));
 
     const sonioxKeyChanged = Boolean(nextKey) && nextKey !== prevKey;
     const multiSpeakerChanged = nextMultiSpeaker !== prevMultiSpeaker;
+    const translationTermsChanged = nextTermsKey !== prevTermsKey;
     const ttsChanged =
       nextProvider !== prevProvider ||
       (nextProvider === 'cartesia' &&
@@ -231,7 +245,7 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
       if (sonioxKeyChanged) {
         await this.hotSwapBothClients();
       } else {
-        if (multiSpeakerChanged) {
+        if (multiSpeakerChanged || translationTermsChanged) {
           await this.hotSwapSttClient();
         }
         if (ttsChanged) {
@@ -394,6 +408,7 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     this.lastAudioFrameWallMs = 0;
     this.audioClockSamples = [];
     this.runtimeSpeedOverride = null;
+    this.rollingOriginalContext = '';
     this.speakerAssigner.reset();
     this.clearSttReconnectTimer();
     this.sttReconnectAttempts = 0;
@@ -426,6 +441,8 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
       apiKey: this.config.apiKey,
       targetLanguage: this.targetLanguage,
       enableSpeakerDiarization: this.isMultiSpeakerEnabled(),
+      contextText: this.rollingOriginalContext || undefined,
+      translationTerms: this.config.translationTerms,
       model: this.config.sttModel,
       wsUrl: this.config.sttWsUrl,
       keepaliveIntervalMs: this.keepaliveIntervalMs,
@@ -612,6 +629,7 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
       apiKey: this.config.apiKey,
       targetLanguage: this.targetLanguage,
       enableSpeakerDiarization: this.isMultiSpeakerEnabled(),
+      translationTerms: this.config.translationTerms,
       model: this.config.sttModel,
       wsUrl: this.config.sttWsUrl,
       keepaliveIntervalMs: this.keepaliveIntervalMs,
@@ -651,6 +669,7 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     const prevTts = this.ttsClient;
 
     this.resetSttClockState();
+    this.rollingOriginalContext = '';
     this.attachSttEvents(nextStt);
     this.attachTtsEvents(nextTts);
     this.sttClient = nextStt;
@@ -742,6 +761,8 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
       apiKey: this.config.apiKey,
       targetLanguage: this.targetLanguage,
       enableSpeakerDiarization: this.isMultiSpeakerEnabled(),
+      contextText: this.rollingOriginalContext || undefined,
+      translationTerms: this.config.translationTerms,
       model: this.config.sttModel,
       wsUrl: this.config.sttWsUrl,
       keepaliveIntervalMs: this.keepaliveIntervalMs,
@@ -833,6 +854,13 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
 
     client.on('inputTranscript', (evt: TranscriptEvent) => {
       const now = Date.now();
+      if (evt.finalText.length > 0) {
+        this.rollingOriginalContext = appendRollingContext(
+          this.rollingOriginalContext,
+          evt.finalText,
+          SONIOX_CONFIG.CONTEXT_MAX_CHARS
+        );
+      }
       const exactWordWallMs =
         typeof evt.firstTokenStartMs === 'number'
           ? this.lookupWallMsForAudioStreamMs(evt.firstTokenStartMs)

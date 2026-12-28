@@ -71,9 +71,11 @@ describe('GeminiLivePipeline', () => {
     );
     expect(sockets[0]._socket.setNoDelay).toHaveBeenCalledWith(true);
 
-    // Verify setup frame
+    // Verify setup frame (including session resumption & sliding-window compression)
     const setupMsg = sockets[0].sent[0] as { setup: Record<string, unknown> };
     expect(setupMsg.setup.model).toBe('models/gemini-2.5-flash-native-audio-preview-12-2025');
+    expect(setupMsg.setup.sessionResumption).toEqual({});
+    expect(setupMsg.setup.contextWindowCompression).toEqual({ slidingWindow: {} });
     expect(setupMsg.setup.inputAudioTranscription).toEqual({});
     expect(setupMsg.setup.outputAudioTranscription).toEqual({});
 
@@ -160,5 +162,120 @@ describe('GeminiLivePipeline', () => {
     await expect(pipeline.start()).rejects.toThrow(/\[REDACTED\]/);
     await expect(pipeline.start()).rejects.not.toThrow(secret);
     expect(pipeline.isWarmed()).toBe(false);
+  });
+
+  it('persists resumable handles across goAway/drops, clears stale handles on rejection, and resets on language/app switch', async () => {
+    vi.useFakeTimers();
+    try {
+      const sockets: FakeGeminiSocket[] = [];
+      let rejectNextSetup = false;
+
+      const pipeline = new GeminiLivePipeline({
+        apiKey: '',
+        translationMode: 'gemini-sts',
+        geminiApiKey: 'gem-resume-key',
+        targetLanguage: 'en',
+        wsFactory: () => {
+          const ws = new FakeGeminiSocket();
+          sockets.push(ws);
+          queueMicrotask(() => {
+            ws.emit('open');
+            queueMicrotask(() => {
+              if (rejectNextSetup) {
+                rejectNextSetup = false;
+                ws.close(1011, 'Session handle expired');
+              } else {
+                ws.emit('message', JSON.stringify({ setupComplete: {} }));
+              }
+            });
+          });
+          return ws;
+        },
+      });
+
+      const errors: Error[] = [];
+      pipeline.on('error', (err: Error) => errors.push(err));
+
+      const startPromise = pipeline.start();
+      await vi.advanceTimersByTimeAsync(10);
+      await startPromise;
+      expect((sockets[0].sent[0] as { setup: Record<string, unknown> }).setup.sessionResumption).toEqual({});
+
+      // Non-resumable update must NOT overwrite a good handle
+      sockets[0].emit(
+        'message',
+        JSON.stringify({ sessionResumptionUpdate: { newHandle: 'handle-v1', resumable: true } })
+      );
+      sockets[0].emit(
+        'message',
+        JSON.stringify({ sessionResumptionUpdate: { newHandle: 'handle-bad', resumable: false } })
+      );
+
+      // Server sends serverContent + goAway together -> delivers final caption AND rotates with handle-v1
+      const finalInputs: string[] = [];
+      pipeline.on('inputTranscript', (e: TranscriptEvent) => {
+        if (e.isFinal) finalInputs.push(e.finalText);
+      });
+      sockets[0].emit(
+        'message',
+        JSON.stringify({
+          serverContent: { inputTranscription: { text: 'Last words', finished: true } },
+          goAway: { timeLeft: '30s' },
+        })
+      );
+      await vi.advanceTimersByTimeAsync(20);
+      expect(finalInputs).toEqual(['Last words']);
+      expect(sockets).toHaveLength(2);
+      expect((sockets[1].sent[0] as { setup: Record<string, unknown> }).setup.sessionResumption).toEqual({
+        handle: 'handle-v1',
+      });
+
+      // Unexpected close after receiving handle-v2 retries with handle-v2
+      sockets[1].emit(
+        'message',
+        JSON.stringify({ sessionResumptionUpdate: { newHandle: 'handle-v2', resumable: true } })
+      );
+      rejectNextSetup = true;
+      sockets[1].close(1006, 'Network drop');
+      await vi.advanceTimersByTimeAsync(1200);
+      expect(sockets).toHaveLength(3);
+      expect((sockets[2].sent[0] as { setup: Record<string, unknown> }).setup.sessionResumption).toEqual({
+        handle: 'handle-v2',
+      });
+
+      // Rejected stale handle clears automatically so the next retry opens a fresh session
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(errors).toHaveLength(1);
+      expect(errors[0].message).toContain('Session handle expired');
+      expect(sockets).toHaveLength(4);
+      expect((sockets[3].sent[0] as { setup: Record<string, unknown> }).setup.sessionResumption).toEqual({});
+
+      // App switch (resetSpeakerVoices) clears any active handle before language switch
+      sockets[3].emit(
+        'message',
+        JSON.stringify({ sessionResumptionUpdate: { newHandle: 'handle-v3', resumable: true } })
+      );
+      pipeline.resetSpeakerVoices();
+      const langSwitch = pipeline.setTargetLanguage('zh');
+      await vi.advanceTimersByTimeAsync(20);
+      await langSwitch;
+      expect(sockets).toHaveLength(5);
+      expect((sockets[4].sent[0] as { setup: Record<string, unknown> }).setup.sessionResumption).toEqual({});
+
+      // Direct language switch also clears any handle from the prior target language
+      sockets[4].emit(
+        'message',
+        JSON.stringify({ sessionResumptionUpdate: { newHandle: 'handle-v4', resumable: true } })
+      );
+      const langSwitch2 = pipeline.setTargetLanguage('vi');
+      await vi.advanceTimersByTimeAsync(20);
+      await langSwitch2;
+      expect(sockets).toHaveLength(6);
+      expect((sockets[5].sent[0] as { setup: Record<string, unknown> }).setup.sessionResumption).toEqual({});
+
+      pipeline.stop();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -35,11 +35,13 @@ import {
   isValidSonioxApiKey,
   normalizeApiBaseUrl,
   normalizeLanguageCode,
+  normalizeTranslationTerms,
   resolveSonioxEndpointEnv,
   SONIOX_CONFIG,
   SUPPORTED_LANGUAGES,
   SupportedLanguage,
   TranslationMode,
+  TranslationTerm,
   TtsProvider,
 } from './config/constants';
 import { GeminiLivePipeline } from './gemini/geminiLivePipeline';
@@ -248,6 +250,11 @@ function loadSavedSettings(): void {
     if (typeof saved.multiSpeakerVoices === 'boolean') {
       sonioxConfig.multiSpeakerVoices = saved.multiSpeakerVoices;
     }
+    if (Array.isArray(saved.translationTerms)) {
+      sonioxConfig.translationTerms = normalizeTranslationTerms(
+        saved.translationTerms as TranslationTerm[]
+      );
+    }
     const rawLang = saved.targetLanguage ?? saved.translation?.targetLanguage;
     if (isSupportedLanguage(rawLang)) {
       targetLanguage = rawLang;
@@ -286,6 +293,7 @@ function saveSettings(): void {
           geminiVoice: sonioxConfig.geminiVoice || GEMINI_CONFIG.DEFAULT_VOICE,
           ttsSpeed: sonioxConfig.ttsSpeed ?? SONIOX_CONFIG.DEFAULT_TTS_SPEED,
           multiSpeakerVoices: sonioxConfig.multiSpeakerVoices !== false,
+          translationTerms: normalizeTranslationTerms(sonioxConfig.translationTerms),
           targetLanguage,
           serverCredentials,
           useServer,
@@ -486,6 +494,7 @@ function getStateSnapshot() {
     geminiVoice: sonioxConfig.geminiVoice || GEMINI_CONFIG.DEFAULT_VOICE,
     ttsSpeed: sonioxConfig.ttsSpeed ?? SONIOX_CONFIG.DEFAULT_TTS_SPEED,
     multiSpeakerVoices: sonioxConfig.multiSpeakerVoices !== false,
+    translationTerms: normalizeTranslationTerms(sonioxConfig.translationTerms),
     hasApiKey: hasValidSonioxKey(),
     serverOrigin: serverCredentials?.origin ?? '',
     useServer,
@@ -2298,10 +2307,12 @@ function registerIpcHandlers(): void {
         geminiModel?: string;
         geminiVoice?: string;
         ttsSpeed?: number;
+        translationTerms?: TranslationTerm[];
       }
     ) => {
       const prevMode = getEffectiveTranslationMode();
       const prevKey = (sonioxConfig.apiKey || '').trim();
+      const prevTermsKey = JSON.stringify(normalizeTranslationTerms(sonioxConfig.translationTerms));
       const prevProvider = getEffectiveTtsProvider();
       const prevCartesiaKey = (sonioxConfig.cartesiaApiKey || '').trim();
       const prevElevenKey = (sonioxConfig.elevenLabsApiKey || '').trim();
@@ -2369,10 +2380,14 @@ function registerIpcHandlers(): void {
       if (typeof params.ttsSpeed === 'number' && Number.isFinite(params.ttsSpeed)) {
         sonioxConfig.ttsSpeed = clampTtsSpeed(params.ttsSpeed);
       }
+      if (params.translationTerms !== undefined) {
+        sonioxConfig.translationTerms = normalizeTranslationTerms(params.translationTerms);
+      }
 
       const modeChanged = getEffectiveTranslationMode() !== prevMode;
       const keyChanged =
         modeChanged ||
+        JSON.stringify(normalizeTranslationTerms(sonioxConfig.translationTerms)) !== prevTermsKey ||
         (sonioxConfig.apiKey || '').trim() !== prevKey ||
         getEffectiveTtsProvider() !== prevProvider ||
         (sonioxConfig.cartesiaApiKey || '').trim() !== prevCartesiaKey ||

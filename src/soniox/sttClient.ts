@@ -4,16 +4,20 @@ import WebSocket, { ClientOptions } from 'ws';
 import {
   AUDIO_CONFIG,
   normalizeLanguageCode,
+  normalizeTranslationTerms,
   SONIOX_CONFIG,
   SupportedLanguage,
 } from '../config/constants';
+export { normalizeTranslationTerms };
 import {
   SameLangWindowEvent,
   SingleDirection,
   SonioxLanguageCode,
   SonioxSttConfigMessage,
+  SonioxSttContext,
   SonioxSttResponseMessage,
   SonioxTranslationConfig,
+  SonioxTranslationTerm,
   SpeakerSegmentEvent,
   TranslatedFinalChunkEvent,
   TranscriptEvent,
@@ -32,6 +36,8 @@ export interface SonioxSttClientOptions {
   apiKey: string;
   targetLanguage: SupportedLanguage;
   enableSpeakerDiarization?: boolean;
+  contextText?: string;
+  translationTerms?: readonly SonioxTranslationTerm[];
   model?: string;
   wsUrl?: string;
   keepaliveIntervalMs?: number;
@@ -52,6 +58,52 @@ export function buildSonioxTranslationConfig(
   return { type: 'one_way', target_language: targetLanguage };
 }
 
+function sliceContextTail(text: string, maxChars: number): string {
+  if (maxChars <= 0 || text.length === 0) return '';
+  if (text.length <= maxChars) return text;
+  let start = text.length - maxChars;
+  // Avoid splitting a UTF-16 surrogate pair
+  const code = text.charCodeAt(start);
+  if (code >= 0xdc00 && code <= 0xdfff) {
+    start += 1;
+    if (start >= text.length) return '';
+  }
+  // If we cut mid-word in space-delimited text, advance to the next word boundary
+  if (start > 0 && !/\s/.test(text[start - 1]) && !/\s/.test(text[start])) {
+    const windowEnd = Math.min(text.length, start + 40);
+    const wsMatch = /\s+/.exec(text.slice(start, windowEnd));
+    if (wsMatch && start + wsMatch.index + wsMatch[0].length < text.length) {
+      start += wsMatch.index + wsMatch[0].length;
+    }
+  }
+  return text.slice(start).replace(/^\s+/, '');
+}
+
+/**
+ * Append a finalized original transcript chunk while keeping the buffer bounded to `maxChars`
+ * and preserving trailing whitespace for natural token concatenation across events.
+ */
+export function appendRollingContext(
+  current: string,
+  chunk: string,
+  maxChars = SONIOX_CONFIG.CONTEXT_MAX_CHARS
+): string {
+  if (!chunk || maxChars <= 0) return current;
+  const combined = `${current}${chunk.replace(/\r\n/g, '\n')}`;
+  if (!combined.trim()) return '';
+  return sliceContextTail(combined, maxChars);
+}
+
+/** Normalize and cap text before sending it in Soniox's initial `context.text` field. */
+export function normalizeContextText(
+  raw: string | undefined,
+  maxChars = SONIOX_CONFIG.CONTEXT_MAX_CHARS
+): string | undefined {
+  if (!raw || maxChars <= 0) return undefined;
+  const bounded = sliceContextTail(raw.replace(/\r\n/g, '\n'), maxChars).trim();
+  return bounded.length > 0 ? bounded : undefined;
+}
+
 /**
  * Persistent Real-Time Speech-to-Text Translation client for Soniox (`stt-rt-v6`).
  *
@@ -66,6 +118,8 @@ export class SonioxSttClient extends EventEmitter {
   private readonly apiKey: string;
   private readonly targetLanguage: SupportedLanguage;
   private readonly enableSpeakerDiarization: boolean;
+  private readonly contextText?: string;
+  private readonly translationTerms: SonioxTranslationTerm[];
   private readonly model: string;
   private readonly wsUrl: string;
   private readonly keepaliveIntervalMs: number;
@@ -84,6 +138,8 @@ export class SonioxSttClient extends EventEmitter {
     this.apiKey = options.apiKey.trim();
     this.targetLanguage = options.targetLanguage;
     this.enableSpeakerDiarization = options.enableSpeakerDiarization ?? true;
+    this.contextText = normalizeContextText(options.contextText);
+    this.translationTerms = normalizeTranslationTerms(options.translationTerms);
     this.model = options.model || SONIOX_CONFIG.STT_MODEL;
     this.wsUrl = options.wsUrl || SONIOX_CONFIG.STT_WS_URL;
     this.keepaliveIntervalMs = options.keepaliveIntervalMs ?? SONIOX_CONFIG.KEEPALIVE_INTERVAL_MS;
@@ -114,6 +170,16 @@ export class SonioxSttClient extends EventEmitter {
     };
     if (this.enableSpeakerDiarization) {
       cfg.enable_speaker_diarization = true;
+    }
+    if (this.contextText || this.translationTerms.length > 0) {
+      const context: SonioxSttContext = {};
+      if (this.contextText) {
+        context.text = this.contextText;
+      }
+      if (this.translationTerms.length > 0) {
+        context.translation_terms = this.translationTerms;
+      }
+      cfg.context = context;
     }
     return cfg;
   }

@@ -1,4 +1,10 @@
-import { ActiveVoiceProvider, SupportedLanguage, TranslationMode, TtsProvider } from '../config/constants';
+import {
+  ActiveVoiceProvider,
+  SupportedLanguage,
+  TranslationMode,
+  TranslationTerm,
+  TtsProvider,
+} from '../config/constants';
 
 export type SonioxLanguageCode = SupportedLanguage;
 export type SingleDirection = string;
@@ -41,6 +47,8 @@ export interface SonioxEndpointConfig {
   ttsSpeed?: number;
   /** Detect different speakers via Soniox diarization and assign pitch-matched distinct voices (default true) */
   multiSpeakerVoices?: boolean;
+  /** Optional Soniox `context.translation_terms` glossary pairs (source -> target) */
+  translationTerms?: SonioxTranslationTerm[];
   sttModel?: string;
   ttsModel?: string;
   cartesiaModel?: string;
@@ -69,6 +77,13 @@ export interface SonioxTranslationConfig {
   target_language: SonioxLanguageCode;
 }
 
+export type SonioxTranslationTerm = TranslationTerm;
+
+export interface SonioxSttContext {
+  text?: string;
+  translation_terms?: SonioxTranslationTerm[];
+}
+
 export interface SonioxSttConfigMessage {
   model: string;
   audio_format: 'pcm_s16le' | 'auto';
@@ -79,6 +94,7 @@ export interface SonioxSttConfigMessage {
   max_endpoint_delay_ms: number;
   endpoint_latency_adjustment_level: number;
   translation: SonioxTranslationConfig;
+  context?: SonioxSttContext;
 }
 
 export interface SonioxSttToken {

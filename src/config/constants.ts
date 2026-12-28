@@ -170,10 +170,66 @@ export const SONIOX_CONFIG = {
   /** Reconnect delay bounds */
   RECONNECT_BASE_MS: 1000,
   RECONNECT_MAX_MS: 15000,
+  /** Rolling original transcript tail injected into `context.text` on reconnect/hot-swap (well under Soniox's ~10k-char cap) */
+  CONTEXT_MAX_CHARS: 2000,
 } as const;
 
 export function clampTtsSpeed(value: number): number {
   return Math.max(0.7, Math.min(1.3, value));
+}
+
+export interface TranslationTerm {
+  source: string;
+  target: string;
+}
+
+export const MAX_TRANSLATION_TERMS = 100;
+
+/** Trim, deduplicate (last wins), and cap Soniox `context.translation_terms`. */
+export function normalizeTranslationTerms(
+  terms: readonly TranslationTerm[] | undefined,
+  maxTerms = MAX_TRANSLATION_TERMS
+): TranslationTerm[] {
+  if (!Array.isArray(terms) || terms.length === 0 || maxTerms <= 0) return [];
+  const bySource = new Map<string, TranslationTerm>();
+  for (const term of terms) {
+    const source = typeof term?.source === 'string' ? term.source.trim() : '';
+    const target = typeof term?.target === 'string' ? term.target.trim() : '';
+    if (!source || !target) continue;
+    bySource.set(source, { source, target });
+  }
+  const list = Array.from(bySource.values());
+  return list.length > maxTerms ? list.slice(0, maxTerms) : list;
+}
+
+/**
+ * Parse one glossary mapping per line (`source -> target`, `=>`, `→`, or `=`).
+ * Blank lines and `#` comments are ignored.
+ */
+export function parseTranslationTermsText(
+  raw: string | undefined,
+  maxTerms = MAX_TRANSLATION_TERMS
+): TranslationTerm[] {
+  if (!raw || maxTerms <= 0) return [];
+  const parsed: TranslationTerm[] = [];
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const match =
+      /\s*(?:->|=>|→)\s*/.exec(line) ?? /\s*=\s*/.exec(line);
+    if (!match || match.index === 0) continue;
+    const source = line.slice(0, match.index).trim();
+    const target = line.slice(match.index + match[0].length).trim();
+    if (!source || !target) continue;
+    parsed.push({ source, target });
+  }
+  return normalizeTranslationTerms(parsed, maxTerms);
+}
+
+export function formatTranslationTermsText(terms: readonly TranslationTerm[] | undefined): string {
+  return normalizeTranslationTerms(terms)
+    .map((t) => `${t.source} -> ${t.target}`)
+    .join('\n');
 }
 
 export function isValidSonioxApiKey(raw: string | undefined): boolean {
