@@ -1,6 +1,12 @@
 import type { AppInfo } from '../audio/appDiscovery';
 import type { RememberedApp, VideoPreset } from '../config/capturePreferences';
-import type { SupportedLanguage, TtsProvider } from '../config/constants';
+import {
+  ELEVENLABS_CONFIG,
+  GEMINI_CONFIG,
+  type SupportedLanguage,
+  type TranslationMode,
+  type TtsProvider,
+} from '../config/constants';
 import type { UsageSnapshot } from '../soniox/usageTracker';
 import type { RoomAudio, RoomSnapshot } from '../share/desktopRooms';
 import type { Speaking } from '../share/protocol';
@@ -1196,33 +1202,61 @@ export class MediaController {
   }
 
   async saveCredentials(params: {
+    translationMode: TranslationMode;
     apiKey?: string;
     ttsProvider: TtsProvider;
     cartesiaApiKey?: string;
+    elevenLabsApiKey?: string;
+    elevenLabsBaseUrl?: string;
+    elevenLabsModel?: string;
+    elevenLabsVoiceId?: string;
+    geminiApiKey?: string;
+    geminiBaseUrl?: string;
+    geminiModel?: string;
+    geminiVoice?: string;
     ttsSpeed: number;
   }): Promise<boolean> {
     const key = params.apiKey?.trim() || '';
     const cartesiaKey = params.cartesiaApiKey?.trim() || '';
+    const elevenLabsKey = params.elevenLabsApiKey?.trim() || '';
+    const geminiKey = params.geminiApiKey?.trim() || '';
 
-    if (!key && !this.state?.hasApiKey && !this.state?.useServer) {
-      this.showToast('warn', 'Enter your SONIOX_API_KEY first.');
-      return false;
-    }
-    if (
-      !this.state?.useServer &&
-      params.ttsProvider === 'cartesia' &&
-      !cartesiaKey &&
-      !this.state?.hasCartesiaKey
-    ) {
-      this.showToast('warn', 'Enter your CARTESIA_API_KEY to use Cartesia Sonic 3.');
-      return false;
+    if (!this.state?.useServer) {
+      if (params.translationMode === 'gemini-sts') {
+        if (!geminiKey && !this.state?.hasGeminiKey) {
+          this.showToast('warn', 'Enter your Gemini API key to use Gemini Live STS.');
+          return false;
+        }
+      } else {
+        if (!key && !this.state?.hasApiKey) {
+          this.showToast('warn', 'Enter your Soniox API key first.');
+          return false;
+        }
+        if (params.ttsProvider === 'cartesia' && !cartesiaKey && !this.state?.hasCartesiaKey) {
+          this.showToast('warn', 'Enter your Cartesia API key to use Cartesia Sonic 3.6.');
+          return false;
+        }
+        if (params.ttsProvider === 'elevenlabs' && !elevenLabsKey && !this.state?.hasElevenLabsKey) {
+          this.showToast('warn', 'Enter your ElevenLabs API key to use ElevenLabs.');
+          return false;
+        }
+      }
     }
 
     try {
       const res = await this.api.setCredentials({
+        translationMode: params.translationMode,
         apiKey: key || undefined,
         ttsProvider: params.ttsProvider,
         cartesiaApiKey: cartesiaKey || undefined,
+        elevenLabsApiKey: elevenLabsKey || undefined,
+        elevenLabsBaseUrl: params.elevenLabsBaseUrl?.trim() || ELEVENLABS_CONFIG.DEFAULT_BASE_URL,
+        elevenLabsModel: params.elevenLabsModel?.trim() || ELEVENLABS_CONFIG.DEFAULT_MODEL,
+        elevenLabsVoiceId: params.elevenLabsVoiceId?.trim() ?? '',
+        geminiApiKey: geminiKey || undefined,
+        geminiBaseUrl: params.geminiBaseUrl?.trim() || GEMINI_CONFIG.DEFAULT_BASE_URL,
+        geminiModel: params.geminiModel?.trim() || GEMINI_CONFIG.DEFAULT_MODEL,
+        geminiVoice: params.geminiVoice?.trim() || GEMINI_CONFIG.DEFAULT_VOICE,
         ttsSpeed: params.ttsSpeed,
       });
       this.backlogBoostActive = false;
@@ -1580,7 +1614,11 @@ export class MediaController {
       this.stageMessage = 'Translation paused.';
     } else if (!snapshot.paused && wasPaused) {
       this.lipSyncMath.resetForNewRun(true);
-      this.lipSyncMath.setProviderPrior(snapshot.activeTtsProvider ?? snapshot.ttsProvider ?? 'soniox');
+      const activeProvider =
+        snapshot.translationMode === 'gemini-sts'
+          ? 'gemini-sts'
+          : (snapshot.activeTtsProvider ?? snapshot.ttsProvider ?? 'soniox');
+      this.lipSyncMath.setProviderPrior(activeProvider);
       if (this.cinemaOpen) {
         this.primeCinemaAudioDelay();
       }
@@ -1591,7 +1629,11 @@ export class MediaController {
         this.updateSyncStatusTooltip();
       }
     } else if (!wasRunning && !snapshot.paused && this.cinemaOpen && this.selectedApp) {
-      this.lipSyncMath.setProviderPrior(snapshot.activeTtsProvider ?? snapshot.ttsProvider ?? 'soniox');
+      const activeProvider =
+        snapshot.translationMode === 'gemini-sts'
+          ? 'gemini-sts'
+          : (snapshot.activeTtsProvider ?? snapshot.ttsProvider ?? 'soniox');
+      this.lipSyncMath.setProviderPrior(activeProvider);
       this.lipSyncMath.resetForNewRun(true);
       this.primeCinemaAudioDelay();
       this.audioEngine.warmUp();
@@ -1599,10 +1641,18 @@ export class MediaController {
     } else if (!wasRunning && !snapshot.paused && !this.cinemaOpen) {
       this.audioEngine.setBackgroundDelayMs(25);
       this.audioEngine.warmUp();
-      this.lipSyncMath.setProviderPrior(snapshot.activeTtsProvider ?? snapshot.ttsProvider ?? 'soniox');
+      const activeProvider =
+        snapshot.translationMode === 'gemini-sts'
+          ? 'gemini-sts'
+          : (snapshot.activeTtsProvider ?? snapshot.ttsProvider ?? 'soniox');
+      this.lipSyncMath.setProviderPrior(activeProvider);
       this.updateSyncStatusTooltip();
     } else if (snapshot.running && !snapshot.paused) {
-      this.lipSyncMath.setProviderPrior(snapshot.activeTtsProvider ?? snapshot.ttsProvider ?? 'soniox');
+      const activeProvider =
+        snapshot.translationMode === 'gemini-sts'
+          ? 'gemini-sts'
+          : (snapshot.activeTtsProvider ?? snapshot.ttsProvider ?? 'soniox');
+      this.lipSyncMath.setProviderPrior(activeProvider);
     }
 
     this.emitChange();

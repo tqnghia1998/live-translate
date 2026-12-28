@@ -1,4 +1,4 @@
-export type LipSyncTtsProvider = 'soniox' | 'cartesia';
+export type LipSyncTtsProvider = 'soniox' | 'cartesia' | 'elevenlabs' | 'gemini-sts';
 
 export interface LipSyncBreakdown {
   translationMs: number;
@@ -69,7 +69,14 @@ export class LiveLipSyncMath {
   setProviderPrior(provider: LipSyncTtsProvider): void {
     if (provider === this.activeProvider) return;
     this.activeProvider = provider;
-    this.fallbackTranslationLatencyMs = provider === 'cartesia' ? 1550 : 2450;
+    this.fallbackTranslationLatencyMs =
+      provider === 'gemini-sts'
+        ? 1400
+        : provider === 'cartesia'
+          ? 1550
+          : provider === 'elevenlabs'
+            ? 1650
+            : 2450;
     this.latencyWindowProvider = provider;
     this.combinedAudioWindow = [];
     this.latencyWindow = [];

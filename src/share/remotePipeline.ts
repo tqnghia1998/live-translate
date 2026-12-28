@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
-import { AUDIO_CONFIG, isSupportedLanguage, type SupportedLanguage, type TtsProvider } from '../config/constants';
+import { AUDIO_CONFIG, isSupportedLanguage, type ActiveVoiceProvider, type SupportedLanguage } from '../config/constants';
 import type {
   PoolStatusEvent,
   SonioxEndpointConfig,
@@ -14,7 +14,7 @@ export class RemoteTranslationPipeline extends EventEmitter implements Translati
   private ws?: WebSocket;
   private pending?: Promise<void>;
   private ready = false;
-  private activeTtsProvider: TtsProvider = 'soniox';
+  private activeTtsProvider: ActiveVoiceProvider = 'soniox';
   private resetEpoch = 0;
   private langReqSeq = 0;
   private pendingLangSwitch?: {
@@ -36,7 +36,7 @@ export class RemoteTranslationPipeline extends EventEmitter implements Translati
   }
 
   getTargetLanguage() { return this.language; }
-  getActiveTtsProvider(): TtsProvider { return this.activeTtsProvider; }
+  getActiveTtsProvider(): ActiveVoiceProvider { return this.activeTtsProvider; }
   isWarmed() { return this.ready; }
   resetSpeakerVoices() {
     this.resetEpoch++;
@@ -74,7 +74,12 @@ export class RemoteTranslationPipeline extends EventEmitter implements Translati
       if (this.ws !== ws || binary || !Buffer.isBuffer(raw)) return;
       const msg = parseMessage(raw);
       if (msg?.type === 'provider') {
-        if (msg.ttsProvider === 'soniox' || msg.ttsProvider === 'cartesia') {
+        if (
+          msg.ttsProvider === 'soniox' ||
+          msg.ttsProvider === 'cartesia' ||
+          msg.ttsProvider === 'elevenlabs' ||
+          msg.ttsProvider === 'gemini-sts'
+        ) {
           this.activeTtsProvider = msg.ttsProvider;
         }
         if (msg.status === 'ready') {

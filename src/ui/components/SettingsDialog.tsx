@@ -11,6 +11,7 @@ import {
   IconButton,
   Kbd,
   SegmentedControl,
+  Select,
   Separator,
   Slider,
   Switch,
@@ -18,8 +19,15 @@ import {
   Text,
   TextField,
 } from '@radix-ui/themes';
-import { ExternalLink, RotateCcw, X } from 'lucide-react';
-import type { TtsProvider } from '../../config/constants';
+import { ChevronDown, ChevronRight, ExternalLink, RotateCcw, X } from 'lucide-react';
+import {
+  ELEVENLABS_CONFIG,
+  ELEVENLABS_MODELS,
+  GEMINI_CONFIG,
+  GEMINI_VOICES,
+  type TranslationMode,
+  type TtsProvider,
+} from '../../config/constants';
 import type { MediaController, UISnapshot } from '../mediaController';
 
 interface SettingsDialogProps {
@@ -58,8 +66,19 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 }) => {
   const { state, usage, viewMode, captionsEnabled, preferredBgmVolumePct } = snapshot;
 
+  const [translationMode, setTranslationMode] = useState<TranslationMode>('modular');
   const [apiKey, setApiKey] = useState('');
   const [cartesiaKey, setCartesiaKey] = useState('');
+  const [elevenLabsKey, setElevenLabsKey] = useState('');
+  const [elevenLabsBaseUrl, setElevenLabsBaseUrl] = useState<string>(ELEVENLABS_CONFIG.DEFAULT_BASE_URL);
+  const [elevenLabsModel, setElevenLabsModel] = useState<string>(ELEVENLABS_CONFIG.DEFAULT_MODEL);
+  const [elevenLabsVoiceId, setElevenLabsVoiceId] = useState('');
+  const [showElevenAdvanced, setShowElevenAdvanced] = useState(false);
+  const [geminiKey, setGeminiKey] = useState('');
+  const [geminiBaseUrl, setGeminiBaseUrl] = useState<string>(GEMINI_CONFIG.DEFAULT_BASE_URL);
+  const [geminiModel, setGeminiModel] = useState<string>(GEMINI_CONFIG.DEFAULT_MODEL);
+  const [geminiVoice, setGeminiVoice] = useState<string>(GEMINI_CONFIG.DEFAULT_VOICE);
+  const [showGeminiAdvanced, setShowGeminiAdvanced] = useState(false);
   const [ttsProvider, setTtsProvider] = useState<TtsProvider>('soniox');
   const [ttsSpeed, setTtsSpeed] = useState('1.15');
   const [saving, setSaving] = useState(false);
@@ -73,11 +92,22 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     }
     if (hydratedRef.current || !state) return;
     hydratedRef.current = true;
+    setTranslationMode(state.translationMode ?? 'modular');
     setTtsProvider(state.ttsProvider ?? 'soniox');
     const savedSpeed = state.ttsSpeed ?? 1.15;
     setTtsSpeed(String(savedSpeed));
     setApiKey('');
     setCartesiaKey('');
+    setElevenLabsKey('');
+    setElevenLabsBaseUrl(state.elevenLabsBaseUrl || ELEVENLABS_CONFIG.DEFAULT_BASE_URL);
+    setElevenLabsModel(state.elevenLabsModel || ELEVENLABS_CONFIG.DEFAULT_MODEL);
+    setElevenLabsVoiceId(state.elevenLabsVoiceId || '');
+    setShowElevenAdvanced(false);
+    setGeminiKey('');
+    setGeminiBaseUrl(state.geminiBaseUrl || GEMINI_CONFIG.DEFAULT_BASE_URL);
+    setGeminiModel(state.geminiModel || GEMINI_CONFIG.DEFAULT_MODEL);
+    setGeminiVoice(state.geminiVoice || GEMINI_CONFIG.DEFAULT_VOICE);
+    setShowGeminiAdvanced(false);
     void controller.refreshUsage();
   }, [open, state, controller]);
 
@@ -102,14 +132,25 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     setSaving(true);
     try {
       const ok = await controller.saveCredentials({
+        translationMode,
         apiKey,
         ttsProvider,
         cartesiaApiKey: cartesiaKey,
+        elevenLabsApiKey: elevenLabsKey,
+        elevenLabsBaseUrl,
+        elevenLabsModel,
+        elevenLabsVoiceId,
+        geminiApiKey: geminiKey,
+        geminiBaseUrl,
+        geminiModel,
+        geminiVoice,
         ttsSpeed: Number(ttsSpeed) || 1.15,
       });
       if (ok) {
         setApiKey('');
         setCartesiaKey('');
+        setElevenLabsKey('');
+        setGeminiKey('');
         onOpenChange(false);
       }
     } finally {
@@ -320,91 +361,352 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           {/* Tab 2: Engine & Keys */}
           <Tabs.Content value="engine">
             <form onSubmit={(e) => void handleSaveEngine(e)}>
-              <Flex direction="column" gap="4">
+              <Flex direction="column" gap="3">
                 <Flex direction="column" gap="1">
-                  <Text as="label" size="2" weight="medium" htmlFor="soniox-api-key">
-                    Soniox API Key
-                  </Text>
-                  <TextField.Root
-                    ref={apiKeyInputRef}
-                    id="soniox-api-key"
-                    type="password"
-                    autoComplete="off"
-                    value={apiKey}
-                    onChange={(e) => setApiKey(e.target.value)}
-                    placeholder={
-                      state?.hasApiKey
-                        ? '•••••••• (saved — enter new key to replace)'
-                        : 'Enter SONIOX_API_KEY'
-                    }
-                  />
-                </Flex>
-
-                <Flex align="center" justify="between" gap="3">
-                  <Text size="2" weight="medium">
-                    Voice Engine
-                  </Text>
-                  <SegmentedControl.Root
-                    size="1"
-                    value={ttsProvider}
-                    onValueChange={(val) =>
-                      setTtsProvider(val === 'cartesia' ? 'cartesia' : 'soniox')
-                    }
-                  >
-                    <SegmentedControl.Item value="soniox" style={{ cursor: 'pointer' }}>
-                      Soniox (tts-rt-v2)
-                    </SegmentedControl.Item>
-                    <SegmentedControl.Item value="cartesia" style={{ cursor: 'pointer' }}>
-                      Cartesia (Sonic 3.6)
-                    </SegmentedControl.Item>
-                  </SegmentedControl.Root>
-                </Flex>
-
-                {ttsProvider === 'cartesia' && (
-                  <Flex direction="column" gap="1">
-                    <Text as="label" size="2" weight="medium" htmlFor="cartesia-api-key">
-                      Cartesia API Key
+                  <Flex align="center" justify="between" gap="3">
+                    <Text size="2" weight="medium">
+                      Pipeline Mode
                     </Text>
-                    <TextField.Root
-                      id="cartesia-api-key"
-                      type="password"
-                      autoComplete="off"
-                      value={cartesiaKey}
-                      onChange={(e) => setCartesiaKey(e.target.value)}
-                      placeholder={
-                        state?.hasCartesiaKey
-                          ? '•••••••• (saved — enter new key to replace)'
-                          : 'Enter CARTESIA_API_KEY'
+                    <SegmentedControl.Root
+                      size="1"
+                      value={translationMode}
+                      onValueChange={(val) =>
+                        setTranslationMode(val === 'gemini-sts' ? 'gemini-sts' : 'modular')
                       }
-                    />
-                  </Flex>
-                )}
-
-                <Flex align="center" justify="between" gap="3">
-                  <Text size="2" weight="medium">
-                    Voice Speed
-                  </Text>
-                  <SegmentedControl.Root
-                    size="1"
-                    value={ttsSpeed}
-                    onValueChange={setTtsSpeed}
-                  >
-                    {!['1', '1.15', '1.3'].includes(ttsSpeed) && (
-                      <SegmentedControl.Item value={ttsSpeed} style={{ cursor: 'pointer' }}>
-                        {ttsSpeed}x
+                    >
+                      <SegmentedControl.Item value="modular" style={{ cursor: 'pointer' }}>
+                        STT + Voice
                       </SegmentedControl.Item>
-                    )}
-                    <SegmentedControl.Item value="1" style={{ cursor: 'pointer' }}>
-                      1.0x
-                    </SegmentedControl.Item>
-                    <SegmentedControl.Item value="1.15" style={{ cursor: 'pointer' }}>
-                      1.15x
-                    </SegmentedControl.Item>
-                    <SegmentedControl.Item value="1.3" style={{ cursor: 'pointer' }}>
-                      1.3x
-                    </SegmentedControl.Item>
-                  </SegmentedControl.Root>
+                      <SegmentedControl.Item value="gemini-sts" style={{ cursor: 'pointer' }}>
+                        Gemini Live STS
+                      </SegmentedControl.Item>
+                    </SegmentedControl.Root>
+                  </Flex>
+                  <Text size="1" color="gray">
+                    {translationMode === 'gemini-sts'
+                      ? 'Direct end-to-end speech-to-speech translation via Gemini Live API.'
+                      : 'Soniox real-time translation paired with your choice of voice engine.'}
+                  </Text>
                 </Flex>
+
+                {translationMode === 'modular' ? (
+                  <>
+                    <Card size="1" variant="surface">
+                      <Flex direction="column" gap="2">
+                        <Flex align="center" justify="between" gap="2">
+                          <Flex align="center" gap="2">
+                            <Text size="2" weight="medium">
+                              Speech &amp; Translation
+                            </Text>
+                            <Badge size="1" variant="soft" color="gray">
+                              Soniox · stt-rt-v6
+                            </Badge>
+                          </Flex>
+                          {state?.hasApiKey && (
+                            <Badge size="1" variant="soft" color="teal">
+                              Saved
+                            </Badge>
+                          )}
+                        </Flex>
+                        <TextField.Root
+                          ref={apiKeyInputRef}
+                          id="soniox-api-key"
+                          type="password"
+                          autoComplete="off"
+                          value={apiKey}
+                          onChange={(e) => setApiKey(e.target.value)}
+                          placeholder={
+                            state?.hasApiKey
+                              ? '•••••••• (saved — enter new key to replace)'
+                              : 'Enter SONIOX_API_KEY'
+                          }
+                        />
+                      </Flex>
+                    </Card>
+
+                    <Card size="1" variant="surface">
+                      <Flex direction="column" gap="3">
+                        <Flex align="center" justify="between" gap="2">
+                          <Text size="2" weight="medium">
+                            Voice Output
+                          </Text>
+                          {((ttsProvider === 'soniox' && state?.hasApiKey) ||
+                            (ttsProvider === 'cartesia' && state?.hasCartesiaKey) ||
+                            (ttsProvider === 'elevenlabs' && state?.hasElevenLabsKey)) && (
+                            <Badge size="1" variant="soft" color="teal">
+                              Saved
+                            </Badge>
+                          )}
+                        </Flex>
+
+                        <SegmentedControl.Root
+                          size="1"
+                          value={ttsProvider}
+                          onValueChange={(val) => {
+                            if (val === 'soniox' || val === 'cartesia' || val === 'elevenlabs') {
+                              setTtsProvider(val);
+                            }
+                          }}
+                          style={{ width: '100%' }}
+                        >
+                          <SegmentedControl.Item value="soniox" style={{ cursor: 'pointer' }}>
+                            Soniox
+                          </SegmentedControl.Item>
+                          <SegmentedControl.Item value="cartesia" style={{ cursor: 'pointer' }}>
+                            Cartesia
+                          </SegmentedControl.Item>
+                          <SegmentedControl.Item value="elevenlabs" style={{ cursor: 'pointer' }}>
+                            ElevenLabs
+                          </SegmentedControl.Item>
+                        </SegmentedControl.Root>
+
+                        {ttsProvider === 'soniox' && (
+                          <Text size="1" color="gray">
+                            Uses your Soniox API key above (<Code size="1">tts-rt-v2</Code>).
+                          </Text>
+                        )}
+
+                        {ttsProvider === 'cartesia' && (
+                          <Flex direction="column" gap="1">
+                            <Text as="label" size="1" color="gray" htmlFor="cartesia-api-key">
+                              Cartesia API Key (<Code size="1">sonic-3.6</Code>)
+                            </Text>
+                            <TextField.Root
+                              id="cartesia-api-key"
+                              type="password"
+                              autoComplete="off"
+                              value={cartesiaKey}
+                              onChange={(e) => setCartesiaKey(e.target.value)}
+                              placeholder={
+                                state?.hasCartesiaKey
+                                  ? '•••••••• (saved — enter new key to replace)'
+                                  : 'Enter CARTESIA_API_KEY'
+                              }
+                            />
+                          </Flex>
+                        )}
+
+                        {ttsProvider === 'elevenlabs' && (
+                          <Flex direction="column" gap="2">
+                            <Flex direction="column" gap="1">
+                              <Text as="label" size="1" color="gray" htmlFor="elevenlabs-api-key">
+                                ElevenLabs API Key
+                              </Text>
+                              <TextField.Root
+                                id="elevenlabs-api-key"
+                                type="password"
+                                autoComplete="off"
+                                value={elevenLabsKey}
+                                onChange={(e) => setElevenLabsKey(e.target.value)}
+                                placeholder={
+                                  state?.hasElevenLabsKey
+                                    ? '•••••••• (saved — enter new key to replace)'
+                                    : 'Enter ELEVENLABS_API_KEY'
+                                }
+                              />
+                            </Flex>
+
+                            <Flex direction="column" gap="1">
+                              <Text as="label" size="1" color="gray" htmlFor="elevenlabs-base-url">
+                                API Base URL
+                              </Text>
+                              <TextField.Root
+                                id="elevenlabs-base-url"
+                                type="url"
+                                autoComplete="off"
+                                value={elevenLabsBaseUrl}
+                                onChange={(e) => setElevenLabsBaseUrl(e.target.value)}
+                                placeholder={ELEVENLABS_CONFIG.DEFAULT_BASE_URL}
+                              />
+                            </Flex>
+
+                            <Button
+                              type="button"
+                              size="1"
+                              variant="ghost"
+                              color="gray"
+                              onClick={() => setShowElevenAdvanced((v) => !v)}
+                              style={{ alignSelf: 'flex-start', cursor: 'pointer' }}
+                            >
+                              {showElevenAdvanced ? (
+                                <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />
+                              ) : (
+                                <ChevronRight size={14} strokeWidth={1.75} aria-hidden="true" />
+                              )}
+                              <span>Advanced (Model &amp; Voice ID)</span>
+                            </Button>
+
+                            {showElevenAdvanced && (
+                              <Flex direction="column" gap="2">
+                                <Flex align="center" justify="between" gap="3">
+                                  <Text size="1" color="gray">
+                                    Model
+                                  </Text>
+                                  <Select.Root
+                                    size="1"
+                                    value={elevenLabsModel}
+                                    onValueChange={setElevenLabsModel}
+                                  >
+                                    <Select.Trigger variant="soft" color="gray" />
+                                    <Select.Content>
+                                      {ELEVENLABS_MODELS.map((m) => (
+                                        <Select.Item key={m.id} value={m.id}>
+                                          {m.label}
+                                        </Select.Item>
+                                      ))}
+                                    </Select.Content>
+                                  </Select.Root>
+                                </Flex>
+
+                                <Flex direction="column" gap="1">
+                                  <Text as="label" size="1" color="gray" htmlFor="elevenlabs-voice-id">
+                                    Default Voice ID (optional)
+                                  </Text>
+                                  <TextField.Root
+                                    id="elevenlabs-voice-id"
+                                    type="text"
+                                    autoComplete="off"
+                                    value={elevenLabsVoiceId}
+                                    onChange={(e) => setElevenLabsVoiceId(e.target.value)}
+                                    placeholder={ELEVENLABS_CONFIG.DEFAULT_VOICE_ID}
+                                  />
+                                </Flex>
+                              </Flex>
+                            )}
+                          </Flex>
+                        )}
+
+                        <Flex align="center" justify="between" gap="3" pt="1">
+                          <Text size="2" weight="medium">
+                            Voice Speed
+                          </Text>
+                          <SegmentedControl.Root
+                            size="1"
+                            value={ttsSpeed}
+                            onValueChange={setTtsSpeed}
+                          >
+                            {!['1', '1.15', '1.3'].includes(ttsSpeed) && (
+                              <SegmentedControl.Item value={ttsSpeed} style={{ cursor: 'pointer' }}>
+                                {ttsSpeed}x
+                              </SegmentedControl.Item>
+                            )}
+                            <SegmentedControl.Item value="1" style={{ cursor: 'pointer' }}>
+                              1.0x
+                            </SegmentedControl.Item>
+                            <SegmentedControl.Item value="1.15" style={{ cursor: 'pointer' }}>
+                              1.15x
+                            </SegmentedControl.Item>
+                            <SegmentedControl.Item value="1.3" style={{ cursor: 'pointer' }}>
+                              1.3x
+                            </SegmentedControl.Item>
+                          </SegmentedControl.Root>
+                        </Flex>
+                      </Flex>
+                    </Card>
+                  </>
+                ) : (
+                  <Card size="1" variant="surface">
+                    <Flex direction="column" gap="3">
+                      <Flex align="center" justify="between" gap="2">
+                        <Flex align="center" gap="2">
+                          <Text size="2" weight="medium">
+                            Gemini Live API
+                          </Text>
+                          <Badge size="1" variant="soft" color="teal">
+                            Speech-to-Speech
+                          </Badge>
+                        </Flex>
+                        {state?.hasGeminiKey && (
+                          <Badge size="1" variant="soft" color="teal">
+                            Saved
+                          </Badge>
+                        )}
+                      </Flex>
+
+                      <Flex direction="column" gap="1">
+                        <Text as="label" size="1" color="gray" htmlFor="gemini-api-key">
+                          Gemini API Key
+                        </Text>
+                        <TextField.Root
+                          ref={apiKeyInputRef}
+                          id="gemini-api-key"
+                          type="password"
+                          autoComplete="off"
+                          value={geminiKey}
+                          onChange={(e) => setGeminiKey(e.target.value)}
+                          placeholder={
+                            state?.hasGeminiKey
+                              ? '•••••••• (saved — enter new key to replace)'
+                              : 'Enter GEMINI_API_KEY'
+                          }
+                        />
+                      </Flex>
+
+                      <Flex align="center" justify="between" gap="3">
+                        <Text size="2" weight="medium">
+                          Voice
+                        </Text>
+                        <Select.Root size="1" value={geminiVoice} onValueChange={setGeminiVoice}>
+                          <Select.Trigger variant="soft" color="gray" />
+                          <Select.Content>
+                            {GEMINI_VOICES.map((v) => (
+                              <Select.Item key={v} value={v}>
+                                {v}
+                              </Select.Item>
+                            ))}
+                          </Select.Content>
+                        </Select.Root>
+                      </Flex>
+
+                      <Button
+                        type="button"
+                        size="1"
+                        variant="ghost"
+                        color="gray"
+                        onClick={() => setShowGeminiAdvanced((v) => !v)}
+                        style={{ alignSelf: 'flex-start', cursor: 'pointer' }}
+                      >
+                        {showGeminiAdvanced ? (
+                          <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />
+                        ) : (
+                          <ChevronRight size={14} strokeWidth={1.75} aria-hidden="true" />
+                        )}
+                        <span>Advanced (Model &amp; Base URL)</span>
+                      </Button>
+
+                      {showGeminiAdvanced && (
+                        <Flex direction="column" gap="2">
+                          <Flex direction="column" gap="1">
+                            <Text as="label" size="1" color="gray" htmlFor="gemini-model">
+                              Live Model
+                            </Text>
+                            <TextField.Root
+                              id="gemini-model"
+                              type="text"
+                              autoComplete="off"
+                              value={geminiModel}
+                              onChange={(e) => setGeminiModel(e.target.value)}
+                              placeholder={GEMINI_CONFIG.DEFAULT_MODEL}
+                            />
+                          </Flex>
+                          <Flex direction="column" gap="1">
+                            <Text as="label" size="1" color="gray" htmlFor="gemini-base-url">
+                              API Base URL
+                            </Text>
+                            <TextField.Root
+                              id="gemini-base-url"
+                              type="url"
+                              autoComplete="off"
+                              value={geminiBaseUrl}
+                              onChange={(e) => setGeminiBaseUrl(e.target.value)}
+                              placeholder={GEMINI_CONFIG.DEFAULT_BASE_URL}
+                            />
+                          </Flex>
+                        </Flex>
+                      )}
+                    </Flex>
+                  </Card>
+                )}
 
                 <Separator size="4" />
 

@@ -1,5 +1,6 @@
 import WebSocket from 'ws';
-import type { SupportedLanguage, TtsProvider } from '../config/constants';
+import type { ActiveVoiceProvider, SupportedLanguage } from '../config/constants';
+import { GeminiLivePipeline } from '../gemini/geminiLivePipeline';
 import { applyTranslationControls } from '../soniox/controls';
 import { SonioxTranslationPipeline, type SonioxPipelineOptions } from '../soniox/pipeline';
 import type {
@@ -8,6 +9,7 @@ import type {
   SonioxEndpointConfig,
   TranscriptEvent,
   TranslatedAudioEvent,
+  TranslationPipelineLike,
   TranslationRuntimeControls,
 } from '../soniox/types';
 import type { ProviderStatus } from './protocol';
@@ -24,7 +26,7 @@ export interface SharedAudio {
 export type TranslationControls = TranslationRuntimeControls;
 
 export interface ProviderMeta {
-  ttsProvider?: TtsProvider;
+  ttsProvider?: ActiveVoiceProvider;
 }
 
 export interface PersonalTranslation extends TranslationControls {
@@ -71,7 +73,7 @@ export function sonioxTranslation(
           multiSpeakerVoices: personal.multiSpeakerVoices,
         }
       : {};
-    let pipeline: SonioxTranslationPipeline | undefined;
+    let pipeline: TranslationPipelineLike | undefined;
     let dispose: (() => void) | undefined;
     let stopped = false;
     let retry: NodeJS.Timeout | undefined;
@@ -82,21 +84,30 @@ export function sonioxTranslation(
       status('connecting');
       const sockets = new Set<WebSocket>();
       const baseWsFactory = pipelineOptions?.wsFactory;
-      const client = new SonioxTranslationPipeline({
-        ...sessionEndpointConfig,
-        targetLanguage: activeLanguage,
-        multiSpeakerVoices:
-          controls.multiSpeakerVoices ?? (personal ? sessionEndpointConfig.multiSpeakerVoices ?? true : false),
-        ttsEnabled: controls.ttsEnabled,
-        ttsSpeed: controls.ttsSpeed ?? sessionEndpointConfig.ttsSpeed,
-        ttsClientFactory: pipelineOptions?.ttsClientFactory,
-        wsFactory: (url, options) => {
-          const socket = baseWsFactory ? baseWsFactory(url, options) : new WebSocket(url, options);
-          sockets.add(socket as WebSocket);
-          socket.once('close', () => sockets.delete(socket as WebSocket));
-          return socket;
-        },
-      });
+      const wsFactory = (url: string, options: WebSocket.ClientOptions = {}) => {
+        const socket = baseWsFactory ? baseWsFactory(url, options) : new WebSocket(url, options);
+        sockets.add(socket as WebSocket);
+        socket.once('close', () => sockets.delete(socket as WebSocket));
+        return socket;
+      };
+      const client: TranslationPipelineLike =
+        sessionEndpointConfig.translationMode === 'gemini-sts'
+          ? new GeminiLivePipeline({
+              ...sessionEndpointConfig,
+              targetLanguage: activeLanguage,
+              ttsEnabled: controls.ttsEnabled,
+              wsFactory,
+            })
+          : new SonioxTranslationPipeline({
+              ...sessionEndpointConfig,
+              targetLanguage: activeLanguage,
+              multiSpeakerVoices:
+                controls.multiSpeakerVoices ?? (personal ? sessionEndpointConfig.multiSpeakerVoices ?? true : false),
+              ttsEnabled: controls.ttsEnabled,
+              ttsSpeed: controls.ttsSpeed ?? sessionEndpointConfig.ttsSpeed,
+              ttsClientFactory: pipelineOptions?.ttsClientFactory,
+              wsFactory,
+            });
       pipeline = client;
       // Apply synchronous runtime flags before `start()` so TTS creation sees the exact speed override.
       // Original, same-language speech is already audible in the call for Rooms.

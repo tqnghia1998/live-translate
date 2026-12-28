@@ -5,14 +5,18 @@ import {
   CARTESIA_VOICE_POOLS,
   clampTtsSpeed,
   DEFAULT_TARGET_LANGUAGE,
+  ELEVENLABS_CONFIG,
+  ELEVENLABS_VOICE_POOLS,
   isSupportedLanguage,
   isValidCartesiaApiKey,
+  isValidElevenLabsApiKey,
   SONIOX_CONFIG,
   SONIOX_VOICE_POOLS,
   SupportedLanguage,
   TtsProvider,
 } from '../config/constants';
 import { CartesiaTtsClient } from '../tts/cartesiaTtsClient';
+import { ElevenLabsTtsClient } from '../tts/elevenLabsTtsClient';
 import { SonioxSttClient, WebSocketFactory } from './sttClient';
 import { SonioxTtsClient, SonioxTtsClientOptions } from './ttsClient';
 import {
@@ -102,10 +106,15 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     super();
     this.ttsEnabled = options.ttsEnabled ?? true;
     this.config = {
+      translationMode: options.translationMode ?? 'modular',
       apiKey: options.apiKey,
       ttsProvider: options.ttsProvider ?? 'soniox',
       cartesiaApiKey: options.cartesiaApiKey ?? '',
       cartesiaVoiceId: options.cartesiaVoiceId || CARTESIA_CONFIG.DEFAULT_VOICE_ID,
+      elevenLabsApiKey: options.elevenLabsApiKey ?? '',
+      elevenLabsBaseUrl: options.elevenLabsBaseUrl || ELEVENLABS_CONFIG.DEFAULT_BASE_URL,
+      elevenLabsModel: options.elevenLabsModel || ELEVENLABS_CONFIG.DEFAULT_MODEL,
+      elevenLabsVoiceId: options.elevenLabsVoiceId || ELEVENLABS_CONFIG.DEFAULT_VOICE_ID,
       ttsSpeed: options.ttsSpeed ?? SONIOX_CONFIG.DEFAULT_TTS_SPEED,
       multiSpeakerVoices: options.multiSpeakerVoices ?? true,
       sttModel: options.sttModel || SONIOX_CONFIG.STT_MODEL,
@@ -125,9 +134,13 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
   }
 
   getActiveTtsProvider(): TtsProvider {
-    return this.config.ttsProvider === 'cartesia' && isValidCartesiaApiKey(this.config.cartesiaApiKey)
-      ? 'cartesia'
-      : 'soniox';
+    if (this.config.ttsProvider === 'elevenlabs' && isValidElevenLabsApiKey(this.config.elevenLabsApiKey)) {
+      return 'elevenlabs';
+    }
+    if (this.config.ttsProvider === 'cartesia' && isValidCartesiaApiKey(this.config.cartesiaApiKey)) {
+      return 'cartesia';
+    }
+    return 'soniox';
   }
 
   isMultiSpeakerEnabled(): boolean {
@@ -172,6 +185,10 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     const prevProvider = this.getActiveTtsProvider();
     const prevCartesiaKey = (this.config.cartesiaApiKey || '').trim();
     const prevCartesiaVoice = (this.config.cartesiaVoiceId || '').trim();
+    const prevElevenKey = (this.config.elevenLabsApiKey || '').trim();
+    const prevElevenBase = (this.config.elevenLabsBaseUrl || '').trim();
+    const prevElevenModel = (this.config.elevenLabsModel || '').trim();
+    const prevElevenVoice = (this.config.elevenLabsVoiceId || '').trim();
     const prevMultiSpeaker = this.isMultiSpeakerEnabled();
 
     this.config = { ...this.config, ...patch };
@@ -180,6 +197,10 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     const nextProvider = this.getActiveTtsProvider();
     const nextCartesiaKey = (this.config.cartesiaApiKey || '').trim();
     const nextCartesiaVoice = (this.config.cartesiaVoiceId || '').trim();
+    const nextElevenKey = (this.config.elevenLabsApiKey || '').trim();
+    const nextElevenBase = (this.config.elevenLabsBaseUrl || '').trim();
+    const nextElevenModel = (this.config.elevenLabsModel || '').trim();
+    const nextElevenVoice = (this.config.elevenLabsVoiceId || '').trim();
     const nextMultiSpeaker = this.isMultiSpeakerEnabled();
 
     const sonioxKeyChanged = Boolean(nextKey) && nextKey !== prevKey;
@@ -187,7 +208,12 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     const ttsChanged =
       nextProvider !== prevProvider ||
       (nextProvider === 'cartesia' &&
-        (nextCartesiaKey !== prevCartesiaKey || nextCartesiaVoice !== prevCartesiaVoice));
+        (nextCartesiaKey !== prevCartesiaKey || nextCartesiaVoice !== prevCartesiaVoice)) ||
+      (nextProvider === 'elevenlabs' &&
+        (nextElevenKey !== prevElevenKey ||
+          nextElevenBase !== prevElevenBase ||
+          nextElevenModel !== prevElevenModel ||
+          nextElevenVoice !== prevElevenVoice));
 
     if (multiSpeakerChanged) {
       this.speakerAssigner.setEnabled(nextMultiSpeaker);
@@ -459,6 +485,23 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
       });
     }
 
+    if (this.getActiveTtsProvider() === 'elevenlabs') {
+      return new ElevenLabsTtsClient({
+        apiKey: (this.config.elevenLabsApiKey || '').trim(),
+        initialLanguage: this.targetLanguage,
+        baseUrl: this.config.elevenLabsBaseUrl,
+        model: this.config.elevenLabsModel,
+        voiceId: this.config.elevenLabsVoiceId,
+        speed: effectiveSpeed,
+        voiceResolver: (speakerId) => {
+          const slot = this.speakerAssigner.resolveSlot(speakerId);
+          if (!slot) return undefined;
+          const pool = ELEVENLABS_VOICE_POOLS[slot.gender];
+          return pool[slot.index % pool.length];
+        },
+      });
+    }
+
     if (this.getActiveTtsProvider() === 'cartesia') {
       return new CartesiaTtsClient({
         apiKey: (this.config.cartesiaApiKey || '').trim(),
@@ -627,9 +670,10 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
   }
 
   private getRegionLabel(): string {
-    return this.getActiveTtsProvider() === 'cartesia'
-      ? 'soniox:stt-v6+cartesia:sonic-3.6'
-      : 'soniox:stt-v6+tts-v2';
+    const provider = this.getActiveTtsProvider();
+    if (provider === 'elevenlabs') return `soniox:stt-v6+elevenlabs:${this.config.elevenLabsModel || ELEVENLABS_CONFIG.DEFAULT_MODEL}`;
+    if (provider === 'cartesia') return 'soniox:stt-v6+cartesia:sonic-3.6';
+    return 'soniox:stt-v6+tts-v2';
   }
 
   private teardownTtsClient(): void {
@@ -909,11 +953,13 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
 
     client.on('creditsExhausted', () => {
       if (this.ttsClient !== client || !this.started) return;
-      if (this.getActiveTtsProvider() === 'cartesia' && (this.config.apiKey || '').trim()) {
+      const activeProvider = this.getActiveTtsProvider();
+      if ((activeProvider === 'cartesia' || activeProvider === 'elevenlabs') && (this.config.apiKey || '').trim()) {
+        const label = activeProvider === 'elevenlabs' ? 'ElevenLabs' : 'Cartesia';
         this.config = { ...this.config, ttsProvider: 'soniox' };
         this.emit(
           'fallback',
-          'Cartesia credits exhausted (HTTP 402) — switched automatically to Soniox TTS (tts-rt-v2).'
+          `${label} credits exhausted — switched automatically to Soniox TTS (tts-rt-v2).`
         );
         void this.hotSwapTtsClient().catch((err) => {
           this.emit('error', err instanceof Error ? err : new Error(String(err)));
@@ -991,7 +1037,9 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
       SONIOX_CONFIG.RECONNECT_BASE_MS * Math.pow(2, this.ttsReconnectAttempts - 1),
       SONIOX_CONFIG.RECONNECT_MAX_MS
     );
-    const ttsLabel = this.getActiveTtsProvider() === 'cartesia' ? 'Cartesia TTS' : 'Soniox TTS';
+    const activeTts = this.getActiveTtsProvider();
+    const ttsLabel =
+      activeTts === 'elevenlabs' ? 'ElevenLabs TTS' : activeTts === 'cartesia' ? 'Cartesia TTS' : 'Soniox TTS';
     this.emitStatus('reconnecting', `Reconnecting ${ttsLabel} in ${Math.round(delay / 1000)}s...`);
 
     this.ttsReconnectTimer = setTimeout(() => {

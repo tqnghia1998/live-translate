@@ -1,7 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { AppInfo } from './audio/appDiscovery';
 import type { PlaybackSettings } from './audio/playback';
-import type { SupportedLanguage, TtsProvider } from './config/constants';
+import type { ActiveVoiceProvider, SupportedLanguage, TranslationMode, TtsProvider } from './config/constants';
 import type {
   CapturePreferences,
   RememberedApp,
@@ -43,9 +43,18 @@ export interface TranslatorStateSnapshot {
   targetLanguage: SupportedLanguage;
   hasCredentials: boolean;
   providerLabel: string;
+  translationMode: TranslationMode;
   ttsProvider: TtsProvider;
-  activeTtsProvider?: TtsProvider;
+  activeTtsProvider?: ActiveVoiceProvider;
   hasCartesiaKey: boolean;
+  hasElevenLabsKey: boolean;
+  elevenLabsBaseUrl: string;
+  elevenLabsModel: string;
+  elevenLabsVoiceId: string;
+  hasGeminiKey: boolean;
+  geminiBaseUrl: string;
+  geminiModel: string;
+  geminiVoice: string;
   ttsSpeed: number;
   multiSpeakerVoices: boolean;
   hasApiKey: boolean;
@@ -192,9 +201,18 @@ export interface TranslatorAPI {
   setMultiSpeakerVoices(enabled: boolean): Promise<boolean>;
   setBacklogSpeedBoost(boost: boolean): void;
   setCredentials(params: {
+    translationMode?: TranslationMode;
     apiKey?: string;
     ttsProvider?: TtsProvider;
     cartesiaApiKey?: string;
+    elevenLabsApiKey?: string;
+    elevenLabsBaseUrl?: string;
+    elevenLabsModel?: string;
+    elevenLabsVoiceId?: string;
+    geminiApiKey?: string;
+    geminiBaseUrl?: string;
+    geminiModel?: string;
+    geminiVoice?: string;
     ttsSpeed?: number;
   }): Promise<{ hasCredentials: boolean; providerLabel: string }>;
   togglePin(): Promise<{ pinned: boolean }>;

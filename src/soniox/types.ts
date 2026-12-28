@@ -1,4 +1,4 @@
-import { SupportedLanguage, TtsProvider } from '../config/constants';
+import { ActiveVoiceProvider, SupportedLanguage, TranslationMode, TtsProvider } from '../config/constants';
 
 export type SonioxLanguageCode = SupportedLanguage;
 export type SingleDirection = string;
@@ -12,13 +12,31 @@ export type ConnectionState =
   | 'error';
 
 export interface SonioxEndpointConfig {
+  /** Pipeline mode: 'modular' (Soniox STT + selectable TTS) or 'gemini-sts' (Gemini Live Speech-to-Speech) */
+  translationMode?: TranslationMode;
   apiKey: string;
-  /** Active TTS engine: 'soniox' (tts-rt-v2) or 'cartesia' (sonic-3) */
+  /** Active TTS engine in modular mode: 'soniox', 'cartesia', or 'elevenlabs' */
   ttsProvider?: TtsProvider;
   /** Optional Cartesia API key when ttsProvider === 'cartesia' */
   cartesiaApiKey?: string;
-  /** Optional Cartesia multilingual voice UUID (defaults to Jacqueline) */
+  /** Optional Cartesia multilingual voice UUID */
   cartesiaVoiceId?: string;
+  /** Optional ElevenLabs API key when ttsProvider === 'elevenlabs' */
+  elevenLabsApiKey?: string;
+  /** Optional ElevenLabs custom base URL (default https://api.elevenlabs.io) */
+  elevenLabsBaseUrl?: string;
+  /** Optional ElevenLabs model ID (default eleven_flash_v2_5) */
+  elevenLabsModel?: string;
+  /** Optional ElevenLabs voice ID (default Sarah) */
+  elevenLabsVoiceId?: string;
+  /** Optional Gemini API key when translationMode === 'gemini-sts' */
+  geminiApiKey?: string;
+  /** Optional Gemini custom base URL (default https://generativelanguage.googleapis.com) */
+  geminiBaseUrl?: string;
+  /** Optional Gemini Live native audio model ID */
+  geminiModel?: string;
+  /** Optional Gemini Live prebuilt voice name (default Kore) */
+  geminiVoice?: string;
   /** Speaking speed multiplier (0.7..1.3, default 1.15) */
   ttsSpeed?: number;
   /** Detect different speakers via Soniox diarization and assign pitch-matched distinct voices (default true) */
@@ -32,7 +50,7 @@ export interface SonioxEndpointConfig {
 }
 
 export interface HandshakeTelemetry {
-  provider: 'soniox';
+  provider: 'soniox' | 'gemini-sts';
   regionLabel: string;
   /** STT WebSocket DNS + TLS + Upgrade time (ms) */
   sttHandshakeMs: number;
@@ -170,7 +188,7 @@ export interface TranslationPipelineLike {
   removeListener(event: string | symbol, listener: (...args: any[]) => void): this;
   removeAllListeners(eventName?: string | symbol): this;
   getTargetLanguage(): SupportedLanguage;
-  getActiveTtsProvider(): TtsProvider;
+  getActiveTtsProvider(): ActiveVoiceProvider;
   isWarmed(): boolean;
   start(): Promise<HandshakeTelemetry | void>;
   stop(): void;
