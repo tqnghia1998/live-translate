@@ -32,6 +32,7 @@ import {
   type LipSyncBreakdown,
 } from './lipSyncMath';
 import { WebAudioPlaybackEngine } from './audioEngine';
+import { isTauriRuntime, sendStickyDelay, type StickyFrameStats } from './tauriBridge';
 
 const BACKLOG_BOOST_ON_QUEUE_MS = 750;
 const BACKLOG_BOOST_HOLD_MS = 300;
@@ -421,6 +422,8 @@ export class MediaController {
   private fpsWindowStart = performance.now();
   private lastTickMs = performance.now();
   private lastStatusUiUpdateMs = 0;
+  private lastStickyStatusUiUpdateMs = 0;
+  private lastSentStickyDelayMs = -1;
   private lastPillSeverity: 'synced' | 'warn' | 'lag' = 'synced';
   private currentFps = 0;
   private hasRenderedFirstFrame = false;
@@ -553,6 +556,10 @@ export class MediaController {
     if (canvas && this.videoCtx && this.lastRenderedFrame) {
       this.drawFrameToCanvas(this.lastRenderedFrame);
     }
+  }
+
+  getVideoDelayMs(): number {
+    return this.delayQueue.getDelayMs();
   }
 
   private drawFrameToCanvas(frame: VideoFrame): void {
@@ -1279,6 +1286,12 @@ export class MediaController {
         this.updateSyncStatusTooltip();
       } else if (prevMode !== mode && this.cinemaOpen) {
         this.syncBrowserBridgeAvailability();
+        if (prevMode === 'sticky' && mode === 'cinema') {
+          this.resumeCinemaDecoderAfterSticky();
+        } else if (mode === 'sticky' && isTauriRuntime()) {
+          this.lastSentStickyDelayMs = -1;
+          sendStickyDelay(this.delayQueue.getDelayMs());
+        }
         if (this.lastRenderedFrame) this.drawFrameToCanvas(this.lastRenderedFrame);
       }
     } catch (err) {
@@ -1573,6 +1586,7 @@ export class MediaController {
     this.state = snapshot;
 
     if (snapshot.viewMode && snapshot.viewMode !== this.viewMode) {
+      const prevMode = this.viewMode;
       const prevCinema = this.cinemaOpen;
       if (snapshot.viewMode === 'sticky' && !this.appSupportsSticky(this.selectedApp)) {
         // Hotkey pressed on a non-sticky app -> revert cleanly to previous mode (cinema or audio)
@@ -1603,6 +1617,11 @@ export class MediaController {
           this.audioEngine.clearCinemaOriginalVoice();
           this.audioEngine.setBackgroundDelayMs(25);
           void this.stopVideoCapture(false);
+        } else if (prevMode === 'sticky' && this.viewMode === 'cinema') {
+          this.resumeCinemaDecoderAfterSticky();
+        } else if (this.viewMode === 'sticky' && isTauriRuntime()) {
+          this.lastSentStickyDelayMs = -1;
+          sendStickyDelay(this.delayQueue.getDelayMs());
         }
       }
     }
@@ -2200,9 +2219,91 @@ export class MediaController {
     );
   }
 
+  private isTauriStickyActive(): boolean {
+    return this.viewMode === 'sticky' && isTauriRuntime();
+  }
+
+  private resumeCinemaDecoderAfterSticky(): void {
+    this.lastSentStickyDelayMs = -1;
+    if (!this.nativeVideoActive || !this.state?.running || this.state.paused) return;
+    this.delayQueue.clear();
+    this.nativePtsOffsetMs = null;
+    this.lastNativePtsMs = -1;
+    this.lastSmoothCapPerf = 0;
+    this.decoderNeedsKeyFrame = true;
+    this.decodeStartTimes.clear();
+    this.frameCapturePerfTimes.clear();
+    while (this.decodedFrameQueue.length > 0) {
+      try {
+        this.decodedFrameQueue.shift()?.frame.close();
+      } catch {
+        // Ignore
+      }
+    }
+    if (this.videoDecoder) {
+      try {
+        if (this.videoDecoder.state !== 'closed') this.videoDecoder.close();
+      } catch {
+        // Ignore
+      }
+    }
+    this.videoDecoder = this.createSharedVideoDecoder();
+    if (this.renderRafId === null) {
+      this.startRenderLoop(this.captureRunId);
+    }
+  }
+
+  handleStickyFrameStats(stats: StickyFrameStats): void {
+    if (!this.state?.running || this.state.paused || !this.isTauriStickyActive()) return;
+    if (!this.nativeVideoActive && this.youtubeRun !== null) {
+      this.nativeVideoActive = true;
+    }
+    if (stats.transitMs > 0) {
+      this.lipSyncMath.recordVideoTransitMs(stats.transitMs);
+    }
+    if (stats.decodeMs > 0) {
+      this.lipSyncMath.recordDecodeMs(stats.decodeMs);
+    }
+    this.lipSyncMath.recordVisualDelayMs(stats.visualDelayMs, stats.poppedDelayMs, true);
+    if (stats.fps > 0) {
+      this.currentFps = stats.fps;
+    }
+
+    const isFirst = !this.hasRenderedFirstFrame;
+    if (isFirst) {
+      this.hasRenderedFirstFrame = true;
+      this.stageMode = 'live';
+      this.audioEngine.setVideoBufferingGate(false);
+    }
+
+    const dtMs = Math.min(200, Math.max(1, stats.dtMs));
+    const nextDelay = this.lipSyncMath.stepAutoDelay(
+      this.delayQueue.getDelayMs(),
+      dtMs,
+      isFirst,
+      true
+    );
+    if (Math.abs(nextDelay - this.delayQueue.getDelayMs()) >= 1) {
+      this.updateDelayTarget(nextDelay);
+    }
+
+    const nowPerf = performance.now();
+    if (isFirst || nowPerf - this.lastStickyStatusUiUpdateMs >= 350) {
+      this.lastStickyStatusUiUpdateMs = nowPerf;
+      this.lastStatusUiUpdateMs = nowPerf;
+      this.updateSyncStatusTooltip();
+    }
+  }
+
   private updateDelayTarget(ms: number): void {
     const clamped = Math.max(0, Math.min(MAX_VIDEO_QUEUE_DELAY_MS, Math.round(ms)));
     this.delayQueue.setDelayMs(clamped);
+    if (this.isTauriStickyActive()) {
+      if (this.lastSentStickyDelayMs < 0 || Math.abs(clamped - this.lastSentStickyDelayMs) >= 4) {
+        this.lastSentStickyDelayMs = clamped;
+        sendStickyDelay(clamped);
+      }
+    }
     if (this.cinemaOpen && !this.hasRenderedFirstFrame) {
       const b = this.lipSyncMath.getBreakdown(clamped);
       this.audioEngine.setBackgroundDelayMs(this.computeBackgroundDelayMs(b));
@@ -2367,6 +2468,8 @@ export class MediaController {
     this.encodedHeight = 0;
     this.frameCounter = 0;
     this.hasRenderedFirstFrame = false;
+    this.lastSentStickyDelayMs = -1;
+    this.lastStickyStatusUiUpdateMs = 0;
     if (!this.state?.running || this.cinemaOpen) {
       this.syncStatus = EMPTY_SYNC_STATUS;
     }
@@ -2444,10 +2547,20 @@ export class MediaController {
     const tick = () => {
       if (runId !== this.captureRunId) return;
       const now = performance.now();
-      const dtMs = now - this.lastTickMs;
+      const rawDtMs = now - this.lastTickMs;
       this.lastTickMs = now;
+      const dtMs = Math.min(100, Math.max(1, rawDtMs));
 
-      if (this.decodedFrameQueue.length > 0 && this.videoCtx && this.videoCanvas) {
+      // In Tauri Sticky mode, the native `sticky-overlay` window owns H.264 decoding and drives
+      // lip-sync timing via `handleStickyFrameStats()` so macOS hidden-WKWebView rAF throttling
+      // on `main` can never corrupt `visualBiasMsEma` or stall auto-delay slewing.
+      if (this.isTauriStickyActive()) {
+        this.renderRafId = requestAnimationFrame(tick);
+        return;
+      }
+
+      const canRenderCanvas = Boolean(this.videoCtx && this.videoCanvas);
+      if (this.decodedFrameQueue.length > 0 && canRenderCanvas) {
         let dueItem: DecodedVideoItem | null = null;
         while (this.decodedFrameQueue.length > 0 && this.decodedFrameQueue[0].presentAtPerf <= now + 4) {
           if (dueItem) {
@@ -2470,11 +2583,15 @@ export class MediaController {
             this.lastRenderedFrame = null;
           }
           frameToDraw.close();
-          this.lipSyncMath.recordVisualDelayMs(
-            now - dueItem.capPerf + 30,
-            dueItem.poppedDelayMs,
-            true
-          );
+          // Skip recording a single catch-up frame after an rAF pause (>250ms, e.g. window hide/focus)
+          // so stale frames never pollute `visualBiasMsEma`.
+          if (rawDtMs <= 250) {
+            this.lipSyncMath.recordVisualDelayMs(
+              now - dueItem.capPerf + 30,
+              dueItem.poppedDelayMs,
+              true
+            );
+          }
           if (!this.hasRenderedFirstFrame) {
             this.hasRenderedFirstFrame = true;
             this.stageMode = 'live';
@@ -2846,6 +2963,7 @@ export class MediaController {
 
   private enqueueAnnexBFrame(frame: NativeVideoFramePayload): void {
     if (!this.nativeVideoActive || !this.state?.running) return;
+    if (this.isTauriStickyActive()) return;
     if (frame.isKeyFrame && this.videoDecoder) {
       const codec = extractAvcCodecFromAnnexB(frame.data);
       if (this.videoDecoder.state === 'unconfigured') {

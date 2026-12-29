@@ -8,7 +8,7 @@ description: One-time macOS permission setup, Windows mute tip, and how Live Tra
 The first time you translate an app on macOS, the system asks for **Screen & System Audio Recording** permission. macOS uses this single switch for both per-app audio and clean window capture.
 
 1. Open **System Settings → Privacy & Security → Screen & System Audio Recording**.
-2. Turn the switch **ON** for **Electron** (when running from source) or **Live Translator**.
+2. Turn the switch **ON** for **Live Translator** (or your terminal when running `npm run dev` from source).
 3. Quit and reopen the app if macOS prompts you to restart.
 
 Live Translator only listens to the single app you select and never records or uploads your screen.

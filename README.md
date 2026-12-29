@@ -9,7 +9,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-14b8a6.svg)](LICENSE)
 [![CI](https://github.com/tqnghia1998/live-translate/actions/workflows/ci.yml/badge.svg)](https://github.com/tqnghia1998/live-translate/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/Platform-macOS%2014.2%2B%20%7C%20Windows%2010%2F11-1e293b.svg)](#platform-support)
-[![Electron](https://img.shields.io/badge/Electron-35-47848f.svg)](https://www.electronjs.org/)
+[![Tauri v2](https://img.shields.io/badge/Tauri-v2%20%2B%20Rust-24c8db.svg)](https://v2.tauri.app/)
 [![Powered by Soniox](https://img.shields.io/badge/Powered%20by-Soniox-0f766e.svg)](https://soniox.com)
 
 [Website](https://tqnghia1998.github.io/live-translate/) · [Download (macOS Apple Silicon)](https://github.com/tqnghia1998/live-translate/releases/latest) · [Documentation](https://tqnghia1998.github.io/live-translate/docs/) · [Quick Start](#quick-start) · [Shared Rooms](docs/streaming-translation.md) · [License](LICENSE)
@@ -92,7 +92,7 @@ Download the prebuilt `.dmg` for **Apple Silicon Macs (M1–M4, macOS 14.2+)** f
 
 #### Prerequisites
 
-- **Node.js 20+** (22 LTS recommended)
+- **Node.js 20+** (22 LTS recommended) & **Rust** (`rustup` stable toolchain)
 - **macOS 14.2+** with Xcode Command Line Tools (`xcode-select --install`) **or** **Windows 10/11** with Visual Studio 2022 + CMake
 - A **Soniox API key** from [console.soniox.com](https://console.soniox.com) — or an invite link to a teammate's [Shared Audio Room](docs/streaming-translation.md) (no key required)
 
@@ -120,7 +120,7 @@ npm start
 
 > **Good to know:**
 > - Turning on **Keep BGM** for the first time downloads the local voice-removal model (`59 MB`, SHA-256 verified) once.
-> - If your npm settings block install scripts, run `node node_modules/electron/install.js` once before `npm start`.
+> - Powered by **Tauri v2 + Rust** — uses the native OS WebView (no bundled Chromium) for fast startup and tiny installers.
 
 ### 3. OS Setup Notes
 

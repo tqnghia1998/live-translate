@@ -16,6 +16,12 @@ body,
   background: var(--color-background);
 }
 
+html.sticky-window,
+html.sticky-window body,
+html.sticky-window #root {
+  background: transparent !important;
+}
+
 /* Keep in-app stacking (stage overlays, subtitles) below Radix portals (tooltips, menus, dialogs). */
 .app-root {
   isolation: isolate;
@@ -68,7 +74,7 @@ body,
 }
 
 body.platform-darwin .app-topbar-left {
-  padding-left: 68px;
+  padding-left: 70px;
 }
 
 body.platform-win32 .app-topbar-right {

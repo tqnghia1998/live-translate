@@ -516,13 +516,13 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     </Badge>
                   </Flex>
                   <Flex align="center" gap="1">
-                    <Tooltip content="Audio late (−0.1s)">
+                    <Tooltip content={`Click if audio late (−${(AUDIO_SYNC_OFFSET_STEP_MS / 1000).toFixed(1)}s)`}>
                       <Button
                         type="button"
                         size="1"
                         variant="soft"
                         color="gray"
-                        aria-label="Audio late (−0.1s)"
+                        aria-label={`Click if audio late (−${(AUDIO_SYNC_OFFSET_STEP_MS / 1000).toFixed(1)}s)`}
                         disabled={audioSyncOffsetMs <= AUDIO_SYNC_OFFSET_MIN_MS}
                         onClick={() => controller.adjustAudioSyncOffsetMs(-AUDIO_SYNC_OFFSET_STEP_MS)}
                         style={{ cursor: 'pointer', minWidth: 28, padding: '0 6px' }}
@@ -541,13 +541,13 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     >
                       Reset
                     </Button>
-                    <Tooltip content="Audio early (+0.1s)">
+                    <Tooltip content={`Click if audio early (+${(AUDIO_SYNC_OFFSET_STEP_MS / 1000).toFixed(1)}s)`}>
                       <Button
                         type="button"
                         size="1"
                         variant="soft"
                         color="gray"
-                        aria-label="Audio early (+0.1s)"
+                        aria-label={`Click if audio early (+${(AUDIO_SYNC_OFFSET_STEP_MS / 1000).toFixed(1)}s)`}
                         disabled={audioSyncOffsetMs >= AUDIO_SYNC_OFFSET_MAX_MS}
                         onClick={() => controller.adjustAudioSyncOffsetMs(AUDIO_SYNC_OFFSET_STEP_MS)}
                         style={{ cursor: 'pointer', minWidth: 28, padding: '0 6px' }}

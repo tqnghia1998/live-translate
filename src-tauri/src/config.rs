@@ -1,0 +1,411 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use url::Url;
+
+pub const STT_WS_URL: &str = "wss://stt-rt.soniox.com/transcribe-websocket";
+pub const TTS_WS_URL: &str = "wss://tts-rt.soniox.com/tts-websocket";
+pub const STT_MODEL: &str = "stt-rt-v6";
+pub const TTS_MODEL: &str = "tts-rt-v2";
+pub const DEFAULT_TTS_SPEED: f64 = 1.15;
+pub const MAX_ENDPOINT_DELAY_MS: u32 = 500;
+pub const ENDPOINT_LATENCY_ADJUSTMENT_LEVEL: u32 = 1;
+pub const KEEPALIVE_INTERVAL_MS: u64 = 10_000;
+pub const RECONNECT_BASE_MS: u64 = 1_000;
+pub const RECONNECT_MAX_MS: u64 = 15_000;
+pub const CONTEXT_MAX_CHARS: usize = 2_000;
+pub const MAX_TRANSLATION_TERMS: usize = 100;
+
+pub const INPUT_SAMPLE_RATE: u32 = 16_000;
+pub const INPUT_CHANNELS: u32 = 1;
+pub const FRAME_SAMPLES: usize = 320;
+pub const FRAME_BYTES: usize = 640;
+pub const OUTPUT_SAMPLE_RATE: u32 = 24_000;
+pub const VAD_PREROLL_FRAMES: usize = 5;
+pub const VAD_HANGOVER_FRAMES: usize = 75;
+pub const VAD_RMS_THRESHOLD: f64 = 0.0035;
+pub const VAD_DIGITAL_SILENCE_EPSILON: f64 = 0.00015;
+
+pub const BROWSER_CHROME_BUNDLE_ID: &str = "com.google.Chrome";
+pub const BROWSER_EDGE_BUNDLE_ID: &str = "com.microsoft.edgemac";
+pub const ZOOM_BUNDLE_ID: &str = "us.zoom.xos";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SupportedLanguage {
+    En,
+    Zh,
+    Id,
+    Vi,
+}
+
+impl SupportedLanguage {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Zh => "zh",
+            Self::Id => "id",
+            Self::Vi => "vi",
+        }
+    }
+
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        let lower = raw.trim().to_lowercase();
+        if lower == "en" || lower.starts_with("en-") {
+            Some(Self::En)
+        } else if lower == "zh" || lower.starts_with("zh-") || lower.starts_with("cmn") || lower.starts_with("yue") {
+            Some(Self::Zh)
+        } else if lower == "id" || lower.starts_with("id-") || lower == "in" {
+            Some(Self::Id)
+        } else if lower == "vi" || lower.starts_with("vi-") || lower == "vn" {
+            Some(Self::Vi)
+        } else {
+            None
+        }
+    }
+
+    pub fn normalize(raw: Option<&str>, fallback: Self) -> Self {
+        raw.and_then(Self::from_str_opt).unwrap_or(fallback)
+    }
+
+    pub fn default_voice(&self) -> &'static str {
+        match self {
+            Self::En => "Brooke",
+            Self::Zh => "Meilin",
+            Self::Id => "Sari",
+            Self::Vi => "Huong",
+        }
+    }
+
+    pub fn female_voices(&self) -> &'static [&'static str] {
+        match self {
+            Self::En => &["Brooke", "Nina", "Emma", "Grace"],
+            Self::Zh => &["Meilin", "Colleen", "Sloane"],
+            Self::Id => &["Sari", "Colleen", "Grace"],
+            Self::Vi => &["Huong", "Linh", "Mai"],
+        }
+    }
+
+    pub fn male_voices(&self) -> &'static [&'static str] {
+        match self {
+            Self::En => &["Logan", "Daniel", "Mateo", "Oliver"],
+            Self::Zh => &["Wei", "Haoran", "Zihan"],
+            Self::Id => &["Bayu", "Rizky", "Wahyu", "Gilang"],
+            Self::Vi => &["Logan", "Daniel", "Wei"],
+        }
+    }
+}
+
+pub fn clamp_tts_speed(value: f64) -> f64 {
+    let clamped = value.clamp(0.7, 1.3);
+    (clamped * 100.0).round() / 100.0
+}
+
+pub fn is_valid_soniox_api_key(raw: &str) -> bool {
+    let key = raw.trim();
+    !key.is_empty() && key != "your_soniox_api_key_here"
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranslationTerm {
+    pub source: String,
+    pub target: String,
+}
+
+pub fn normalize_translation_terms(
+    terms: &[TranslationTerm],
+    max_terms: usize,
+) -> Vec<TranslationTerm> {
+    if terms.is_empty() || max_terms == 0 {
+        return Vec::new();
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut by_source: HashMap<String, TranslationTerm> = HashMap::new();
+    for term in terms {
+        let source = term.source.trim().to_string();
+        let target = term.target.trim().to_string();
+        if source.is_empty() || target.is_empty() {
+            continue;
+        }
+        if !by_source.contains_key(&source) {
+            order.push(source.clone());
+        }
+        by_source.insert(source.clone(), TranslationTerm { source, target });
+    }
+    order
+        .into_iter()
+        .filter_map(|k| by_source.remove(&k))
+        .take(max_terms)
+        .collect()
+}
+
+pub fn is_supported_browser_bundle_id(bundle_id: &str) -> bool {
+    bundle_id == BROWSER_CHROME_BUNDLE_ID || bundle_id == BROWSER_EDGE_BUNDLE_ID
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RememberedApp {
+    pub name: String,
+    pub bundle_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapturePreferences {
+    pub last_app: Option<RememberedApp>,
+    pub chrome_preset: String, // "window" | "player"
+    pub zoom_preset: String,   // "window" | "shared-screen"
+    pub browser_tab_urls: HashMap<String, String>,
+}
+
+impl Default for CapturePreferences {
+    fn default() -> Self {
+        Self {
+            last_app: None,
+            chrome_preset: "window".to_string(),
+            zoom_preset: "window".to_string(),
+            browser_tab_urls: HashMap::new(),
+        }
+    }
+}
+
+pub fn clean_tab_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return None;
+    }
+    let mut parsed = Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return None;
+    }
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    let cleaned = parsed.to_string();
+    if cleaned.len() <= 512 {
+        Some(cleaned)
+    } else {
+        None
+    }
+}
+
+pub fn canonical_tab_key(raw_url: &str) -> Option<(String, String)> {
+    let u = Url::parse(raw_url).ok()?;
+    if u.scheme() != "http" && u.scheme() != "https" {
+        return None;
+    }
+    let origin = u.origin().ascii_serialization();
+    let host = u.host_str().unwrap_or("");
+    let is_yt_watch = (host == "www.youtube.com" || host == "m.youtube.com") && u.path() == "/watch";
+    let video_id = if is_yt_watch {
+        u.query_pairs()
+            .find(|(k, _)| k == "v")
+            .map(|(_, v)| v.into_owned())
+    } else {
+        None
+    };
+    let key = match video_id {
+        Some(v) => format!("{}{}?v={}", origin, u.path(), v),
+        None => format!("{}{}", origin, u.path()),
+    };
+    Some((origin, key))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedSettings {
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default = "default_tts_speed")]
+    pub tts_speed: f64,
+    #[serde(default = "default_true")]
+    pub multi_speaker_voices: bool,
+    #[serde(default)]
+    pub translation_terms: Vec<TranslationTerm>,
+    #[serde(default = "default_sound_mode")]
+    pub sound_mode: String,
+    #[serde(default = "default_bgm_volume")]
+    pub bgm_volume: f64,
+    #[serde(default)]
+    pub server_origin: String,
+    #[serde(default)]
+    pub server_token: String,
+    #[serde(default)]
+    pub use_server: bool,
+    #[serde(default)]
+    pub engine_mode: Option<String>,
+    #[serde(default)]
+    pub room_invite: String,
+    #[serde(default)]
+    pub capture_preferences: CapturePreferences,
+    #[serde(default)]
+    pub target_language: Option<SupportedLanguage>,
+}
+
+fn default_tts_speed() -> f64 {
+    DEFAULT_TTS_SPEED
+}
+fn default_true() -> bool {
+    true
+}
+fn default_sound_mode() -> String {
+    "mute".to_string()
+}
+fn default_bgm_volume() -> f64 {
+    1.0
+}
+
+impl Default for PersistedSettings {
+    fn default() -> Self {
+        Self {
+            api_key: String::new(),
+            tts_speed: DEFAULT_TTS_SPEED,
+            multi_speaker_voices: true,
+            translation_terms: Vec::new(),
+            sound_mode: "mute".to_string(),
+            bgm_volume: 1.0,
+            server_origin: String::new(),
+            server_token: String::new(),
+            use_server: false,
+            engine_mode: Some("local".to_string()),
+            room_invite: String::new(),
+            capture_preferences: CapturePreferences::default(),
+            target_language: Some(SupportedLanguage::En),
+        }
+    }
+}
+
+pub fn user_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = dirs::home_dir() {
+            return home
+                .join("Library")
+                .join("Application Support")
+                .join("universal-live-translator");
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(roaming) = dirs::config_dir() {
+            return roaming.join("universal-live-translator");
+        }
+    }
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("universal-live-translator")
+}
+
+pub fn settings_path() -> PathBuf {
+    user_data_dir().join("soniox-settings.json")
+}
+
+pub fn usage_stats_path() -> PathBuf {
+    user_data_dir().join("soniox-usage-stats.json")
+}
+
+pub fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, content)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+pub fn load_persisted_settings() -> PersistedSettings {
+    let path = settings_path();
+    let mut settings = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<PersistedSettings>(&raw).ok())
+        .unwrap_or_default();
+
+    // Migrate legacy chromePreset "youtube" -> "player"
+    if settings.capture_preferences.chrome_preset == "youtube" {
+        settings.capture_preferences.chrome_preset = "player".to_string();
+    }
+    settings.tts_speed = clamp_tts_speed(settings.tts_speed);
+    settings.bgm_volume = settings.bgm_volume.clamp(0.1, 1.0);
+    settings.translation_terms =
+        normalize_translation_terms(&settings.translation_terms, MAX_TRANSLATION_TERMS);
+
+    // .env SONIOX_API_KEY takes precedence when non-empty
+    if let Ok(env_key) = std::env::var("SONIOX_API_KEY") {
+        if is_valid_soniox_api_key(&env_key) {
+            settings.api_key = env_key.trim().to_string();
+        }
+    }
+    if let Ok(env_lang) = std::env::var("DEFAULT_TARGET_LANGUAGE") {
+        if settings.target_language.is_none() {
+            settings.target_language = SupportedLanguage::from_str_opt(&env_lang);
+        }
+    }
+    if let Ok(env_speed) = std::env::var("SONIOX_TTS_SPEED") {
+        if let Ok(parsed) = env_speed.trim().parse::<f64>() {
+            if parsed.is_finite() && (0.7..=1.3).contains(&parsed) {
+                settings.tts_speed = clamp_tts_speed(parsed);
+            }
+        }
+    }
+    settings
+}
+
+pub fn save_persisted_settings(settings: &PersistedSettings) -> std::io::Result<()> {
+    let json = serde_json::to_string_pretty(settings)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    write_private_file(&settings_path(), json.as_bytes())
+}
+
+pub fn detect_hardware_tier() -> &'static str {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    sys.refresh_cpu_list(sysinfo::CpuRefreshKind::nothing());
+    let total_gb = sys.total_memory() as f64 / (1024.0 * 1024.0 * 1024.0);
+    let cores = sys.cpus().len();
+    let is_intel_mac = cfg!(all(target_os = "macos", target_arch = "x86_64"));
+    if total_gb <= 8.5 || cores <= 4 || is_intel_mac {
+        "light"
+    } else {
+        "standard"
+    }
+}
+
+pub fn allowed_bundle_ids() -> HashSet<&'static str> {
+    HashSet::from([BROWSER_CHROME_BUNDLE_ID, BROWSER_EDGE_BUNDLE_ID])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_languages_and_glossary() {
+        assert_eq!(SupportedLanguage::from_str_opt("zh-CN"), Some(SupportedLanguage::Zh));
+        assert_eq!(SupportedLanguage::from_str_opt("vn"), Some(SupportedLanguage::Vi));
+        assert_eq!(SupportedLanguage::from_str_opt("en-US"), Some(SupportedLanguage::En));
+        assert_eq!(SupportedLanguage::from_str_opt("in"), Some(SupportedLanguage::Id));
+
+        let terms = vec![
+            TranslationTerm { source: " Soniox ".into(), target: "Soniox".into() },
+            TranslationTerm { source: "Soniox".into(), target: "Soniox AI".into() },
+            TranslationTerm { source: "".into(), target: "ignored".into() },
+        ];
+        let norm = normalize_translation_terms(&terms, 100);
+        assert_eq!(norm.len(), 1);
+        assert_eq!(norm[0].target, "Soniox AI");
+    }
+
+    #[test]
+    fn cleans_credentials_from_tab_urls() {
+        let cleaned = clean_tab_url("https://user:pass@www.youtube.com/watch?v=abc123&t=4s").unwrap();
+        assert!(!cleaned.contains("user"));
+        assert!(!cleaned.contains("pass"));
+        assert_eq!(cleaned, "https://www.youtube.com/watch?v=abc123&t=4s");
+        assert!(clean_tab_url("chrome://extensions").is_none());
+    }
+}

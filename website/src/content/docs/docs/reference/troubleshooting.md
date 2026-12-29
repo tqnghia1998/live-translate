@@ -5,7 +5,7 @@ description: Quick fixes for the most common setup, audio, and browser issues.
 
 ## macOS: No sound or blank video window
 
-1. Open **System Settings → Privacy & Security → Screen & System Audio Recording** and make sure **Electron** (or **Live Translator**) is turned **ON**.
+1. Open **System Settings → Privacy & Security → Screen & System Audio Recording** and make sure **Live Translator** is turned **ON**.
 2. Fully quit (`⌘Q`) and reopen the app.
 3. Make sure your Mac is running **macOS 14.2 or newer**.
 

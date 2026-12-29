@@ -70,14 +70,14 @@ describe('settings engine controls', () => {
   });
 
   it('guards against switching away from Translation Server while hosting an active room', () => {
-    const mainSource = readFileSync(
-      resolve(__dirname, '../src/main.ts'),
+    const commandsSource = readFileSync(
+      resolve(__dirname, '../src-tauri/src/commands.rs'),
       'utf8'
     );
     expect(settings).toContain("const hostingConflict = Boolean(roomState?.hasOwnedRoom && engineSource !== 'server');");
     expect(settings).toContain('Stay on Translation Server and click Start to share and listen');
     expect(settings).toContain('disabled={saving || hostingConflict}');
-    expect(mainSource).toContain('End your active room before switching to Shared Audio.');
-    expect(mainSource).toContain('End your active room before switching connection mode.');
+    expect(commandsSource).toContain('End your active room before switching to Shared Audio.');
+    expect(commandsSource).toContain('End your active room before switching connection mode.');
   });
 });

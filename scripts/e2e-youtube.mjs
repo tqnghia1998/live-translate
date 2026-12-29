@@ -204,148 +204,253 @@ window.__ytState=function(){
   return { server, embedUrl: `http://127.0.0.1:${port}/` };
 }
 
-/**
- * Silent, off-screen, Dock-hidden Chromium player (2x2px corner anchor for ScreenCaptureKit).
- * Routes iframe media to a silent virtual audio sink (e.g. SokujiVirtualAudio / BlackHole / ZoomAudioDevice)
- * when available so ZERO sound ever reaches the user's speakers or AirPods Pro, while CoreAudio ProcessTap
- * still captures and mutes the exact same real Chromium AudioService PCM stream!
- */
-async function launchSilentBackgroundPlayer(embedUrl, videoId, startSec) {
-  const electronBin = require('electron');
-  const stamp = Date.now();
-  const preloadPath = path.join(os.tmpdir(), `e2e-yt-preload-${stamp}.cjs`);
-  const scriptPath = path.join(os.tmpdir(), `e2e-yt-player-${stamp}.cjs`);
-  fs.writeFileSync(
-    preloadPath,
-    `
-// Subframe preload: routes <video>/<audio> inside YouTube iframe to a silent virtual audio sink
-// before playback starts so E2E audio never touches physical speakers or Bluetooth AirPods.
-const sinkPromise = (async () => {
-  try {
-    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return null;
-    const devs = await navigator.mediaDevices.enumerateDevices();
-    const outs = devs.filter((d) => d.kind === 'audiooutput');
-    const virtual =
-      outs.find((d) => /sokuji|blackhole|null|loopback/i.test(d.label)) ||
-      outs.find((d) => /zoomaudiodevice|virtual/i.test(d.label));
-    return virtual ? virtual.deviceId : null;
-  } catch {
-    return null;
+function findChromeBinary() {
+  const candidates = [
+    process.env.CHROME_PATH,
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+    '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  ].filter(Boolean);
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
   }
-})();
-
-async function routeElementToVirtualSink(el) {
-  if (!el || el.__e2eSinkRouted || typeof el.setSinkId !== 'function') return;
-  const sinkId = await sinkPromise;
-  if (!sinkId) return;
-  try {
-    await el.setSinkId(sinkId);
-    el.__e2eSinkRouted = true;
-  } catch {}
+  throw new Error('Could not find Google Chrome/Edge/Chromium for E2E harness (set CHROME_PATH).');
 }
 
-const origPlay = HTMLMediaElement.prototype.play;
-HTMLMediaElement.prototype.play = function (...args) {
-  const el = this;
-  if (!el.__e2eSinkRouted && typeof el.setSinkId === 'function') {
-    const prevMuted = el.muted;
-    el.muted = true;
-    return routeElementToVirtualSink(el).then(() => {
-      el.muted = prevMuted;
-      return origPlay.apply(el, args);
-    });
-  }
-  return origPlay.apply(el, args);
-};
+async function launchChromeWithCdp(extraArgs = []) {
+  const chromeBin = findChromeBinary();
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-chrome-'));
+  const args = [
+    '--remote-debugging-port=0',
+    `--user-data-dir=${userDataDir}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-default-apps',
+    '--disable-extensions',
+    '--disable-popup-blocking',
+    '--autoplay-policy=no-user-gesture-required',
+    '--disable-background-timer-throttling',
+    '--disable-renderer-backgrounding',
+    '--disable-backgrounding-occluded-windows',
+    ...extraArgs,
+  ];
+  const proc = spawn(chromeBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
 
-// Also eagerly bind any <video>/<audio> node as soon as YouTube inserts it into the DOM
-window.addEventListener('DOMContentLoaded', () => {
-  const obs = new MutationObserver((muts) => {
-    for (const m of muts) {
-      for (const n of m.addedNodes) {
-        if (n instanceof HTMLMediaElement) void routeElementToVirtualSink(n);
-        else if (n && n.querySelectorAll) {
-          for (const el of n.querySelectorAll('video,audio')) void routeElementToVirtualSink(el);
-        }
+  const port = await new Promise((resolve, reject) => {
+    let stderrBuf = '';
+    const timer = setTimeout(() => {
+      reject(new Error(`Timed out waiting for Chrome DevTools port (${stderrBuf.slice(-300)})`));
+    }, 15000);
+    proc.stderr.on('data', (chunk) => {
+      stderrBuf += chunk.toString();
+      const m = stderrBuf.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
+      if (m) {
+        clearTimeout(timer);
+        resolve(Number(m[1]));
       }
-    }
+    });
+    proc.once('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Chrome exited prematurely (code=${code}): ${stderrBuf.slice(-300)}`));
+    });
   });
-  if (document.documentElement) obs.observe(document.documentElement, { childList: true, subtree: true });
-});
-`
-  );
-  fs.writeFileSync(
-    scriptPath,
-    `
-const { app, BrowserWindow, screen, session } = require('electron');
-app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
-if (process.platform === 'darwin' && app.dock) app.dock.hide();
-let win = null;
 
-app.whenReady().then(async () => {
-  session.defaultSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(true));
-  session.defaultSession.setPermissionCheckHandler(() => true);
-  const display = screen.getPrimaryDisplay().bounds;
-  win = new BrowserWindow({
-    width: 1120, height: 660,
-    x: display.x + display.width - 2,
-    y: display.y + display.height - 2,
-    show: false, frame: false, focusable: false, hasShadow: false, skipTaskbar: true,
-    opacity: 1.0, backgroundColor: '#000000',
-    webPreferences: {
-      preload: ${JSON.stringify(preloadPath)},
-      contextIsolation: false,
-      nodeIntegration: false,
-      nodeIntegrationInSubFrames: true,
-      backgroundThrottling: false,
-    },
-  });
-  win.setIgnoreMouseEvents(true);
-  win.webContents.setUserAgent(
-    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/' + (process.versions.chrome || '134.0.0.0') + ' Safari/537.36'
-  );
-  win.webContents.setAudioMuted(false);
-  win.showInactive();
-
-  await win.loadURL('data:text/html,<html><body style="background:#000"></body></html>');
-  await win.webContents.executeJavaScript(\`
-    (() => {
-      const ctx = new AudioContext();
-      const osc = ctx.createOscillator();
-      const g = ctx.createGain();
-      g.gain.value = 0.0;
-      osc.connect(g).connect(ctx.destination);
-      osc.start();
-      window.__primeCtx = ctx;
-      return true;
-    })()
-  \`);
-  await new Promise((r) => setTimeout(r, 350));
-  console.log('PRIMED:' + JSON.stringify({ pid: process.pid }));
-});
-
-process.stdin.resume();
-process.stdin.on('data', async (chunk) => {
-  const cmd = chunk.toString();
-  if (cmd.includes('LOAD_VIDEO') && win && !win.isDestroyed()) {
+  // Fetch the page target's WebSocket URL
+  let pageWsUrl = null;
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline && !pageWsUrl) {
     try {
-      await win.loadURL(${JSON.stringify(embedUrl)});
-      const start = Date.now();
-      let t0 = null;
-      while (Date.now() - start < 25000) {
-        const st = await win.webContents.executeJavaScript('window.__ytState ? window.__ytState() : { ready: false }');
-        if (st && (st.error === 101 || st.error === 150)) {
-          // Uploader disabled third-party iframe embedding -> fall back seamlessly to direct youtube.com/watch
-          const watchUrl = 'https://www.youtube.com/watch?v=' + encodeURIComponent(${JSON.stringify(videoId)}) + '&t=' + ${Math.max(0, Math.floor(startSec))} + 's';
-          // YouTube watch page often self-redirects (?themeRefresh=1) causing benign ERR_ABORTED (-3) on loadURL
-          await win.loadURL(watchUrl).catch(() => {});
-          const wStart = Date.now();
-          let wt0 = null;
-          let sought = false;
-          while (Date.now() - wStart < 30000) {
-            const wst = await win.webContents.executeJavaScript(\`
+      const targets = await new Promise((resolve, reject) => {
+        http
+          .get(`http://127.0.0.1:${port}/json/list`, (res) => {
+            let body = '';
+            res.on('data', (d) => (body += d));
+            res.on('end', () => {
+              try {
+                resolve(JSON.parse(body));
+              } catch (e) {
+                reject(e);
+              }
+            });
+          })
+          .on('error', reject);
+      });
+      const pageTarget = Array.isArray(targets)
+        ? targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl)
+        : null;
+      if (pageTarget) pageWsUrl = pageTarget.webSocketDebuggerUrl;
+    } catch {}
+    if (!pageWsUrl) await sleep(100);
+  }
+  if (!pageWsUrl) {
+    try { proc.kill('SIGTERM'); } catch {}
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+    throw new Error('Could not resolve Chrome page DevTools WebSocket URL.');
+  }
+
+  const ws = new WebSocket(pageWsUrl);
+  await new Promise((resolve, reject) => {
+    ws.once('open', resolve);
+    ws.once('error', reject);
+  });
+
+  let nextId = 1;
+  const pending = new Map();
+  ws.on('message', (raw) => {
+    try {
+      const msg = JSON.parse(String(raw));
+      if (typeof msg.id === 'number' && pending.has(msg.id)) {
+        const p = pending.get(msg.id);
+        pending.delete(msg.id);
+        if (msg.error) p.reject(new Error(msg.error.message || 'CDP error'));
+        else p.resolve(msg.result);
+      }
+    } catch {}
+  });
+
+  const send = (method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const id = nextId++;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`CDP timeout: ${method}`));
+      }, 15000);
+      pending.set(id, {
+        resolve: (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      });
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+
+  const evalJs = async (expression) => {
+    const res = await send('Runtime.evaluate', {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (res?.exceptionDetails) {
+      throw new Error(res.exceptionDetails.text || 'JS evaluation exception');
+    }
+    return res?.result?.value;
+  };
+
+  const close = async () => {
+    try { ws.close(); } catch {}
+    try { proc.kill('SIGTERM'); } catch {}
+    await new Promise((r) => {
+      const t = setTimeout(() => {
+        try { proc.kill('SIGKILL'); } catch {}
+        r();
+      }, 1500);
+      proc.once('exit', () => {
+        clearTimeout(t);
+        r();
+      });
+    });
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+  };
+
+  return { proc, ws, send, evalJs, close };
+}
+
+/**
+ * Silent, off-corner Chrome player (captured by ScreenCaptureKit + muted via CoreAudio ProcessTap).
+ * Routes iframe media to a silent virtual audio sink when available so ZERO sound ever reaches
+ * physical speakers, while CoreAudio ProcessTap captures and mutes Chrome's AudioService PCM stream.
+ */
+async function launchSilentBackgroundPlayer(embedUrl, videoId, startSec) {
+  const cdp = await launchChromeWithCdp([
+    '--app=about:blank',
+    '--window-size=960,540',
+    '--window-position=1600,900',
+  ]);
+
+  const virtualSinkScript = `
+    (() => {
+      const sinkPromise = (async () => {
+        try {
+          if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return null;
+          const devs = await navigator.mediaDevices.enumerateDevices();
+          const outs = devs.filter((d) => d.kind === 'audiooutput');
+          const virtual =
+            outs.find((d) => /sokuji|blackhole|null|loopback/i.test(d.label)) ||
+            outs.find((d) => /zoomaudiodevice|virtual/i.test(d.label));
+          return virtual ? virtual.deviceId : null;
+        } catch {
+          return null;
+        }
+      })();
+      async function routeEl(el) {
+        if (!el || el.__e2eSinkRouted || typeof el.setSinkId !== 'function') return;
+        const sinkId = await sinkPromise;
+        if (!sinkId) return;
+        try { await el.setSinkId(sinkId); el.__e2eSinkRouted = true; } catch {}
+      }
+      const origPlay = HTMLMediaElement.prototype.play;
+      HTMLMediaElement.prototype.play = function (...args) {
+        const el = this;
+        if (!el.__e2eSinkRouted && typeof el.setSinkId === 'function') {
+          const prevMuted = el.muted;
+          el.muted = true;
+          return routeEl(el).then(() => { el.muted = prevMuted; return origPlay.apply(el, args); });
+        }
+        return origPlay.apply(el, args);
+      };
+    })();
+  `;
+
+  try {
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: virtualSinkScript });
+    // Prime silent AudioContext so macOS CoreAudio creates Chrome's AudioService helper PID
+    await cdp.evalJs(`
+      (() => {
+        const ctx = new AudioContext();
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
+        g.gain.value = 0.0;
+        osc.connect(g).connect(ctx.destination);
+        osc.start();
+        window.__primeCtx = ctx;
+        return true;
+      })()
+    `);
+    await sleep(450);
+  } catch (err) {
+    await cdp.close();
+    throw err;
+  }
+
+  const startVideo = async () => {
+    await cdp.send('Page.navigate', { url: embedUrl });
+    const start = Date.now();
+    let t0 = null;
+    while (Date.now() - start < 25000) {
+      const st = await cdp
+        .evalJs('window.__ytState ? window.__ytState() : { ready: false }')
+        .catch(() => ({ ready: false }));
+      if (st && (st.error === 101 || st.error === 150)) {
+        const watchUrl =
+          'https://www.youtube.com/watch?v=' +
+          encodeURIComponent(videoId) +
+          '&t=' +
+          Math.max(0, Math.floor(startSec)) +
+          's';
+        await cdp.send('Page.navigate', { url: watchUrl }).catch(() => {});
+        const wStart = Date.now();
+        let wt0 = null;
+        let sought = false;
+        while (Date.now() - wStart < 30000) {
+          const wst = await cdp
+            .evalJs(`
               (() => {
-                // Skip pre-roll ads if present
                 const skip = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern');
                 if (skip) { try { skip.click(); } catch {} }
                 const isAd = Boolean(document.querySelector('.ad-showing'));
@@ -370,416 +475,354 @@ process.stdin.on('data', async (chunk) => {
                   isAd: false,
                 };
               })()
-            \`);
-            if (wst && wst.ready && !wst.isAd) {
-              if (!sought && ${Math.max(0, Math.floor(startSec))} > 0 && Math.abs(wst.currentTime - ${Math.max(0, Math.floor(startSec))}) > 4) {
-                sought = true;
-                await win.webContents.executeJavaScript(\`(() => { const v = document.querySelector('video.html5-main-video') || document.querySelector('video'); if (v) v.currentTime = ${Math.max(0, Math.floor(startSec))}; return true; })()\`);
-                await new Promise((r) => setTimeout(r, 400));
-                continue;
-              }
-              if (wst.playing && !wst.muted) {
-                if (wt0 === null) wt0 = wst.currentTime;
-                else if (wst.currentTime > wt0 + 0.35) {
-                  console.log('READY:' + JSON.stringify({ pid: process.pid, title: wst.title, t0: wt0, t1: wst.currentTime, mode: 'watch' }));
-                  return;
-                }
+            `)
+            .catch(() => ({ ready: false }));
+          if (wst && wst.ready && !wst.isAd) {
+            if (
+              !sought &&
+              Math.max(0, Math.floor(startSec)) > 0 &&
+              Math.abs(wst.currentTime - Math.max(0, Math.floor(startSec))) > 4
+            ) {
+              sought = true;
+              await cdp
+                .evalJs(
+                  `(() => { const v = document.querySelector('video.html5-main-video') || document.querySelector('video'); if (v) v.currentTime = ${Math.max(0, Math.floor(startSec))}; return true; })()`
+                )
+                .catch(() => {});
+              await sleep(400);
+              continue;
+            }
+            if (wst.playing && !wst.muted) {
+              if (wt0 === null) wt0 = wst.currentTime;
+              else if (wst.currentTime > wt0 + 0.35) {
+                return { pid: cdp.proc.pid, title: wst.title, t0: wt0, t1: wst.currentTime, mode: 'watch' };
               }
             }
-            await new Promise((r) => setTimeout(r, 250));
           }
-          console.log('ERR:watch_fallback_timeout');
-          return;
+          await sleep(250);
         }
-        if (st && st.error) { console.log('ERR:' + JSON.stringify(st)); return; }
-        if (st && st.ready && !st.playing) {
-          await win.webContents.executeJavaScript('if (window.__ytPlayer) { window.__ytPlayer.unMute(); window.__ytPlayer.setVolume(100); window.__ytPlayer.playVideo(); } true;');
-        }
-        if (st && st.playing && !st.muted) {
-          if (t0 === null) t0 = st.currentTime;
-          else if (st.currentTime > t0 + 0.35) {
-            console.log('READY:' + JSON.stringify({ pid: process.pid, title: st.title, t0, t1: st.currentTime }));
-            return;
-          }
-        }
-        await new Promise((r) => setTimeout(r, 300));
+        throw new Error('YouTube player error: watch_fallback_timeout');
       }
-      console.log('ERR:{"error":"timeout"}');
-    } catch (e) { console.log('ERR:' + JSON.stringify({ error: String(e) })); }
-  }
-  if (cmd.includes('MUTE') && win && !win.isDestroyed()) {
-    try { win.webContents.setAudioMuted(true); console.log('MUTED'); } catch {}
-  }
-  if (cmd.includes('STOP')) app.quit();
-});
-process.stdin.on('end', () => app.quit());
-`
-  );
-
-  const proc = spawn(String(electronBin), [scriptPath], { stdio: ['pipe', 'pipe', 'pipe'] });
-  const waitFor = (prefix, timeoutMs = 25000) =>
-    new Promise((resolve, reject) => {
-      let buf = '';
-      const timer = setTimeout(() => {
-        proc.stdout.off('data', onOut);
-        reject(new Error(`Timed out waiting for ${prefix}`));
-      }, timeoutMs);
-      const onOut = (d) => {
-        buf += d.toString();
-        for (const line of buf.split('\n')) {
-          if (line.startsWith(prefix)) {
-            clearTimeout(timer);
-            proc.stdout.off('data', onOut);
-            const rest = line.slice(prefix.length).trim();
-            resolve(rest ? JSON.parse(rest) : true);
-            return;
-          }
-          if (line.startsWith('ERR:')) {
-            clearTimeout(timer);
-            proc.stdout.off('data', onOut);
-            reject(new Error(`YouTube player error: ${line.slice(4)}`));
-            return;
-          }
+      if (st && st.error) throw new Error(`YouTube player error: ${JSON.stringify(st)}`);
+      if (st && st.ready && !st.playing) {
+        await cdp
+          .evalJs(
+            'if (window.__ytPlayer) { window.__ytPlayer.unMute(); window.__ytPlayer.setVolume(100); window.__ytPlayer.playVideo(); } true;'
+          )
+          .catch(() => {});
+      }
+      if (st && st.playing && !st.muted) {
+        if (t0 === null) t0 = st.currentTime;
+        else if (st.currentTime > t0 + 0.35) {
+          return { pid: cdp.proc.pid, title: st.title, t0, t1: st.currentTime };
         }
-      };
-      proc.stdout.on('data', onOut);
-    });
-
-  let primed;
-  try {
-    primed = await waitFor('PRIMED:', 15000);
-  } catch (err) {
-    try { proc.kill('SIGTERM'); } catch {}
-    fs.rmSync(scriptPath, { force: true });
-    fs.rmSync(preloadPath, { force: true });
-    throw err;
-  }
-  const startVideo = () => {
-    const p = waitFor('READY:', 28000);
-    proc.stdin.write('LOAD_VIDEO\n');
-    return p;
+      }
+      await sleep(300);
+    }
+    throw new Error('YouTube player error: timeout');
   };
+
   const mute = async () => {
     try {
-      const p = waitFor('MUTED', 1500).catch(() => {});
-      proc.stdin.write('MUTE\n');
-      await p;
+      await cdp.evalJs(
+        'document.querySelectorAll("video,audio").forEach(el => { el.muted = true; el.pause(); }); true;'
+      );
     } catch {}
   };
+
   const stop = async () => {
     await mute();
-    try { proc.stdin.write('STOP\n'); proc.stdin.end(); } catch {}
-    await new Promise((r) => {
-      const t = setTimeout(() => { try { proc.kill('SIGTERM'); } catch {} r(); }, 1200);
-      proc.once('close', () => { clearTimeout(t); r(); });
-    });
-    fs.rmSync(scriptPath, { force: true });
-    fs.rmSync(preloadPath, { force: true });
+    await cdp.close();
   };
-  return { pid: primed.pid, startVideo, mute, stop };
+
+  return { pid: cdp.proc.pid, startVideo, mute, stop };
 }
 
 /**
- * Live concurrent Electron video-relay simulator running the EXACT compiled production
+ * Live concurrent headless-Chrome video-relay simulator running the EXACT compiled production
  * `LiveLipSyncMath` (`dist/ui/lipSyncMath.js`) + VideoDelayQueue + WebCodecs VideoDecoder + <canvas>
  * and measuring true wall-clock (canvasDrawWallMs - screenCaptureKitWallMs) on every frame!
  */
 async function launchLiveRelayHarness(width, height) {
-  const electronBin = require('electron');
-  const scriptPath = path.join(os.tmpdir(), `e2e-relay-harness-${Date.now()}.cjs`);
-  fs.writeFileSync(
-    scriptPath,
-    `
-const { app, BrowserWindow } = require('electron');
-if (process.platform === 'darwin' && app.dock) app.dock.hide();
+  const { WebSocketServer } = WebSocket;
+  const lipSyncJs = fs.readFileSync(path.join(ROOT, 'dist/ui/lipSyncMath.js'), 'utf8');
 
-let win = null;
-let ready = false;
-const pendingMsgs = [];
+  const harnessHtml = `<!DOCTYPE html>
+<html><head><meta charset="UTF-8"></head><body>
+<script type="module">
+  import { LiveLipSyncMath } from './lipSyncMath.js';
+  const canvas = document.createElement('canvas');
+  canvas.width = ${width};
+  canvas.height = ${height};
+  const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
 
-app.whenReady().then(async () => {
-  win = new BrowserWindow({ show: false, width: 1280, height: 720, webPreferences: { backgroundThrottling: false } });
-  await win.loadFile(${JSON.stringify(path.join(ROOT, 'dist/ui/index.html'))});
+  const lipSync = new LiveLipSyncMath({ headless: true });
+  const queue = [];
+  let delayMs = lipSync.getBreakdown(undefined, false).targetQueueDelayMs;
+  let hasKey = false;
+  let decoded = 0;
+  let errors = 0;
+  const capByTs = new Map();
+  const poppedDelayByTs = new Map();
+  const decStartByTs = new Map();
+  const realVideoDelaysMs = [];
+  let firstSample = null;
+  let lastSample = null;
 
-  await win.webContents.executeJavaScript(\`
-    (async () => {
-      const { LiveLipSyncMath } = await import('./lipSyncMath.js');
-      const canvas = document.createElement('canvas');
-      canvas.width = ${width};
-      canvas.height = ${height};
-      const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+  function evictOldest(map, maxSize) {
+    while (map.size > maxSize) {
+      const oldest = map.keys().next();
+      if (oldest.done) break;
+      map.delete(oldest.value);
+    }
+  }
 
-      const lipSync = new LiveLipSyncMath({ headless: true });
+  function sampleLuma() {
+    const s = document.createElement('canvas'); s.width = 120; s.height = 68;
+    const sc = s.getContext('2d', { willReadFrequently: true });
+    sc.drawImage(canvas, 0, 0, 120, 68);
+    const d = sc.getImageData(0, 0, 120, 68).data;
+    let sum = 0;
+    for (let i = 0; i < d.length; i += 4) sum += (d[i] + d[i+1] + d[i+2]) / 3;
+    return { luma: sum / (120 * 68), bytes: Array.from(d) };
+  }
 
-      const queue = [];
-      let delayMs = lipSync.getBreakdown(undefined, false).targetQueueDelayMs;
-      let hasKey = false;
-      let decoded = 0;
-      let errors = 0;
-      const capByTs = new Map();
-      const poppedDelayByTs = new Map();
-      const decStartByTs = new Map();
-      const realVideoDelaysMs = [];
-      let firstSample = null;
-      let lastSample = null;
+  function extractCodec(bytes) {
+    for (let i = 0; i + 7 < bytes.length; i++) {
+      if (bytes[i]===0 && bytes[i+1]===0 && bytes[i+2]===0 && bytes[i+3]===1 && (bytes[i+4] & 0x1f) === 7) {
+        return 'avc1.' + [bytes[i+5],bytes[i+6],bytes[i+7]].map(b => b.toString(16).padStart(2,'0').toUpperCase()).join('');
+      }
+    }
+    return 'avc1.64002A';
+  }
 
-      function evictOldest(map, maxSize) {
-        while (map.size > maxSize) {
-          const oldest = map.keys().next();
-          if (oldest.done) break;
-          map.delete(oldest.value);
+  const decoder = new VideoDecoder({
+    output(vf) {
+      const drawWall = Date.now();
+      const capWall = capByTs.get(vf.timestamp);
+      const decStart = decStartByTs.get(vf.timestamp);
+      if (decStart !== undefined) {
+        decStartByTs.delete(vf.timestamp);
+        lipSync.recordDecodeMs(performance.now() - decStart);
+      }
+      if (canvas.width !== vf.displayWidth || canvas.height !== vf.displayHeight) {
+        canvas.width = vf.displayWidth; canvas.height = vf.displayHeight;
+      }
+      ctx.drawImage(vf, 0, 0, canvas.width, canvas.height);
+      decoded++;
+      if (capWall !== undefined) {
+        capByTs.delete(vf.timestamp);
+        const poppedDelay = poppedDelayByTs.get(vf.timestamp);
+        poppedDelayByTs.delete(vf.timestamp);
+        const frameDelay = drawWall - capWall;
+        realVideoDelaysMs.push({ wallMs: drawWall, ms: frameDelay });
+        lipSync.recordVisualDelayMs(frameDelay + 30, poppedDelay, false);
+      }
+      if (decoded === 1) firstSample = sampleLuma();
+      if (decoded % 15 === 0) lastSample = sampleLuma();
+      vf.close();
+    },
+    error() { errors++; hasKey = false; }
+  });
+
+  let lastTick = performance.now();
+  function tick() {
+    const now = performance.now();
+    const dt = Math.min(100, Math.max(1, now - lastTick));
+    lastTick = now;
+    delayMs = lipSync.stepAutoDelay(delayMs, dt, decoded === 0, false);
+
+    if (decoder.state === 'configured' && decoder.decodeQueueSize < 8) {
+      if (queue.length > 0 && now - queue[0].effCapPerf > delayMs + 350) {
+        let best = -1;
+        for (let i = 1; i < queue.length; i++) {
+          if (queue[i].isKey && now - queue[i].effCapPerf >= delayMs - 100) best = i;
         }
+        if (best > 0) queue.splice(0, best);
       }
-
-      function sampleLuma() {
-        const s = document.createElement('canvas'); s.width = 120; s.height = 68;
-        const sc = s.getContext('2d', { willReadFrequently: true });
-        sc.drawImage(canvas, 0, 0, 120, 68);
-        const d = sc.getImageData(0, 0, 120, 68).data;
-        let sum = 0;
-        for (let i = 0; i < d.length; i += 4) sum += (d[i] + d[i+1] + d[i+2]) / 3;
-        return { luma: sum / (120 * 68), bytes: Array.from(d) };
+      let popped = 0;
+      while (popped < 4 && queue.length > 0 && now - queue[0].effCapPerf >= delayMs) {
+        const item = queue.shift();
+        popped++;
+        if (!hasKey) { if (!item.isKey) continue; hasKey = true; }
+        try {
+          decStartByTs.set(item.ts, now);
+          poppedDelayByTs.set(item.ts, delayMs);
+          evictOldest(decStartByTs, 480);
+          evictOldest(poppedDelayByTs, 480);
+          decoder.decode(item.chunk);
+        } catch { hasKey = false; }
       }
+    }
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
 
-      function extractCodec(bytes) {
-        for (let i = 0; i + 7 < bytes.length; i++) {
-          if (bytes[i]===0 && bytes[i+1]===0 && bytes[i+2]===0 && bytes[i+3]===1 && (bytes[i+4] & 0x1f) === 7) {
-            return 'avc1.' + [bytes[i+5],bytes[i+6],bytes[i+7]].map(b => b.toString(16).padStart(2,'0').toUpperCase()).join('');
-          }
-        }
-        return 'avc1.64002A';
+  function buildReport() {
+    let motion = 0;
+    if (firstSample && lastSample) {
+      let s = 0;
+      for (let i = 0; i < firstSample.bytes.length; i++) s += Math.abs(firstSample.bytes[i] - lastSample.bytes[i]);
+      motion = s / firstSample.bytes.length;
+    }
+    const halfIdx = Math.floor(realVideoDelaysMs.length / 2);
+    const steadyTimed = realVideoDelaysMs.slice(halfIdx);
+    let maxFrameGapMs = 0;
+    let stallFrames = 0;
+    for (let i = 1; i < steadyTimed.length; i++) {
+      const gap = steadyTimed[i].wallMs - steadyTimed[i - 1].wallMs;
+      if (gap > maxFrameGapMs) maxFrameGapMs = gap;
+      if (gap > 250) stallFrames++;
+    }
+    const steadySpanSec =
+      steadyTimed.length >= 2
+        ? Math.max(0.1, (steadyTimed[steadyTimed.length - 1].wallMs - steadyTimed[0].wallMs) / 1000)
+        : 0;
+    const steadyFps = steadySpanSec > 0 ? Math.round((steadyTimed.length - 1) / steadySpanSec) : 0;
+    const breakdown = lipSync.getBreakdown(delayMs, false);
+    return {
+      decoded,
+      errors,
+      luma: firstSample ? Number(firstSample.luma.toFixed(1)) : 0,
+      motion: Number(motion.toFixed(2)),
+      steadyDelaysMs: steadyTimed.map((d) => d.ms),
+      timedDelaysMs: realVideoDelaysMs,
+      steadyFps,
+      maxFrameGapMs: Math.round(maxFrameGapMs),
+      stallFrames,
+      finalQueueDelayMs: Math.round(delayMs),
+      decodeEmaMs: breakdown.decodeMs,
+    };
+  }
+
+  const ws = new WebSocket('ws://' + location.host + '/relay');
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => ws.send(JSON.stringify({ type: 'ready' }));
+  ws.onmessage = (ev) => {
+    if (ev.data instanceof ArrayBuffer) {
+      const bytes = new Uint8Array(ev.data);
+      if (bytes.byteLength <= 17) return;
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const ts = Number(view.getBigInt64(0, true));
+      const capMs = Number(view.getBigInt64(8, true));
+      const isKey = bytes[16] === 1;
+      const payload = bytes.subarray(17);
+      if (decoder.state === 'unconfigured') {
+        if (!isKey) return;
+        decoder.configure({
+          codec: extractCodec(payload),
+          codedWidth: ${width},
+          codedHeight: ${height},
+          hardwareAcceleration: 'prefer-software',
+          optimizeForLatency: true,
+          avc: { format: 'annexb' },
+        });
       }
+      const transit = Math.max(0, Math.min(600, Date.now() - capMs));
+      capByTs.set(ts, capMs);
+      evictOldest(capByTs, 480);
+      const chunk = new EncodedVideoChunk({ type: isKey ? 'key' : 'delta', timestamp: ts, data: payload });
+      queue.push({ chunk, ts, isKey, effCapPerf: performance.now() - transit });
+      return;
+    }
+    const msg = JSON.parse(ev.data);
+    if (msg.type === 'latency') {
+      lipSync.recordTranslationLatency(msg.ms);
+    } else if (msg.type === 'report') {
+      ws.send(JSON.stringify({ type: 'report', report: buildReport() }));
+    }
+  };
+</script>
+</body></html>`;
 
-      const decoder = new VideoDecoder({
-        output(vf) {
-          const drawWall = Date.now();
-          const capWall = capByTs.get(vf.timestamp);
-          const decStart = decStartByTs.get(vf.timestamp);
-          if (decStart !== undefined) {
-            decStartByTs.delete(vf.timestamp);
-            lipSync.recordDecodeMs(performance.now() - decStart);
+  const httpServer = http.createServer((req, res) => {
+    if (req.url === '/lipSyncMath.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      res.end(lipSyncJs);
+    } else {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(harnessHtml);
+    }
+  });
+  const wss = new WebSocketServer({ server: httpServer, path: '/relay' });
+  await new Promise((r) => httpServer.listen(0, '127.0.0.1', r));
+  const port = httpServer.address().port;
+
+  let clientWs = null;
+  let reportResolver = null;
+  const readyPromise = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Relay harness startup timeout')), 15000);
+    wss.on('connection', (sock) => {
+      clientWs = sock;
+      sock.on('message', (raw) => {
+        try {
+          const msg = JSON.parse(String(raw));
+          if (msg.type === 'ready') {
+            clearTimeout(timer);
+            resolve();
+          } else if (msg.type === 'report' && reportResolver) {
+            reportResolver(msg.report);
+            reportResolver = null;
           }
-          if (canvas.width !== vf.displayWidth || canvas.height !== vf.displayHeight) {
-            canvas.width = vf.displayWidth; canvas.height = vf.displayHeight;
-          }
-          ctx.drawImage(vf, 0, 0, canvas.width, canvas.height);
-          decoded++;
-          if (capWall !== undefined) {
-            capByTs.delete(vf.timestamp);
-            const poppedDelay = poppedDelayByTs.get(vf.timestamp);
-            poppedDelayByTs.delete(vf.timestamp);
-            const frameDelay = drawWall - capWall;
-            realVideoDelaysMs.push({ wallMs: drawWall, ms: frameDelay });
-            lipSync.recordVisualDelayMs(frameDelay + 30, poppedDelay, false);
-          }
-          if (decoded === 1) firstSample = sampleLuma();
-          if (decoded % 15 === 0) lastSample = sampleLuma();
-          vf.close();
-        },
-        error() { errors++; hasKey = false; }
+        } catch {}
       });
-
-      let lastTick = performance.now();
-      function tick() {
-        const now = performance.now();
-        const dt = now - lastTick;
-        lastTick = now;
-        delayMs = lipSync.stepAutoDelay(delayMs, dt, decoded === 0, false);
-
-        if (decoder.state === 'configured' && decoder.decodeQueueSize < 8) {
-          if (queue.length > 0 && now - queue[0].effCapPerf > delayMs + 350) {
-            let best = -1;
-            for (let i = 1; i < queue.length; i++) {
-              if (queue[i].isKey && now - queue[i].effCapPerf >= delayMs - 100) best = i;
-            }
-            if (best > 0) queue.splice(0, best);
-          }
-          let popped = 0;
-          while (popped < 4 && queue.length > 0 && now - queue[0].effCapPerf >= delayMs) {
-            const item = queue.shift();
-            popped++;
-            if (!hasKey) { if (!item.isKey) continue; hasKey = true; }
-            try {
-              decStartByTs.set(item.ts, now);
-              poppedDelayByTs.set(item.ts, delayMs);
-              evictOldest(decStartByTs, 480);
-              evictOldest(poppedDelayByTs, 480);
-              decoder.decode(item.chunk);
-            } catch { hasKey = false; }
-          }
-        }
-        requestAnimationFrame(tick);
-      }
-      requestAnimationFrame(tick);
-
-      window.__relay = {
-        pushFrame(f) {
-          const bin = atob(f.b64);
-          const bytes = new Uint8Array(bin.length);
-          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-          if (decoder.state === 'unconfigured') {
-            if (!f.isKey) return;
-            decoder.configure({
-              codec: extractCodec(bytes),
-              codedWidth: ${width},
-              codedHeight: ${height},
-              hardwareAcceleration: 'prefer-software',
-              optimizeForLatency: true,
-              avc: { format: 'annexb' },
-            });
-          }
-          const transit = Math.max(0, Math.min(600, Date.now() - f.capMs));
-          capByTs.set(f.ts, f.capMs);
-          evictOldest(capByTs, 480);
-          const chunk = new EncodedVideoChunk({ type: f.isKey ? 'key' : 'delta', timestamp: f.ts, data: bytes });
-          queue.push({ chunk, ts: f.ts, isKey: f.isKey, effCapPerf: performance.now() - transit });
-        },
-        pushLatency(ms) { lipSync.recordTranslationLatency(ms); },
-        report() {
-          let motion = 0;
-          if (firstSample && lastSample) {
-            let s = 0;
-            for (let i = 0; i < firstSample.bytes.length; i++) s += Math.abs(firstSample.bytes[i] - lastSample.bytes[i]);
-            motion = s / firstSample.bytes.length;
-          }
-          // Compute steady-state video smoothness (frame gaps & stalls > 250ms)
-          const halfIdx = Math.floor(realVideoDelaysMs.length / 2);
-          const steadyTimed = realVideoDelaysMs.slice(halfIdx);
-          let maxFrameGapMs = 0;
-          let stallFrames = 0;
-          for (let i = 1; i < steadyTimed.length; i++) {
-            const gap = steadyTimed[i].wallMs - steadyTimed[i - 1].wallMs;
-            if (gap > maxFrameGapMs) maxFrameGapMs = gap;
-            if (gap > 250) stallFrames++;
-          }
-          const steadySpanSec =
-            steadyTimed.length >= 2
-              ? Math.max(0.1, (steadyTimed[steadyTimed.length - 1].wallMs - steadyTimed[0].wallMs) / 1000)
-              : 0;
-          const steadyFps = steadySpanSec > 0 ? Math.round((steadyTimed.length - 1) / steadySpanSec) : 0;
-          const breakdown = lipSync.getBreakdown(delayMs, false);
-
-          return {
-            decoded,
-            errors,
-            luma: firstSample ? Number(firstSample.luma.toFixed(1)) : 0,
-            motion: Number(motion.toFixed(2)),
-            steadyDelaysMs: steadyTimed.map((d) => d.ms),
-            timedDelaysMs: realVideoDelaysMs,
-            steadyFps,
-            maxFrameGapMs: Math.round(maxFrameGapMs),
-            stallFrames,
-            finalQueueDelayMs: Math.round(delayMs),
-            decodeEmaMs: breakdown.decodeMs,
-          };
-        }
-      };
-      return true;
-    })()
-  \`);
-
-  ready = true;
-  console.log('HARNESS_READY');
-  for (const m of pendingMsgs) await handleMsg(m);
-  pendingMsgs.length = 0;
-});
-
-async function handleMsg(msg) {
-  if (!win || win.isDestroyed()) return;
-  if (msg.type === 'frame') {
-    await win.webContents.executeJavaScript('window.__relay.pushFrame(' + JSON.stringify(msg.frame) + '); true;');
-  } else if (msg.type === 'latency') {
-    await win.webContents.executeJavaScript('window.__relay.pushLatency(' + Number(msg.ms) + '); true;');
-  } else if (msg.type === 'report') {
-    const rep = await win.webContents.executeJavaScript('window.__relay.report()');
-    console.log('HARNESS_REPORT:' + JSON.stringify(rep));
-    app.quit();
-  }
-}
-
-let inBuf = '';
-process.stdin.resume();
-process.stdin.on('data', (chunk) => {
-  inBuf += chunk.toString();
-  let idx;
-  while ((idx = inBuf.indexOf('\\n')) !== -1) {
-    const line = inBuf.slice(0, idx).trim();
-    inBuf = inBuf.slice(idx + 1);
-    if (!line) continue;
-    try {
-      const msg = JSON.parse(line);
-      if (ready) void handleMsg(msg);
-      else pendingMsgs.push(msg);
-    } catch {}
-  }
-});
-`
-  );
-
-  const proc = spawn(String(electronBin), [scriptPath], { stdio: ['pipe', 'pipe', 'pipe'] });
-  try {
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('Relay harness startup timeout')), 15000);
-      const onOut = (d) => {
-        if (d.toString().includes('HARNESS_READY')) {
-          clearTimeout(timer);
-          proc.stdout.off('data', onOut);
-          resolve();
-        }
-      };
-      proc.stdout.on('data', onOut);
     });
+  });
+
+  const cdp = await launchChromeWithCdp([
+    '--headless=new',
+    `http://127.0.0.1:${port}/harness.html`,
+  ]);
+  try {
+    await readyPromise;
   } catch (err) {
-    try { proc.kill('SIGTERM'); } catch {}
-    fs.rmSync(scriptPath, { force: true });
+    await cdp.close();
+    wss.close();
+    httpServer.close();
     throw err;
   }
 
+  const cleanup = async () => {
+    try { clientWs?.close(); } catch {}
+    wss.close();
+    httpServer.close();
+    await cdp.close();
+  };
+
   return {
     sendFrame(frame) {
-      try {
-        proc.stdin.write(
-          JSON.stringify({
-            type: 'frame',
-            frame: {
-              ts: frame.timestampUs,
-              capMs: frame.capturedAtMs,
-              isKey: frame.isKeyFrame,
-              b64: Buffer.from(frame.data).toString('base64'),
-            },
-          }) + '\n'
-        );
-      } catch {}
+      if (!clientWs || clientWs.readyState !== WebSocket.OPEN) return;
+      const payload = Buffer.isBuffer(frame.data) ? frame.data : Buffer.from(frame.data);
+      const pkt = Buffer.allocUnsafe(17 + payload.length);
+      pkt.writeBigInt64LE(BigInt(Math.round(frame.timestampUs)), 0);
+      pkt.writeBigInt64LE(BigInt(Math.round(frame.capturedAtMs)), 8);
+      pkt[16] = frame.isKeyFrame ? 1 : 0;
+      payload.copy(pkt, 17);
+      try { clientWs.send(pkt); } catch {}
     },
     sendLatency(ms) {
-      try {
-        proc.stdin.write(JSON.stringify({ type: 'latency', ms }) + '\n');
-      } catch {}
+      if (!clientWs || clientWs.readyState !== WebSocket.OPEN) return;
+      try { clientWs.send(JSON.stringify({ type: 'latency', ms })); } catch {}
     },
     async finishAndReport() {
       const rep = await new Promise((resolve, reject) => {
-        let buf = '';
         const timer = setTimeout(() => reject(new Error('Relay report timeout')), 10000);
-        const onOut = (d) => {
-          buf += d.toString();
-          for (const line of buf.split('\n')) {
-            if (line.startsWith('HARNESS_REPORT:')) {
-              clearTimeout(timer);
-              proc.stdout.off('data', onOut);
-              resolve(JSON.parse(line.slice('HARNESS_REPORT:'.length)));
-              return;
-            }
-          }
+        reportResolver = (data) => {
+          clearTimeout(timer);
+          resolve(data);
         };
-        proc.stdout.on('data', onOut);
-        proc.stdin.write(JSON.stringify({ type: 'report' }) + '\n');
+        if (clientWs && clientWs.readyState === WebSocket.OPEN) {
+          clientWs.send(JSON.stringify({ type: 'report' }));
+        } else {
+          clearTimeout(timer);
+          reject(new Error('Relay WebSocket closed before report'));
+        }
       });
-      fs.rmSync(scriptPath, { force: true });
+      await cleanup();
       return rep;
     },
     kill() {
-      try { proc.kill('SIGTERM'); } catch {}
-      fs.rmSync(scriptPath, { force: true });
+      void cleanup();
     },
   };
 }
