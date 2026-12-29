@@ -288,17 +288,7 @@ body.platform-win32 .app-topbar-right {
   font-variant-numeric: tabular-nums;
 }
 
-/* Floating Room Caption & Toast */
-.room-caption-float {
-  position: absolute;
-  bottom: 20px;
-  left: 50%;
-  transform: translateX(-50%);
-  max-width: min(85%, 680px);
-  z-index: 25;
-  pointer-events: none;
-}
-
+/* Floating Toast */
 @keyframes toast-in {
   from {
     opacity: 0;

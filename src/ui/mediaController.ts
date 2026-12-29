@@ -5,8 +5,7 @@ import {
   type TranslationTerm,
 } from '../config/constants';
 import type { UsageSnapshot } from '../soniox/usageTracker';
-import type { RoomAudio, RoomSnapshot } from '../share/desktopRooms';
-import type { Speaking } from '../share/protocol';
+import type { RoomSnapshot } from '../share/desktopRooms';
 import type {
   BgmAudioPayload,
   BrowserTabState,
@@ -33,7 +32,6 @@ import {
   type LipSyncBreakdown,
 } from './lipSyncMath';
 import { WebAudioPlaybackEngine } from './audioEngine';
-import { RoomAudioPlayer } from './roomAudio';
 
 const BACKLOG_BOOST_ON_QUEUE_MS = 750;
 const BACKLOG_BOOST_HOLD_MS = 300;
@@ -114,11 +112,10 @@ export interface UISnapshot {
   syncStatus: SyncStatus;
   usage: UsageSnapshot | null;
   roomState: RoomSnapshot | null;
-  roomCaption: string;
   preferredBgmVolumePct: number;
   audioSyncOffsetMs: number;
   toast: ToastMessage | null;
-  needsCredentialsPrompt: { target: 'settings' | 'rooms'; seq: number } | null;
+  needsCredentialsPrompt: { target: 'settings' | 'server' | 'room'; seq: number } | null;
 }
 
 interface QueuedEncodedPacket {
@@ -318,7 +315,6 @@ export function browserExtensionsUrl(bundleId: SupportedBrowserBundleId): string
 export class MediaController {
   private readonly api: TranslatorAPI;
   private readonly audioEngine = new WebAudioPlaybackEngine();
-  private readonly roomAudio: RoomAudioPlayer;
   private readonly lipSyncMath = new LiveLipSyncMath();
   private readonly delayQueue = new EncodedDelayQueue();
 
@@ -381,14 +377,14 @@ export class MediaController {
   private syncStatus: SyncStatus = EMPTY_SYNC_STATUS;
   private usage: UsageSnapshot | null = null;
   private roomState: RoomSnapshot | null = null;
-  private roomCaption = '';
   private toast: ToastMessage | null = null;
   private toastSeq = 0;
   private toastTimer: number | null = null;
   private toastPaused = false;
   private viewModeSwitchSeq = 0;
   private credentialsPromptSeq = 0;
-  private needsCredentialsPrompt: { target: 'settings' | 'rooms'; seq: number } | null = null;
+  private needsCredentialsPrompt: { target: 'settings' | 'server' | 'room'; seq: number } | null =
+    null;
 
   // Video & subtitle runtime state
   private appRefreshSeq = 0;
@@ -452,12 +448,6 @@ export class MediaController {
 
   constructor(api: TranslatorAPI) {
     this.api = api;
-    this.roomAudio = new RoomAudioPlayer((text) => {
-      if (this.roomCaption !== text) {
-        this.roomCaption = text;
-        this.emitChange();
-      }
-    });
     this.cachedSnapshot = this.buildSnapshot();
     this.setupAudioEngineCallback();
     this.setupIpcSubscriptions();
@@ -522,7 +512,6 @@ export class MediaController {
       syncStatus: this.syncStatus,
       usage: this.usage,
       roomState: this.roomState,
-      roomCaption: this.roomCaption,
       preferredBgmVolumePct: this.preferredBgmVolumePct,
       audioSyncOffsetMs: this.lipSyncMath.getAudioSyncOffsetMs(),
       toast: this.toast,
@@ -1073,22 +1062,17 @@ export class MediaController {
       return 'ok';
     }
 
-    if (this.selectedApp) this.rememberAudioSource(this.selectedApp);
-    if (!(await this.refreshApps())) return 'ok';
-    if (!this.selectedApp || !this.state || this.state.running || this.startStopPending) {
-      if (this.state?.running || this.startStopPending) return 'ok';
-      this.showToast(
-        'warn',
-        this.rememberedApp
-          ? `Open ${this.rememberedApp.name} or choose another app.`
-          : 'Select an app first.'
-      );
-      return 'need-source';
-    }
+    const mode = this.state.engineMode ?? (this.state.useServer ? 'server' : 'local');
 
     if (!this.state.hasCredentials) {
-      if (this.state.useServer) {
-        this.needsCredentialsPrompt = { target: 'rooms', seq: ++this.credentialsPromptSeq };
+      if (mode === 'room') {
+        this.needsCredentialsPrompt = { target: 'room', seq: ++this.credentialsPromptSeq };
+        this.emitChange();
+        this.showToast('warn', 'Paste a room invite link in Settings first.');
+        return 'need-credentials';
+      }
+      if (mode === 'server') {
+        this.needsCredentialsPrompt = { target: 'server', seq: ++this.credentialsPromptSeq };
         this.emitChange();
         return 'need-credentials';
       }
@@ -1098,16 +1082,33 @@ export class MediaController {
       return 'need-credentials';
     }
 
+    if (this.selectedApp) this.rememberAudioSource(this.selectedApp);
+    if (!(await this.refreshApps())) return 'ok';
+    if (!this.state || this.state.running || this.startStopPending) return 'ok';
+
+    const roomAudioOnlyWithoutApp = mode === 'room' && !this.cinemaOpen && !this.selectedApp;
+    if (!this.selectedApp && !roomAudioOnlyWithoutApp) {
+      this.showToast(
+        'warn',
+        mode === 'room'
+          ? 'Choose Zoom (or an app) for lip-sync, or switch to Audio Only.'
+          : this.rememberedApp
+            ? `Open ${this.rememberedApp.name} or choose another app.`
+            : 'Select an app first.'
+      );
+      return 'need-source';
+    }
+
     const targetApp = this.selectedApp;
-    this.rememberAudioSource(targetApp);
+    if (targetApp) this.rememberAudioSource(targetApp);
     this.clearMovieSubtitles();
     this.startStopPending = 'starting';
     this.emitChange();
 
     try {
       await this.api.startTranslation({
-        pid: targetApp.pid,
-        appName: targetApp.name,
+        pid: targetApp?.pid ?? 0,
+        appName: targetApp?.name ?? 'Shared audio',
         targetLanguage: this.state.targetLanguage,
       });
     } catch (err) {
@@ -1378,14 +1379,6 @@ export class MediaController {
 
   // MARK: - Rooms Actions
 
-  setRoomVolume(pct: number): void {
-    this.roomAudio.setVolume(pct);
-  }
-
-  async enableRoomAudio(): Promise<void> {
-    await this.roomAudio.enable();
-  }
-
   async setTranslationServer(params: {
     origin: string;
     token: string;
@@ -1394,40 +1387,22 @@ export class MediaController {
     await this.api.setTranslationServer(params);
   }
 
-  async joinRoom(invite: string): Promise<void> {
-    await this.roomAudio.enable();
-    await this.api.rooms.join(invite);
+  async setRoomInvite(params: { invite?: string; enabled: boolean }): Promise<void> {
+    await this.api.setRoomInvite(params);
   }
 
-  async createRoom(languages: SupportedLanguage[]): Promise<void> {
-    await this.roomAudio.enable();
-    await this.api.rooms.create(languages);
+  async createRoom(language: SupportedLanguage): Promise<void> {
+    this.roomState = await this.api.rooms.create(language);
+    this.emitChange();
   }
 
-  async selectRoomLanguage(language: SupportedLanguage): Promise<void> {
-    await this.roomAudio.enable();
-    await this.api.rooms.select(language);
+  async copyRoomLink(): Promise<void> {
+    await this.api.rooms.copyLink();
+    this.showToast('info', 'Room invite link copied.');
   }
 
-  async leaveRoom(): Promise<void> {
-    await this.api.rooms.leave();
-  }
-
-  async copyRoomInvite(role: 'listen' | 'publish'): Promise<void> {
-    await this.api.rooms.copy(role);
-  }
-
-  async volunteerRoomPublisher(speaking: Speaking, consent: boolean): Promise<void> {
-    if (!this.selectedApp) throw new Error('Select the call app before volunteering.');
-    await this.api.rooms.volunteer({ pid: this.selectedApp.pid, speaking, consent });
-  }
-
-  async withdrawRoomPublisher(): Promise<void> {
-    await this.api.rooms.withdraw();
-  }
-
-  async sendRoomCommand(action: 'handoff' | 'end'): Promise<void> {
-    await this.api.rooms.command(action);
+  async endRoom(): Promise<void> {
+    await this.api.rooms.end();
   }
 
   // MARK: - State & IPC Handlers
@@ -1588,9 +1563,7 @@ export class MediaController {
       this.api.rooms.onState((snap) => {
         this.roomState = snap;
         this.emitChange();
-      }),
-      this.api.rooms.onReset(() => this.roomAudio.reset()),
-      this.api.rooms.onAudio((audio: RoomAudio) => this.roomAudio.play(audio))
+      })
     );
   }
 

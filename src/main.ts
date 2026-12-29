@@ -49,6 +49,7 @@ import { SonioxTranslationPipeline } from './soniox/pipeline';
 import {
   HandshakeTelemetry,
   PoolStatusEvent,
+  SingleDirection,
   SonioxEndpointConfig,
   TranscriptEvent,
   TranslatedAudioEvent,
@@ -56,7 +57,12 @@ import {
 } from './soniox/types';
 import { UsageSnapshot, UsageTracker } from './soniox/usageTracker';
 import { DesktopRooms, readInvite } from './share/desktopRooms';
-import { parseServerBaseUrl, TOKEN_PATTERN, type ServerCredentials, type Speaking } from './share/protocol';
+import {
+  parseServerBaseUrl,
+  TOKEN_PATTERN,
+  type RoomInvite,
+  type ServerCredentials,
+} from './share/protocol';
 import { RemoteTranslationPipeline } from './share/remotePipeline';
 import {
   listAppWindows,
@@ -84,6 +90,7 @@ import { pickZoomSharedScreenWindow, sortZoomWindowsForMenu } from './video/zoom
 import { YoutubeCapture, type BrowserVideoGeometry } from './video/youtubeCapture';
 
 type ViewMode = 'cinema' | 'sticky' | 'audio';
+type EngineMode = 'room' | 'server' | 'local';
 
 // Load .env from workspace root
 dotenv.config({ path: path.resolve(__dirname, '..', '.env') });
@@ -138,6 +145,10 @@ function parseInitialTargetLanguageFromEnv(): SupportedLanguage {
 let targetLanguage: SupportedLanguage = parseInitialTargetLanguageFromEnv();
 let serverCredentials: ServerCredentials | undefined;
 let useServer = false;
+let engineMode: EngineMode = 'local';
+let configuredRoomInvite: RoomInvite | undefined;
+let configuredRoomLanguages: SupportedLanguage[] = [];
+let activeRunMode: EngineMode | 'room-host' | null = null;
 let startingPersonal = false;
 let capturePreferences = readCapturePreferences(undefined);
 let pendingSettingsSaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -177,6 +188,7 @@ function loadSavedSettings(): void {
       try {
         serverCredentials = validateServerCredentials(saved.serverCredentials as ServerCredentials);
         useServer = saved.useServer === true;
+        engineMode = useServer ? 'server' : 'local';
       } catch { /* Ignore invalid settings. */ }
     }
     capturePreferences = readCapturePreferences(saved.capturePreferences);
@@ -287,10 +299,132 @@ let resampler: AudioResampler | null = null;
 let silenceGate: SilenceGate | null = null;
 let pipeline: TranslationPipelineLike | null = null;
 let cinemaOriginalVoice = false;
+function pushLocalRawPcmChunk(
+  rawChunk: Buffer,
+  fmt: { sampleRate: number; channels: number; format: 'f32le' | 's16le' }
+): void {
+  const chunkNowMs = Date.now();
+  const bgmGain = playbackController.getBgmGain();
+  const aiReady = vocalSeparator.isReady();
+  // Only keep rolling prefill history when BGM isn't actively streaming through the warm worker
+  if (fmt.format === 'f32le' && !(bgmGain > 0 && aiReady)) {
+    const perfNow = performance.now();
+    recentTapChunks.push({
+      pcm: Buffer.from(rawChunk),
+      sampleRate: fmt.sampleRate,
+      channels: fmt.channels,
+      capturedAtMs: chunkNowMs,
+      capturedPerfMs: perfNow,
+    });
+    const cutoffPerf = perfNow - RECENT_TAP_WINDOW_MS;
+    while (recentTapChunks.length > 0 && recentTapChunks[0].capturedPerfMs < cutoffPerf) {
+      recentTapChunks.shift();
+    }
+  }
+
+  // Cinema Mode raw-voice same-language passthrough: batch raw tapped audio every ~60ms
+  // so when the speaker already speaks the target language, bg-audio-worklet.js crossfades
+  // cleanly to their real delayed voice at exact 0ms lip-sync!
+  if (cinemaOriginalVoice) {
+    rawPassBatchChunks.push(Buffer.from(rawChunk));
+    rawPassBatchBytes += rawChunk.byteLength;
+    if (rawPassLastFlushMs === 0) rawPassLastFlushMs = chunkNowMs;
+    if (chunkNowMs - rawPassLastFlushMs >= 55 || rawPassBatchBytes >= 32768) {
+      const merged =
+        rawPassBatchChunks.length === 1
+          ? rawPassBatchChunks[0]
+          : Buffer.concat(rawPassBatchChunks, rawPassBatchBytes);
+      rawPassBatchChunks = [];
+      rawPassBatchBytes = 0;
+      rawPassLastFlushMs = chunkNowMs;
+      sendToUI('audio:rawPcm', {
+        pcmBytes: new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength),
+        sampleRate: fmt.sampleRate,
+        channels: fmt.channels,
+        format: fmt.format,
+        endWallMs: chunkNowMs,
+      });
+    }
+  }
+
+  // AI Neural Vocal Separation (BGM mode)
+  if (bgmGain > 0 && fmt.format === 'f32le' && aiReady) {
+    vocalSeparator.pushPcm(rawChunk, fmt.sampleRate, fmt.channels, chunkNowMs);
+  }
+}
+
+const isRoomRun = () => activeRunMode === 'room' || activeRunMode === 'room-host';
+
 const rooms = new DesktopRooms(
-  (snapshot) => sendToUI('rooms:state', snapshot),
-  () => sendToUI('rooms:reset'),
-  (audio) => sendToUI('rooms:audio', audio),
+  (snapshot) => {
+    if (snapshot.languages.length > 0 && activeRunMode === 'room') {
+      configuredRoomLanguages = snapshot.languages;
+    }
+    if (isRoomRun() && isRunning) {
+      const nextConn =
+        snapshot.state === 'live' && snapshot.provider === 'ready'
+          ? 'connected'
+          : snapshot.state === 'ended'
+            ? 'disconnected'
+            : 'reconnecting';
+      if (nextConn !== connectionState) {
+        connectionState = nextConn;
+        broadcastState();
+      }
+      if (snapshot.state === 'ended') {
+        emitToast('warn', snapshot.notice || 'Shared audio room ended.');
+        void stopPipeline(true);
+      }
+    }
+    sendToUI('rooms:state', snapshot);
+  },
+  () => {
+    if (isRoomRun() && isRunning) {
+      sendToUI('audio:interrupted');
+    }
+  },
+  (audio) => {
+    if (!isRoomRun() || !isRunning || isPaused) return;
+    const dir = `auto→${targetLanguage}` as SingleDirection;
+    if (playbackController.getSettings().playTranslatedVoice !== false) {
+      sendToUI('audio:translated', {
+        pcm24k: audio.pcm24k,
+        direction: dir,
+        isFirstChunk: audio.phraseStart,
+        text: audio.text,
+        latencyMs: audio.latencyMs,
+      });
+    }
+    if (audio.phraseStart && audio.text) {
+      sendToUI('translator:subtitle', {
+        kind: 'translated',
+        finalText: audio.text,
+        interimText: '',
+        text: audio.text,
+        direction: dir,
+        isFinal: true,
+        latencyMs: audio.latencyMs,
+      });
+    }
+  },
+  undefined,
+  undefined,
+  (win) => {
+    if (isRoomRun() && isRunning && !isPaused) {
+      sendToUI('audio:rawPassWindow', win);
+    }
+  },
+  () =>
+    activeRunMode === 'room-host' &&
+    isRunning &&
+    !isPaused &&
+    syncModeEnabled &&
+    playbackController.shouldNativeTapMute(),
+  (chunk, fmt) => {
+    if (activeRunMode === 'room-host' && isRunning && !isPaused && syncModeEnabled) {
+      pushLocalRawPcmChunk(chunk, fmt);
+    }
+  },
 );
 
 const SYSTEM_TOTAL_MEM_GB = os.totalmem() / (1024 * 1024 * 1024);
@@ -335,7 +469,21 @@ function hasValidSonioxKey(): boolean {
 }
 
 function hasPersonalCredentials() {
-  return useServer ? !!serverCredentials : hasValidSonioxKey();
+  if (engineMode === 'room') return !!configuredRoomInvite;
+  return engineMode === 'server' ? !!serverCredentials : hasValidSonioxKey();
+}
+
+function getRoomInviteSummary() {
+  if (!configuredRoomInvite) return null;
+  const languages =
+    configuredRoomLanguages.length > 0 && configuredRoomLanguages.includes(configuredRoomInvite.language)
+      ? configuredRoomLanguages
+      : [configuredRoomInvite.language];
+  return {
+    origin: configuredRoomInvite.origin,
+    language: configuredRoomInvite.language,
+    languages,
+  };
 }
 
 function validateServerCredentials(params: ServerCredentials): ServerCredentials {
@@ -346,7 +494,8 @@ function validateServerCredentials(params: ServerCredentials): ServerCredentials
 }
 
 function getProviderLabel(): string {
-  return useServer ? 'Translation server' : 'Soniox';
+  if (engineMode === 'room') return 'Shared audio';
+  return engineMode === 'server' ? 'Translation server' : 'Soniox';
 }
 
 function sendToUI(channel: string, payload?: unknown): void {
@@ -371,6 +520,9 @@ function getStateSnapshot() {
     hasApiKey: hasValidSonioxKey(),
     serverOrigin: serverCredentials?.origin ?? '',
     useServer,
+    engineMode,
+    roomInviteConfigured: Boolean(configuredRoomInvite),
+    roomInviteSummary: getRoomInviteSummary(),
     capturePreferences,
     playback: playbackController.getSettings(),
     connectionState,
@@ -934,6 +1086,7 @@ function applyViewMode(nextMode: ViewMode): void {
   viewMode = nextMode;
   syncModeEnabled = nextMode !== 'audio';
   syncCinemaOriginalVoice();
+  syncRoomLocalTapForViewMode();
 
   const workArea = screen.getDisplayMatching(current).workArea;
   const isMac = process.platform === 'darwin';
@@ -1122,12 +1275,11 @@ function ensurePipeline(): TranslationPipelineLike {
  * Pre-warm both Soniox STT & TTS WebSockets immediately when the user selects a target app.
  */
 async function prewarmForApp(params: { pid: number; appName: string }): Promise<void> {
-  rooms.sourceChanged(params.pid);
   selectedPid = params.pid;
   selectedAppName = params.appName;
   broadcastState();
 
-  if (useServer || !hasValidSonioxKey() || isRunning || rooms.isJoined()) {
+  if (engineMode !== 'local' || !hasValidSonioxKey() || isRunning || rooms.isJoined()) {
     return;
   }
 
@@ -1146,7 +1298,7 @@ async function prewarmForApp(params: { pid: number; appName: string }): Promise<
 
 // MARK: - Per-App Audio Capture & Soniox Pipeline Orchestration
 
-async function attachAudioTapToApp(pid: number, appName: string): Promise<void> {
+async function attachAudioTapToApp(pid: number, appName: string, sendToStt = true): Promise<void> {
   // Detach stale listeners BEFORE spawning new tap so early PCM never hits an old resampler
   processTap.removeAllListeners('pcm');
   processTap.removeAllListeners('formatChanged');
@@ -1162,7 +1314,7 @@ async function attachAudioTapToApp(pid: number, appName: string): Promise<void> 
   });
   currentTapFormat = tapFormat;
   console.log(
-    `[AudioTap] Started | app=${appName} (pid=${pid}) | muted=${tapFormat.muted} | tappedPids=${JSON.stringify(tapFormat.tappedPids)} | out=${tapFormat.outputDeviceName ?? 'default'}`
+    `[AudioTap] Started | app=${appName} (pid=${pid}) | muted=${tapFormat.muted} | stt=${sendToStt} | tappedPids=${JSON.stringify(tapFormat.tappedPids)} | out=${tapFormat.outputDeviceName ?? 'default'}`
   );
   // Sync native tap mute only if UI toggled while startCapture was initializing
   if (tapFormat.muted !== playbackController.shouldNativeTapMute()) {
@@ -1170,16 +1322,20 @@ async function attachAudioTapToApp(pid: number, appName: string): Promise<void> 
   }
 
   // Wire resampler (48kHz/44.1kHz stereo -> 16kHz 16-bit mono 20ms/640B) + VAD/onset probe
-  resampler = new AudioResampler({
-    inputSampleRate: tapFormat.sampleRate,
-    inputChannels: tapFormat.channels,
-    inputFormat: tapFormat.format,
-    outputSampleRate: AUDIO_CONFIG.INPUT_SAMPLE_RATE,
-    frameSamples: AUDIO_CONFIG.FRAME_SAMPLES,
-  });
-  silenceGate = new SilenceGate({
-    continuousMode: playbackController.getSettings().continuousStream,
-  });
+  resampler = sendToStt
+    ? new AudioResampler({
+        inputSampleRate: tapFormat.sampleRate,
+        inputChannels: tapFormat.channels,
+        inputFormat: tapFormat.format,
+        outputSampleRate: AUDIO_CONFIG.INPUT_SAMPLE_RATE,
+        frameSamples: AUDIO_CONFIG.FRAME_SAMPLES,
+      })
+    : null;
+  silenceGate = sendToStt
+    ? new SilenceGate({
+        continuousMode: playbackController.getSettings().continuousStream,
+      })
+    : null;
 
   if (typeof tapFormat.outputHwLatencyMs === 'number') {
     sendToUI('audio:outputRoute', {
@@ -1195,73 +1351,22 @@ async function attachAudioTapToApp(pid: number, appName: string): Promise<void> 
       currentTapFormat.channels = fmt.channels;
       currentTapFormat.format = fmt.format;
     }
-    resampler = new AudioResampler({
-      inputSampleRate: fmt.sampleRate,
-      inputChannels: fmt.channels,
-      inputFormat: fmt.format,
-      outputSampleRate: AUDIO_CONFIG.INPUT_SAMPLE_RATE,
-      frameSamples: AUDIO_CONFIG.FRAME_SAMPLES,
-    });
+    if (sendToStt) {
+      resampler = new AudioResampler({
+        inputSampleRate: fmt.sampleRate,
+        inputChannels: fmt.channels,
+        inputFormat: fmt.format,
+        outputSampleRate: AUDIO_CONFIG.INPUT_SAMPLE_RATE,
+        frameSamples: AUDIO_CONFIG.FRAME_SAMPLES,
+      });
+    }
     recentTapChunks = [];
   });
 
   processTap.on('pcm', (rawChunk: Buffer) => {
-    if (!isRunning || isSwitchingApp || !resampler || !silenceGate || !pipeline) return;
-
-    const chunkNowMs = Date.now();
-    const bgmGain = playbackController.getBgmGain();
-    const aiReady = vocalSeparator.isReady();
-    // Only keep rolling prefill history when BGM isn't actively streaming through the warm worker
-    if (currentTapFormat && currentTapFormat.format === 'f32le' && !(bgmGain > 0 && aiReady)) {
-      const perfNow = performance.now();
-      recentTapChunks.push({
-        pcm: Buffer.from(rawChunk),
-        sampleRate: currentTapFormat.sampleRate,
-        channels: currentTapFormat.channels,
-        capturedAtMs: chunkNowMs,
-        capturedPerfMs: perfNow,
-      });
-      const cutoffPerf = perfNow - RECENT_TAP_WINDOW_MS;
-      while (recentTapChunks.length > 0 && recentTapChunks[0].capturedPerfMs < cutoffPerf) {
-        recentTapChunks.shift();
-      }
-    }
-
-    // Cinema Mode raw-voice same-language passthrough: batch raw tapped audio every ~60ms
-    // so when the speaker already speaks the target language (e.g. English intro when target=EN),
-    // bg-audio-worklet.js crossfades cleanly to their real delayed voice at exact 0ms lip-sync!
-    if (cinemaOriginalVoice && currentTapFormat) {
-      rawPassBatchChunks.push(Buffer.from(rawChunk));
-      rawPassBatchBytes += rawChunk.byteLength;
-      if (rawPassLastFlushMs === 0) rawPassLastFlushMs = chunkNowMs;
-      if (chunkNowMs - rawPassLastFlushMs >= 55 || rawPassBatchBytes >= 32768) {
-        const merged =
-          rawPassBatchChunks.length === 1
-            ? rawPassBatchChunks[0]
-            : Buffer.concat(rawPassBatchChunks, rawPassBatchBytes);
-        rawPassBatchChunks = [];
-        rawPassBatchBytes = 0;
-        rawPassLastFlushMs = chunkNowMs;
-        sendToUI('audio:rawPcm', {
-          pcmBytes: new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength),
-          sampleRate: currentTapFormat.sampleRate,
-          channels: currentTapFormat.channels,
-          format: currentTapFormat.format,
-          endWallMs: chunkNowMs,
-        });
-      }
-    }
-
-    // AI Neural Vocal Separation (BGM mode):
-    // native tap silences speakers while the AI worker extracts clean instrumental BGM/SFX.
-    if (bgmGain > 0 && currentTapFormat && currentTapFormat.format === 'f32le' && aiReady) {
-      vocalSeparator.pushPcm(
-        rawChunk,
-        currentTapFormat.sampleRate,
-        currentTapFormat.channels,
-        chunkNowMs
-      );
-    }
+    if (!isRunning || isSwitchingApp || !currentTapFormat) return;
+    pushLocalRawPcmChunk(rawChunk, currentTapFormat);
+    if (!sendToStt || !resampler || !silenceGate || !pipeline) return;
 
     const frames = resampler.process(rawChunk);
 
@@ -1362,7 +1467,15 @@ async function switchActiveApp(params: { pid: number; appName: string }): Promis
     if (!isRunning || isPaused || seq !== switchAppSeq || startSession !== sessionSeq || startPause !== pauseSeq) {
       return;
     }
-    await attachAudioTapToApp(params.pid, params.appName);
+    if (activeRunMode === 'room-host') {
+      await rooms.startHosting(params.pid, targetLanguage);
+    } else if (activeRunMode === 'room') {
+      if (syncModeEnabled) {
+        await attachAudioTapToApp(params.pid, params.appName, false);
+      }
+    } else {
+      await attachAudioTapToApp(params.pid, params.appName, true);
+    }
     if (!isRunning || isPaused || seq !== switchAppSeq || startSession !== sessionSeq || startPause !== pauseSeq) {
       // Stop or Pause happened while attaching -> never leave the newly tapped app muted!
       // If a newer switch or resumed session now owns processTap, leave its tap alone.
@@ -1401,9 +1514,143 @@ async function startPipeline(params: {
   if (startingPersonal) return;
   startingPersonal = true;
   try {
-    await startPersonalPipeline(params);
+    if (engineMode === 'room') {
+      await startRoomSession(params);
+    } else if (engineMode === 'server' && rooms.hasOwnedRoom()) {
+      await startHostRoomSession(params);
+    } else {
+      await startPersonalPipeline(params);
+    }
   } finally {
     startingPersonal = false;
+  }
+}
+
+async function startHostRoomSession(params: {
+  pid: number;
+  appName: string;
+  targetLanguage: SupportedLanguage;
+}): Promise<void> {
+  const owned = rooms.getOwnedRoom();
+  if (!owned) {
+    throw new Error('Create a room in Settings first.');
+  }
+  if (!Number.isSafeInteger(params.pid) || params.pid <= 0) {
+    throw new Error('Select the app you want to share first.');
+  }
+  if (isRunning) {
+    await stopPipeline(false);
+  }
+
+  const seq = ++sessionSeq;
+  pauseSeq++;
+  isPaused = false;
+  isSwitchingApp = false;
+  activeRunMode = 'room-host';
+  selectedPid = params.pid;
+  selectedAppName = params.appName;
+  targetLanguage = owned.languages.includes(params.targetLanguage)
+    ? params.targetLanguage
+    : owned.languages[0];
+  connectionState = 'reconnecting';
+
+  try {
+    if (playbackController.getSettings().removeVoiceOnly && syncModeEnabled) {
+      void ensureAiVocalSeparatorReady();
+    }
+    isRunning = true;
+    await rooms.startHosting(params.pid, targetLanguage);
+    if (seq !== sessionSeq) {
+      rooms.stopSession();
+      return;
+    }
+    syncStickyOverlayTracking();
+    broadcastState();
+  } catch (err) {
+    if (seq === sessionSeq) {
+      await stopPipeline(true);
+    } else {
+      rooms.stopSession();
+    }
+    throw err;
+  }
+}
+
+async function startRoomSession(params: {
+  pid: number;
+  appName: string;
+  targetLanguage: SupportedLanguage;
+}): Promise<void> {
+  if (!configuredRoomInvite) {
+    throw new Error('Paste a room invite link in Settings first.');
+  }
+  if (isRunning) {
+    await stopPipeline(false);
+  }
+
+  const seq = ++sessionSeq;
+  pauseSeq++;
+  isPaused = false;
+  isSwitchingApp = false;
+  activeRunMode = 'room';
+  selectedPid = params.pid > 0 ? params.pid : null;
+  selectedAppName = params.pid > 0 ? params.appName : null;
+  const preferredLang = isSupportedLanguage(params.targetLanguage)
+    ? params.targetLanguage
+    : configuredRoomInvite.language;
+  targetLanguage =
+    configuredRoomLanguages.length > 0 && !configuredRoomLanguages.includes(preferredLang)
+      ? configuredRoomInvite.language
+      : preferredLang;
+  configuredRoomInvite = { ...configuredRoomInvite, language: targetLanguage };
+  connectionState = 'reconnecting';
+
+  try {
+    // Only connect to the shared room when the user explicitly clicks Start.
+    rooms.join({ ...configuredRoomInvite, language: targetLanguage });
+    if (playbackController.getSettings().removeVoiceOnly && syncModeEnabled && selectedPid !== null) {
+      void ensureAiVocalSeparatorReady();
+    }
+    if (selectedPid !== null && selectedAppName !== null && syncModeEnabled) {
+      await attachAudioTapToApp(selectedPid, selectedAppName, false);
+      if (seq !== sessionSeq) {
+        await processTap.stopCapture();
+        return;
+      }
+    }
+    isRunning = true;
+    syncStickyOverlayTracking();
+    broadcastState();
+  } catch (err) {
+    if (seq === sessionSeq) {
+      await stopPipeline(true);
+    } else {
+      await processTap.stopCapture().catch(() => {});
+    }
+    throw err;
+  }
+}
+
+function syncRoomLocalTapForViewMode(): void {
+  if (!isRoomRun() || !isRunning || isPaused) return;
+  if (!syncModeEnabled) {
+    rooms.setCaptureMuted(false);
+    if (processTap.isCapturing()) {
+      void processTap.stopCapture().catch(() => {});
+      currentTapFormat = null;
+    }
+    return;
+  }
+  if (activeRunMode === 'room-host') {
+    rooms.setCaptureMuted(playbackController.shouldNativeTapMute());
+  } else if (selectedPid !== null && selectedAppName !== null && !processTap.isCapturing()) {
+    const seq = sessionSeq;
+    const pSeq = pauseSeq;
+    void attachAudioTapToApp(selectedPid, selectedAppName, false).then(() => {
+      if (seq !== sessionSeq || pSeq !== pauseSeq || !isRunning || isPaused || !syncModeEnabled || activeRunMode !== 'room') {
+        void processTap.stopCapture().catch(() => {});
+      }
+    }).catch(() => {});
   }
 }
 
@@ -1424,6 +1671,7 @@ async function startPersonalPipeline(params: {
   const seq = ++sessionSeq;
   pauseSeq++;
   isPaused = false;
+  activeRunMode = engineMode;
   selectedPid = params.pid;
   selectedAppName = params.appName;
   targetLanguage = isSupportedLanguage(params.targetLanguage)
@@ -1449,7 +1697,7 @@ async function startPersonalPipeline(params: {
 
     // 2. Start OS-native per-app audio tap & emit outputRoute BEFORE broadcasting running=true
     //    so audio begins flowing before Cinema Mode starts buffering video frames!
-    await attachAudioTapToApp(params.pid, params.appName);
+    await attachAudioTapToApp(params.pid, params.appName, true);
     if (seq !== sessionSeq) {
       await processTap.stopCapture();
       return;
@@ -1512,6 +1760,8 @@ async function stopPipeline(closeSockets = true): Promise<void> {
   sessionSeq++;
   pauseSeq++;
   langSwitchSeq++;
+  const wasRoomRun = isRoomRun();
+  activeRunMode = null;
   isRunning = false;
   isPaused = false;
   latestBrowserGeometry = null;
@@ -1526,6 +1776,11 @@ async function stopPipeline(closeSockets = true): Promise<void> {
   youtubeCapture.setAcceptFrames(false);
   switchAppSeq++;
   isSwitchingApp = false;
+
+  if (wasRoomRun) {
+    connectionState = 'disconnected';
+    rooms.leave();
+  }
 
   // Always unmute & tear down native process tap + video relay cleanly when stopping recording
   await teardownAudioPipeline({ closeSockets, stopVocalWorker: closeSockets });
@@ -1542,6 +1797,11 @@ async function pausePipeline(): Promise<void> {
   // geometry keeps tracking the player window seamlessly until Resume.
   youtubeCapture.setAcceptFrames(false);
 
+  if (isRoomRun()) {
+    connectionState = 'disconnected';
+    rooms.leave();
+  }
+
   // Restore original app audio immediately while keeping Stick to Video attached
   await teardownAudioPipeline({ closeSockets: true, stopVocalWorker: false });
 
@@ -1556,6 +1816,66 @@ async function pausePipeline(): Promise<void> {
 
 async function resumePipeline(): Promise<void> {
   if (!isRunning || !isPaused) return;
+  if (activeRunMode === 'room-host') {
+    if (!rooms.hasOwnedRoom() || !selectedPid) {
+      await stopPipeline(true);
+      return;
+    }
+    const seq = sessionSeq;
+    const pSeq = ++pauseSeq;
+    try {
+      connectionState = 'reconnecting';
+      isPaused = false;
+      await rooms.startHosting(selectedPid, targetLanguage);
+      if (!isRunning || seq !== sessionSeq || pSeq !== pauseSeq) {
+        rooms.stopSession();
+        return;
+      }
+      syncStickyOverlayTracking();
+      broadcastState();
+    } catch (err) {
+      if (seq === sessionSeq && pSeq === pauseSeq) {
+        isPaused = true;
+        rooms.stopSession();
+        broadcastState();
+      }
+      throw err;
+    }
+    return;
+  }
+  if (activeRunMode === 'room') {
+    if (!configuredRoomInvite) {
+      await stopPipeline(true);
+      return;
+    }
+    const seq = sessionSeq;
+    const pSeq = ++pauseSeq;
+    try {
+      connectionState = 'reconnecting';
+      rooms.join({ ...configuredRoomInvite, language: targetLanguage });
+      if (selectedPid !== null && selectedAppName !== null && syncModeEnabled) {
+        await attachAudioTapToApp(selectedPid, selectedAppName, false);
+        if (!isRunning || seq !== sessionSeq || pSeq !== pauseSeq) {
+          if (!isRunning || seq === sessionSeq) {
+            await processTap.stopCapture().catch(() => {});
+          }
+          return;
+        }
+      }
+      isPaused = false;
+      syncStickyOverlayTracking();
+      broadcastState();
+    } catch (err) {
+      if (seq === sessionSeq && pSeq === pauseSeq) {
+        isPaused = true;
+        rooms.leave();
+        await processTap.stopCapture().catch(() => {});
+        broadcastState();
+      }
+      throw err;
+    }
+    return;
+  }
   if (!selectedPid || !selectedAppName) {
     await stopPipeline(true);
     return;
@@ -1630,6 +1950,9 @@ async function resumePipeline(): Promise<void> {
 function syncNativeMuteFromPlayback(): void {
   if (processTap.isCapturing()) {
     processTap.setOriginalMuted(playbackController.shouldNativeTapMute());
+  }
+  if (activeRunMode === 'room-host' && rooms.isHosting()) {
+    rooms.setCaptureMuted(syncModeEnabled && playbackController.shouldNativeTapMute());
   }
   syncCinemaOriginalVoice();
 }
@@ -1724,11 +2047,8 @@ async function ensureAiVocalSeparatorReady(prefillHistory = false): Promise<void
 // MARK: - IPC Handlers
 
 function registerIpcHandlers(): void {
-  const requirePersonalStopped = () => {
-    if (isRunning || startingPersonal) throw new Error('Stop personal translation before joining a room.');
-  };
   ipcMain.handle('config:setTranslationServer', async (_e, params: ServerCredentials & { enabled: boolean }) => {
-    if (isRunning || startingPersonal) throw new Error('Stop personal translation before changing providers.');
+    if (isRunning || startingPersonal) throw new Error('Stop translation before changing providers.');
     const enabled = params?.enabled === true;
     const origin = typeof params?.origin === 'string' ? params.origin.trim() : '';
     const token = typeof params?.token === 'string' ? params.token.trim() : '';
@@ -1744,43 +2064,61 @@ function registerIpcHandlers(): void {
     await stopPipeline();
     serverCredentials = next;
     useServer = enabled;
+    engineMode = enabled ? 'server' : 'local';
     saveSettings();
     broadcastState();
     if (!enabled && !isRunning && selectedPid !== null && selectedAppName !== null && hasValidSonioxKey()) {
       void prewarmForApp({ pid: selectedPid, appName: selectedAppName });
     }
   });
+  ipcMain.handle('config:setRoomInvite', async (_e, params: { invite?: string; enabled: boolean }) => {
+    if (isRunning || startingPersonal) throw new Error('Stop translation before changing connection mode.');
+    const enabled = params?.enabled === true;
+    const rawInvite = typeof params?.invite === 'string' ? params.invite.trim() : '';
+    if (rawInvite) {
+      const parsed = readInvite(rawInvite);
+      configuredRoomInvite = parsed;
+      configuredRoomLanguages = [parsed.language];
+      targetLanguage = parsed.language;
+    } else if (enabled && !configuredRoomInvite) {
+      throw new Error('Paste a valid room invite link.');
+    }
+    if (enabled) {
+      await stopPipeline();
+      engineMode = 'room';
+      useServer = false;
+      saveSettings();
+      broadcastState();
+    } else if (engineMode === 'room') {
+      engineMode = serverCredentials && useServer ? 'server' : 'local';
+      broadcastState();
+    }
+    return getRoomInviteSummary();
+  });
   ipcMain.handle('rooms:getState', () => rooms.snapshot());
-  ipcMain.handle('rooms:create', async (_e, languages: unknown) => {
-    requirePersonalStopped();
+  ipcMain.handle('rooms:create', async (_e, language: unknown) => {
+    if (isRunning || startingPersonal) throw new Error('Stop translation before creating a room.');
     if (!serverCredentials) throw new Error('Configure translation server access first.');
-    if (!Array.isArray(languages) || !languages.length || languages.length > SUPPORTED_LANGUAGES.length || !languages.every(isSupportedLanguage)) {
-      throw new Error('Select at least one supported language.');
+    if (!isSupportedLanguage(language)) {
+      throw new Error('Select a supported language.');
     }
-    await rooms.create(serverCredentials, languages, () => !isRunning && !startingPersonal);
+    await rooms.create(serverCredentials, [language], () => !isRunning && !startingPersonal);
+    targetLanguage = language;
+    useServer = true;
+    engineMode = 'server';
+    saveSettings();
+    broadcastState();
+    return rooms.snapshot();
   });
-  ipcMain.handle('rooms:join', (_e, invite: string) => {
-    requirePersonalStopped();
-    if (typeof invite !== 'string') throw new Error('Invalid room invitation.');
-    rooms.join(readInvite(invite));
+  ipcMain.handle('rooms:copyLink', () => {
+    clipboard.writeText(rooms.link());
   });
-  ipcMain.handle('rooms:select', (_e, language: SupportedLanguage) => {
-    requirePersonalStopped();
-    rooms.select(language);
-  });
-  ipcMain.handle('rooms:leave', () => rooms.leave());
-  ipcMain.handle('rooms:copy', (_e, role: 'listen' | 'publish') => clipboard.writeText(rooms.link(role)));
-  ipcMain.handle('rooms:volunteer', async (_e, params: { pid: number; speaking: Speaking; consent: boolean }) => {
-    requirePersonalStopped();
-    if (params?.consent !== true || !Number.isSafeInteger(params.pid) || params.pid < 1 ||
-        (params.speaking !== 'listen-only' && params.speaking !== 'target-language')) {
-      throw new Error('Choose the call app and confirm consent.');
+  ipcMain.handle('rooms:end', async () => {
+    if (activeRunMode === 'room-host' && isRunning) {
+      await stopPipeline(true);
     }
-    await rooms.optIn(params.pid, params.speaking);
-  });
-  ipcMain.handle('rooms:withdraw', () => rooms.withdraw());
-  ipcMain.handle('rooms:command', async (_e, action: 'end' | 'handoff') => {
-    if (action === 'end' || action === 'handoff') await rooms.command(action);
+    await rooms.endOwnedRoom();
+    broadcastState();
   });
   ipcMain.handle('translator:getState', () => getStateSnapshot());
 
@@ -2187,6 +2525,24 @@ function registerIpcHandlers(): void {
     const prevLang = targetLanguage;
     const seq = ++langSwitchSeq;
     const startSession = sessionSeq;
+    if (engineMode === 'server' && rooms.hasOwnedRoom()) {
+      const ownedLang = rooms.snapshot().ownedLanguage;
+      if (ownedLang && ownedLang !== normalized) {
+        return targetLanguage;
+      }
+    }
+    if (engineMode === 'room' && configuredRoomInvite) {
+      if (configuredRoomLanguages.length > 0 && !configuredRoomLanguages.includes(normalized)) {
+        return targetLanguage;
+      }
+      targetLanguage = normalized;
+      configuredRoomInvite = { ...configuredRoomInvite, language: normalized };
+      if (isRunning && activeRunMode === 'room' && !isPaused) {
+        rooms.select(normalized);
+      }
+      broadcastState();
+      return targetLanguage;
+    }
     targetLanguage = normalized;
     saveSettings();
     broadcastState();
@@ -2343,7 +2699,7 @@ function registerIpcHandlers(): void {
         } catch (err) {
           emitToast('error', `Failed to apply settings: ${err instanceof Error ? err.message : String(err)}`);
         }
-      } else if (!isRunning && keyChanged && selectedPid !== null && selectedAppName !== null && hasValidSonioxKey()) {
+      } else if (!isRunning && engineMode === 'local' && keyChanged && selectedPid !== null && selectedAppName !== null && hasValidSonioxKey()) {
         void prewarmForApp({ pid: selectedPid, appName: selectedAppName });
       }
 
@@ -2424,6 +2780,10 @@ function registerShortcuts(): void {
           available.find((a) => a.pid === selectedPid) ??
           findRememberedApp(available, capturePreferences.lastApp);
         if (!source) {
+          if (engineMode === 'room' && viewMode === 'audio') {
+            await startPipeline({ pid: 0, appName: 'Shared audio', targetLanguage });
+            return;
+          }
           emitToast('warn', 'Open your audio source or choose another app.');
           return;
         }

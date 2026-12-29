@@ -43,7 +43,7 @@ class TestTap extends EventEmitter implements ProcessAudioTap {
   frame() { this.emit('pcm', Buffer.alloc(642, 16)); }
 }
 
-it('keeps rooms isolated, uploads only after election, and promotes an opted-in desktop', async () => {
+it('creates a single-host room silently, streams audio on Start, isolates rooms, and rejects publisher invites', async () => {
   const providers: Array<{ send: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn> }> = [];
   const server = await host((_language, audio, status) => {
     const send = vi.fn(() => audio({ pcm24k: Buffer.alloc(4), phraseStart: true, text: 'live' }));
@@ -66,49 +66,47 @@ it('keeps rooms isolated, uploads only after election, and promotes an opted-in 
   };
   try {
     const owner = makeDesktop();
-    const backup = makeDesktop();
     const listener = makeDesktop();
     const other = makeDesktop();
     const rejected = makeDesktop();
     await expect(other.desktop.create({ origin: server.origin, token: 'invalid' }, ['vi'], () => true))
       .rejects.toThrow('Access denied');
-    await owner.desktop.create({ origin: server.origin, token }, ['vi', 'zh'], () => true);
-    const invite = readInvite(owner.desktop.link('listen'));
+
+    // Creating a room does NOT start audio capture or provider sessions yet
+    await owner.desktop.create({ origin: server.origin, token }, ['vi'], () => true);
+    expect(owner.desktop.snapshot()).toMatchObject({ hasOwnedRoom: true, hosting: false, ownedLanguage: 'vi', state: 'disconnected' });
+    expect(owner.tap.startCapture).not.toHaveBeenCalled();
+    expect(providers).toHaveLength(0);
+
+    const inviteUrl = owner.desktop.link();
+    expect(inviteUrl).toContain('role=listen');
+    expect(() => readInvite(inviteUrl.replace('role=listen', 'role=publish'))).toThrow('Invalid room invitation');
+
+    const invite = readInvite(inviteUrl);
     listener.desktop.join(invite);
-    await vi.waitFor(() => expect(listener.desktop.snapshot()).toMatchObject({ state: 'waiting', languages: ['vi', 'zh'] }));
-    expect(listener.desktop.snapshot().canPublish).toBe(false);
-    await expect(listener.desktop.optIn(listener.pid, 'listen-only')).rejects.toThrow('publisher invitation');
-    expect(listener.tap.startCapture).not.toHaveBeenCalled();
-    listener.desktop.select('zh');
-    await vi.waitFor(() => expect(listener.desktop.snapshot()).toMatchObject({ state: 'waiting', language: 'zh' }));
-    listener.desktop.select('vi');
+    await vi.waitFor(() => expect(listener.desktop.snapshot()).toMatchObject({ state: 'waiting', languages: ['vi'] }));
+
     await other.desktop.create({ origin: server.origin, token }, ['vi'], () => true);
-    rejected.desktop.join({ ...readInvite(other.desktop.link('listen')), token: invite.token });
+    rejected.desktop.join({ ...readInvite(other.desktop.link()), token: invite.token });
     await vi.waitFor(() => expect(rejected.desktop.snapshot().state).toBe('ended'));
-    backup.desktop.join(readInvite(owner.desktop.link('publish')));
-    await vi.waitFor(() => expect(backup.desktop.snapshot().state).toBe('waiting'));
-    await owner.desktop.optIn(owner.pid, 'target-language');
-    await vi.waitFor(() => expect(owner.desktop.snapshot().publisher).toBe('active'));
-    await backup.desktop.optIn(backup.pid, 'listen-only');
-    await vi.waitFor(() => expect(backup.desktop.snapshot().publisher).toBe('backup'));
-    expect(backup.tap.startCapture).toHaveBeenCalledWith(backup.pid, { muted: false });
-    backup.tap.frame();
+
+    // Host begins sharing only when pressing Start (startHosting)
+    await owner.desktop.startHosting(owner.pid, 'vi');
+    await vi.waitFor(() => expect(owner.desktop.snapshot()).toMatchObject({ hosting: true, state: 'live' }));
+    expect(owner.tap.startCapture).toHaveBeenCalledWith(owner.pid, { muted: false });
+
     owner.tap.frame();
     await vi.waitFor(() => expect(listener.audio).toHaveBeenCalledWith(expect.objectContaining({ text: 'live' })));
+    await vi.waitFor(() => expect(owner.audio).toHaveBeenCalledWith(expect.objectContaining({ text: 'live' })));
     expect(providers).toHaveLength(1);
     expect(providers[0].send).toHaveBeenCalledTimes(1);
     expect(other.audio).not.toHaveBeenCalled();
-    owner.desktop.sourceChanged(owner.pid + 1);
-    expect(owner.tap.emergencyRestoreSync).toHaveBeenCalled();
-    await vi.waitFor(() => expect(backup.desktop.snapshot().publisher).toBe('active'));
-    expect(providers[0].stop).toHaveBeenCalledTimes(1);
-    backup.tap.frame();
-    await vi.waitFor(() => expect(listener.audio).toHaveBeenCalledTimes(2));
-    expect(listener.reset).toHaveBeenCalled();
-    await owner.desktop.command('end');
+
+    // Ending the room stops capture and notifies listeners
+    await owner.desktop.endOwnedRoom();
     await vi.waitFor(() => expect(listener.desktop.snapshot().state).toBe('ended'));
-    expect(backup.tap.emergencyRestoreSync).toHaveBeenCalled();
-    expect(providers[1].stop).toHaveBeenCalledTimes(1);
+    expect(owner.tap.emergencyRestoreSync).toHaveBeenCalled();
+    expect(providers[0].stop).toHaveBeenCalledTimes(1);
   } finally {
     for (const desktop of desktops) desktop.leave();
     await server.close();
@@ -336,4 +334,59 @@ it('supports reverse-proxy sub-path server URLs and room invitations', () => {
     token: 'tok_1234567890abcdefghij',
     role: 'listen',
   });
+});
+
+it('forwards latencyMs and relative same-language windows from rooms to desktop listeners for lip-sync', async () => {
+  const server = await host((_language, audio, status, _personal, roomHooks) => {
+    const send = vi.fn(() => {
+      const now = Date.now();
+      roomHooks?.sameLangWindow?.({ startWallMs: now - 900, endWallMs: now - 200 });
+      audio({ pcm24k: Buffer.alloc(4, 2), phraseStart: true, text: 'Xin chao', latencyMs: 1420 });
+    });
+    status('ready');
+    return { send, stop: vi.fn() };
+  });
+  const pid = process.ppid;
+  const tap = new TestTap();
+  const ownerAudio = vi.fn();
+  const listenerAudio = vi.fn();
+  const listenerSameLang = vi.fn();
+  const owner = new DesktopRooms(
+    vi.fn(),
+    vi.fn(),
+    ownerAudio,
+    async (): Promise<AppInfo[]> => [
+      { pid, name: 'Zoom', isProducingAudio: true, bundleId: 'us.zoom.xos', windowIds: [], audioChildPids: [] },
+    ],
+    () => tap,
+  );
+  const listener = new DesktopRooms(
+    vi.fn(),
+    vi.fn(),
+    listenerAudio,
+    async () => [],
+    () => new TestTap(),
+    listenerSameLang,
+  );
+  try {
+    await owner.create({ origin: server.origin, token }, ['vi'], () => true);
+    listener.join(readInvite(owner.link()));
+    await vi.waitFor(() => expect(listener.snapshot().state).toBe('waiting'));
+    await owner.startHosting(pid, 'vi');
+    await vi.waitFor(() => expect(owner.snapshot()).toMatchObject({ hosting: true, state: 'live' }));
+    tap.frame();
+    await vi.waitFor(() =>
+      expect(listenerAudio).toHaveBeenCalledWith(
+        expect.objectContaining({ text: 'Xin chao', latencyMs: 1420 })
+      )
+    );
+    await vi.waitFor(() => expect(listenerSameLang).toHaveBeenCalledTimes(1));
+    const win = listenerSameLang.mock.calls[0][0] as { startWallMs: number; endWallMs: number };
+    expect(win.endWallMs).toBeGreaterThan(win.startWallMs);
+    expect(Date.now() - win.startWallMs).toBeGreaterThanOrEqual(800);
+  } finally {
+    listener.leave();
+    owner.leave();
+    await server.close();
+  }
 });

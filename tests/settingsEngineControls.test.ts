@@ -38,21 +38,34 @@ describe('settings engine controls', () => {
     expect(saveLocalIdx).toBeGreaterThan(disableServerIdx);
   });
 
-  it('unifies Translation Server and Own API Keys in SettingsDialog and removes the duplicate form from RoomsDialog', () => {
-    const rooms = readFileSync(
-      resolve(__dirname, '../src/ui/components/RoomsDialog.tsx'),
+  it('unifies Shared Audio, Translation Server, and Own API Keys in SettingsDialog as the first tab and removes RoomsDialog and publisher links', () => {
+    const appSource = readFileSync(
+      resolve(__dirname, '../src/ui/App.tsx'),
       'utf8'
     );
     expect(settings).toContain('aria-label="Translation connection source"');
+    expect(settings).toContain('Shared Audio');
     expect(settings).toContain('Translation Server');
     expect(settings).toContain('Own API Keys');
+    expect(settings).toContain('id="settings-room-invite"');
     expect(settings).toContain('id="settings-server-origin"');
     expect(settings).toContain('id="settings-server-token"');
+    expect(settings).toContain('controller.setRoomInvite');
     expect(settings).toContain('controller.setTranslationServer');
-    expect(rooms).not.toContain('id="room-origin-input"');
-    expect(rooms).not.toContain('controller.setTranslationServer');
-    expect(rooms).toContain('onOpenServerSettings');
+    expect(settings).toContain('controller.createRoom');
+    expect(settings).toContain('controller.copyRoomLink');
+    expect(settings).toContain('controller.endRoom');
+    // Engine & Keys is the first tab in SettingsDialog
+    const engineTabIdx = settings.indexOf('<Tabs.Trigger value="engine"');
+    const controlsTabIdx = settings.indexOf('<Tabs.Trigger value="controls"');
+    expect(engineTabIdx).toBeGreaterThan(-1);
+    expect(controlsTabIdx).toBeGreaterThan(engineTabIdx);
+    // Single modal: RoomsDialog and publisher links removed
+    expect(appSource).not.toContain('RoomsDialog');
+    expect(settings).not.toContain('Publisher link');
+    expect(settings).not.toContain('Publisher invite');
     expect(settings).toContain('lastFocusedApiKeySeqRef');
     expect(settings).toContain('lastFocusedServerSeqRef');
+    expect(settings).toContain('lastFocusedRoomSeqRef');
   });
 });

@@ -39,11 +39,16 @@ export interface TranslationSession {
   resetSpeakerVoices?(): void;
 }
 
+export interface RoomTranslationHooks {
+  sameLangWindow?: (window: { startWallMs: number; endWallMs: number }) => void;
+}
+
 export type StartTranslation = (
   language: SupportedLanguage,
   audio: (event: SharedAudio) => void,
   status: (state: ProviderStatus) => void,
   personal?: PersonalTranslation,
+  roomHooks?: RoomTranslationHooks,
 ) => TranslationSession;
 
 export type SonioxTranslationOptions = Pick<SonioxPipelineOptions, 'wsFactory' | 'ttsClientFactory'>;
@@ -58,7 +63,7 @@ export function sonioxTranslation(
   const endpointConfig: SonioxEndpointConfig =
     typeof configOrKey === 'string' ? { apiKey: configOrKey } : configOrKey;
 
-  return (targetLanguage, audio, status, personal) => {
+  return (targetLanguage, audio, status, personal, roomHooks) => {
     let activeLanguage: SupportedLanguage = targetLanguage;
     const controls: TranslationControls = personal
       ? {
@@ -162,6 +167,10 @@ export function sonioxTranslation(
         });
         client.on('sameLangWindow', (win: SameLangWindowEvent & { startWallMs: number; endWallMs: number }) => {
           if (pipeline === client) personal.sameLangWindow(win);
+        });
+      } else if (roomHooks?.sameLangWindow) {
+        client.on('sameLangWindow', (win: SameLangWindowEvent & { startWallMs: number; endWallMs: number }) => {
+          if (pipeline === client) roomHooks.sameLangWindow?.(win);
         });
       }
       void client.start().catch(recover);

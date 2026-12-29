@@ -1,12 +1,11 @@
 import React, { useEffect, useState, useSyncExternalStore } from 'react';
-import { Button, Callout, Card, Flex, IconButton, Spinner, Text, Theme } from '@radix-ui/themes';
+import { Button, Callout, Flex, IconButton, Spinner, Text, Theme } from '@radix-ui/themes';
 import { AlertCircle, AlertTriangle, Info, Maximize2, Play, RefreshCw, X } from 'lucide-react';
 import type { MediaController } from './mediaController';
 import { TopBar } from './components/TopBar';
 import { Stage } from './components/Stage';
 import { StickyOverlay } from './components/StickyOverlay';
 import { SettingsDialog } from './components/SettingsDialog';
-import { RoomsDialog } from './components/RoomsDialog';
 import { ErrorBoundary } from './components/ErrorBoundary';
 
 interface AppProps {
@@ -18,10 +17,10 @@ export const App: React.FC<AppProps> = ({ controller }) => {
 
   const [pickerOpen, setPickerOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<'controls' | 'engine' | 'usage'>('controls');
-  const [roomsOpen, setRoomsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<'engine' | 'controls' | 'usage'>('engine');
   const [focusApiKeySeq, setFocusApiKeySeq] = useState(0);
   const [focusServerSeq, setFocusServerSeq] = useState(0);
+  const [focusRoomSeq, setFocusRoomSeq] = useState(0);
 
   const isSticky = snapshot.viewMode === 'sticky';
   const running = Boolean(snapshot.state?.running);
@@ -38,39 +37,29 @@ export const App: React.FC<AppProps> = ({ controller }) => {
     const prompt = snapshot.needsCredentialsPrompt;
     if (!prompt) return;
     setPickerOpen(false);
+    setSettingsTab('engine');
+    setSettingsOpen(true);
     if (prompt.target === 'settings') {
-      setRoomsOpen(false);
-      setSettingsTab('engine');
-      setSettingsOpen(true);
       setFocusApiKeySeq((n) => n + 1);
+    } else if (prompt.target === 'room') {
+      setFocusRoomSeq((n) => n + 1);
     } else {
-      setRoomsOpen(false);
-      setSettingsTab('engine');
-      setSettingsOpen(true);
       setFocusServerSeq((n) => n + 1);
     }
     controller.clearCredentialsPrompt();
   }, [snapshot.needsCredentialsPrompt, controller]);
 
-  const handleOpenSettings = (tab: 'controls' | 'engine' | 'usage' = 'controls') => {
+  const handleOpenSettings = (tab: 'engine' | 'controls' | 'usage' = 'engine') => {
     setPickerOpen(false);
-    setRoomsOpen(false);
     setSettingsTab(tab);
     setSettingsOpen(true);
   };
 
-  const handleOpenRooms = () => {
+  const handleOpenRoomSettings = () => {
     setPickerOpen(false);
-    setSettingsOpen(false);
-    setRoomsOpen(true);
-  };
-
-  const handleOpenServerSettings = () => {
-    setPickerOpen(false);
-    setRoomsOpen(false);
     setSettingsTab('engine');
     setSettingsOpen(true);
-    setFocusServerSeq((n) => n + 1);
+    setFocusRoomSeq((n) => n + 1);
   };
 
   const toastColor: 'teal' | 'amber' | 'red' =
@@ -98,7 +87,6 @@ export const App: React.FC<AppProps> = ({ controller }) => {
             pickerOpen={pickerOpen}
             onPickerOpenChange={setPickerOpen}
             onOpenSettings={handleOpenSettings}
-            onOpenRooms={handleOpenRooms}
           />
 
           {stickyPortalActive ? (
@@ -171,6 +159,7 @@ export const App: React.FC<AppProps> = ({ controller }) => {
               controller={controller}
               snapshot={snapshot}
               onOpenPicker={() => setPickerOpen(true)}
+              onOpenEngineSettings={handleOpenRoomSettings}
             />
           )}
 
@@ -183,25 +172,8 @@ export const App: React.FC<AppProps> = ({ controller }) => {
             onTabChange={setSettingsTab}
             focusApiKeySeq={focusApiKeySeq}
             focusServerSeq={focusServerSeq}
+            focusRoomSeq={focusRoomSeq}
           />
-
-          <RoomsDialog
-            controller={controller}
-            snapshot={snapshot}
-            open={roomsOpen}
-            onOpenChange={setRoomsOpen}
-            onOpenServerSettings={handleOpenServerSettings}
-          />
-
-          {snapshot.roomCaption && !roomsOpen && (
-            <aside className="room-caption-float no-drag" aria-label="Shared translation caption">
-              <Card size="1" variant="surface">
-                <Text size="2" align="center" as="p">
-                  {snapshot.roomCaption}
-                </Text>
-              </Card>
-            </aside>
-          )}
 
           {snapshot.toast && (
             <div

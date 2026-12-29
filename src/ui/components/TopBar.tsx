@@ -16,6 +16,7 @@ import {
   AlertTriangle,
   Check,
   Clock,
+  Copy,
   Languages,
   Minus,
   Pause,
@@ -26,7 +27,6 @@ import {
   RotateCcw,
   SlidersHorizontal,
   Square,
-  Users,
 } from 'lucide-react';
 import { SUPPORTED_LANGUAGES, type SupportedLanguage } from '../../config/constants';
 import {
@@ -44,8 +44,7 @@ interface TopBarProps {
   snapshot: UISnapshot;
   pickerOpen: boolean;
   onPickerOpenChange: (open: boolean) => void;
-  onOpenSettings: (tab?: 'controls' | 'engine' | 'usage') => void;
-  onOpenRooms: () => void;
+  onOpenSettings: (tab?: 'engine' | 'controls' | 'usage') => void;
 }
 
 const LANGUAGES: SupportedLanguage[] = SUPPORTED_LANGUAGES.map((l) => l.code);
@@ -56,7 +55,6 @@ export const TopBar: React.FC<TopBarProps> = ({
   pickerOpen,
   onPickerOpenChange,
   onOpenSettings,
-  onOpenRooms,
 }) => {
   const [langBusy, setLangBusy] = useState(false);
 
@@ -71,7 +69,16 @@ export const TopBar: React.FC<TopBarProps> = ({
   } = snapshot;
   const running = Boolean(state?.running);
   const paused = Boolean(state?.paused);
-  const inRoom = Boolean(roomState?.language);
+  const isRoomMode = state?.engineMode === 'room';
+  const hasOwnedRoom = state?.engineMode === 'server' && Boolean(roomState?.hasOwnedRoom);
+  const availableLanguages =
+    hasOwnedRoom && roomState?.ownedLanguage
+      ? [roomState.ownedLanguage]
+      : isRoomMode && roomState?.languages && roomState.languages.length > 0
+        ? roomState.languages
+        : isRoomMode && state?.roomInviteSummary?.languages && state.roomInviteSummary.languages.length > 0
+          ? state.roomInviteSummary.languages
+          : LANGUAGES;
   const isSticky = viewMode === 'sticky';
   const showStickyButton = state?.platform === 'darwin';
   const stickySupported = controller.appSupportsSticky(snapshot.selectedApp);
@@ -274,7 +281,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               </Flex>
             </Select.Trigger>
             <Select.Content position="popper" sideOffset={6}>
-              {LANGUAGES.map((code) => (
+              {availableLanguages.map((code) => (
                 <Select.Item key={code} value={code}>
                   {LANG_DISPLAY_NAMES[code]}
                 </Select.Item>
@@ -369,31 +376,27 @@ export const TopBar: React.FC<TopBarProps> = ({
           </Tooltip>
         )}
 
-        <Tooltip
-          content={
-            inRoom && roomState?.language
-              ? `Room · ${LANG_DISPLAY_NAMES[roomState.language]}`
-              : 'Rooms'
-          }
-        >
-          <IconButton
-            size="2"
-            variant={inRoom ? 'soft' : 'ghost'}
-            color={inRoom ? 'teal' : 'gray'}
-            className="no-drag"
-            aria-label="Rooms"
-            onClick={onOpenRooms}
-            style={{ position: 'relative', cursor: 'pointer' }}
-          >
-            <Users size={16} strokeWidth={1.75} aria-hidden="true" />
-            {inRoom && (
-              <span
-                className="live-dot"
-                style={{ position: 'absolute', top: 4, right: 4, width: 6, height: 6 }}
-              />
-            )}
-          </IconButton>
-        </Tooltip>
+        {hasOwnedRoom && (
+          <Tooltip content="Copy room invite link">
+            <Button
+              size="2"
+              variant="soft"
+              color="teal"
+              className="no-drag"
+              onClick={() => void controller.copyRoomLink()}
+              style={{ position: 'relative', cursor: 'pointer' }}
+            >
+              <Copy size={13} strokeWidth={1.85} aria-hidden="true" />
+              <span>Copy link</span>
+              {running && (
+                <span
+                  className="live-dot"
+                  style={{ width: 6, height: 6 }}
+                />
+              )}
+            </Button>
+          </Tooltip>
+        )}
 
         <Tooltip content="Settings">
           <IconButton
@@ -402,7 +405,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             color="gray"
             className="no-drag"
             aria-label="Settings"
-            onClick={() => onOpenSettings('controls')}
+            onClick={() => onOpenSettings('engine')}
             style={{ cursor: 'pointer' }}
           >
             <SlidersHorizontal size={16} strokeWidth={1.75} aria-hidden="true" />

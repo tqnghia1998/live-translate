@@ -15,6 +15,7 @@
     "share:desktop": "node dist/share/publish.js",
     "test": "vitest run",
     "test:e2e": "node scripts/e2e-youtube.mjs",
+    "test:e2e:room": "node scripts/e2e-room.mjs",
     "test:e2e:multispeaker": "node scripts/e2e-youtube.mjs --url https://www.youtube.com/watch?v=On_OX2oZgZE --start 106 --duration 55 --provider soniox --min-speakers 3 --require-both-genders --verbose",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.renderer.json --noEmit"
   },

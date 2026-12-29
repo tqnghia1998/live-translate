@@ -106,14 +106,33 @@ export function createShareServer(options: ShareOptions) {
       if (state !== 'live') return;
       const isCurrent = () => election.snapshot().generation === generation;
       try {
-        session = options.startTranslation(language, ({ pcm24k, phraseStart, text }) => {
+        session = options.startTranslation(language, ({ pcm24k, phraseStart, text, latencyMs }) => {
           if (isCurrent() && provider === 'ready') {
-            broadcast({ type: 'audio', generation, pcm: pcm24k.toString('base64'), phraseStart, text });
+            broadcast({
+              type: 'audio',
+              generation,
+              pcm: pcm24k.toString('base64'),
+              phraseStart,
+              text,
+              ...(typeof latencyMs === 'number' && Number.isFinite(latencyMs)
+                ? { latencyMs: Math.round(latencyMs) }
+                : {}),
+            });
           }
         }, (status) => {
           if (!isCurrent()) return;
           provider = status;
           broadcast({ type: 'provider', status });
+        }, undefined, {
+          sameLangWindow: ({ startWallMs, endWallMs }) => {
+            if (!isCurrent() || provider !== 'ready') return;
+            const now = Date.now();
+            const ageStartMs = Math.max(0, Math.round(now - startWallMs));
+            const ageEndMs = Math.max(0, Math.round(now - endWallMs));
+            if (ageStartMs >= ageEndMs) {
+              broadcast({ type: 'same-language', generation, ageStartMs, ageEndMs });
+            }
+          },
         });
       } catch {
         provider = 'unavailable';

@@ -14,8 +14,8 @@ import type {
 } from './config/capturePreferences';
 import type { HandshakeTelemetry, SingleDirection } from './soniox/types';
 import type { UsageSnapshot } from './soniox/usageTracker';
-import type { RoomAudio, RoomSnapshot } from './share/desktopRooms';
-import type { ServerCredentials, Speaking } from './share/protocol';
+import type { RoomSnapshot } from './share/desktopRooms';
+import type { ServerCredentials } from './share/protocol';
 import type { AppWindowInfo } from './video/windowCapture';
 import type { BrowserTabInfo, BrowserTabState, YoutubeTabState, YoutubeVideoStatus } from './video/youtubeCapture';
 export type { AppWindowInfo, BrowserTabInfo, BrowserTabState, SupportedBrowserBundleId, YoutubeTabState, ZoomPreset };
@@ -26,6 +26,13 @@ export interface ZoomWindowsSnapshot {
 }
 
 export type ViewMode = 'cinema' | 'sticky' | 'audio';
+export type EngineMode = 'room' | 'server' | 'local';
+
+export interface RoomInviteSummary {
+  origin: string;
+  language: SupportedLanguage;
+  languages: SupportedLanguage[];
+}
 
 export interface OverlayLayoutPayload {
   visible: boolean;
@@ -54,6 +61,9 @@ export interface TranslatorStateSnapshot {
   hasApiKey: boolean;
   serverOrigin: string;
   useServer: boolean;
+  engineMode: EngineMode;
+  roomInviteConfigured: boolean;
+  roomInviteSummary: RoomInviteSummary | null;
   capturePreferences: CapturePreferences;
   playback: PlaybackSettings;
   connectionState: string;
@@ -138,19 +148,13 @@ export interface NativeContentRectPayload {
 
 export interface TranslatorAPI {
   setTranslationServer(params: ServerCredentials & { enabled: boolean }): Promise<void>;
+  setRoomInvite(params: { invite?: string; enabled: boolean }): Promise<RoomInviteSummary | null>;
   rooms: {
     getState(): Promise<RoomSnapshot>;
-    create(languages: SupportedLanguage[]): Promise<void>;
-    join(invite: string): Promise<void>;
-    select(language: SupportedLanguage): Promise<void>;
-    leave(): Promise<void>;
-    copy(role: 'listen' | 'publish'): Promise<void>;
-    volunteer(params: { pid: number; speaking: Speaking; consent: boolean }): Promise<void>;
-    withdraw(): Promise<void>;
-    command(action: 'handoff' | 'end'): Promise<void>;
+    create(language: SupportedLanguage): Promise<RoomSnapshot>;
+    copyLink(): Promise<void>;
+    end(): Promise<void>;
     onState(cb: (state: RoomSnapshot) => void): () => void;
-    onAudio(cb: (event: RoomAudio) => void): () => void;
-    onReset(cb: () => void): () => void;
   };
   getState(): Promise<TranslatorStateSnapshot>;
   listApps(): Promise<{ apps: AppInfo[]; remembered: AppInfo | null }>;
@@ -242,19 +246,13 @@ function subscribe<T>(channel: string, cb: (data: T) => void): () => void {
 
 const api: TranslatorAPI = {
   setTranslationServer: (params) => ipcRenderer.invoke('config:setTranslationServer', params),
+  setRoomInvite: (params) => ipcRenderer.invoke('config:setRoomInvite', params),
   rooms: {
     getState: () => ipcRenderer.invoke('rooms:getState'),
-    create: (languages) => ipcRenderer.invoke('rooms:create', languages),
-    join: (invite) => ipcRenderer.invoke('rooms:join', invite),
-    select: (language) => ipcRenderer.invoke('rooms:select', language),
-    leave: () => ipcRenderer.invoke('rooms:leave'),
-    copy: (role) => ipcRenderer.invoke('rooms:copy', role),
-    volunteer: (params) => ipcRenderer.invoke('rooms:volunteer', params),
-    withdraw: () => ipcRenderer.invoke('rooms:withdraw'),
-    command: (action) => ipcRenderer.invoke('rooms:command', action),
+    create: (language) => ipcRenderer.invoke('rooms:create', language),
+    copyLink: () => ipcRenderer.invoke('rooms:copyLink'),
+    end: () => ipcRenderer.invoke('rooms:end'),
     onState: (cb) => subscribe('rooms:state', cb),
-    onAudio: (cb) => subscribe('rooms:audio', cb),
-    onReset: (cb) => subscribe('rooms:reset', cb),
   },
   getState: () => ipcRenderer.invoke('translator:getState'),
   listApps: () => ipcRenderer.invoke('apps:list'),

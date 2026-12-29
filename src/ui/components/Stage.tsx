@@ -13,6 +13,7 @@ import {
 } from '@radix-ui/themes';
 import {
   AppWindow,
+  Copy,
   Headphones,
   Monitor,
   Pause,
@@ -20,6 +21,7 @@ import {
   Play,
   RefreshCw,
   Square,
+  Users,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -30,6 +32,7 @@ interface StageProps {
   controller: MediaController;
   snapshot: UISnapshot;
   onOpenPicker: () => void;
+  onOpenEngineSettings?: () => void;
 }
 
 interface PausedNoticeProps {
@@ -81,7 +84,12 @@ const PausedNotice: React.FC<PausedNoticeProps> = ({ busy, resuming, onResume, o
   </Flex>
 );
 
-export const Stage: React.FC<StageProps> = ({ controller, snapshot, onOpenPicker }) => {
+export const Stage: React.FC<StageProps> = ({
+  controller,
+  snapshot,
+  onOpenPicker,
+  onOpenEngineSettings,
+}) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
@@ -110,12 +118,20 @@ export const Stage: React.FC<StageProps> = ({ controller, snapshot, onOpenPicker
 
   const running = Boolean(state?.running);
   const paused = Boolean(state?.paused);
+  const isRoomMode = state?.engineMode === 'room';
+  const roomReady = isRoomMode && Boolean(state?.roomInviteConfigured);
+  const hasOwnedRoom = state?.engineMode === 'server' && Boolean(snapshot.roomState?.hasOwnedRoom);
   const targetLangName = LANG_DISPLAY_NAMES[state?.targetLanguage ?? 'en'];
   const bgmOn = Boolean(state?.playback.removeVoiceOnly);
   const busy = startStopPending !== null || pausePending !== null;
+  const canStartAudioOnly = Boolean(selectedApp) || roomReady;
 
   const handleHeroPrimary = async () => {
-    if (!selectedApp) {
+    if (isRoomMode && !roomReady) {
+      onOpenEngineSettings?.();
+      return;
+    }
+    if (!selectedApp && (cinemaOpen || !roomReady)) {
       onOpenPicker();
       return;
     }
@@ -134,19 +150,27 @@ export const Stage: React.FC<StageProps> = ({ controller, snapshot, onOpenPicker
             <Flex align="center" gap="2">
               {selectedApp?.iconDataUrl ? (
                 <img src={selectedApp.iconDataUrl} alt="" className="app-icon-sm" />
+              ) : isRoomMode ? (
+                <Users size={18} strokeWidth={1.75} color="var(--teal-10)" aria-hidden="true" />
               ) : (
                 <Headphones size={18} strokeWidth={1.75} color="var(--teal-10)" aria-hidden="true" />
               )}
               <Heading size="4" weight="medium">
-                {selectedApp
-                  ? selectedApp.name
-                  : rememberedApp
-                    ? `Waiting for ${rememberedApp.name}`
-                    : 'Choose an app'}
+                {isRoomMode
+                  ? selectedApp
+                    ? `${selectedApp.name} · Shared Audio`
+                    : 'Shared Audio'
+                  : selectedApp
+                    ? selectedApp.name
+                    : rememberedApp
+                      ? `Waiting for ${rememberedApp.name}`
+                      : 'Choose an app'}
               </Heading>
             </Flex>
             <Text size="2" color="gray">
-              Audio only · {targetLangName}
+              {isRoomMode && !roomReady
+                ? 'Paste a room invite link to connect'
+                : `Audio only · ${targetLangName}`}
             </Text>
             <Button
               size="2"
@@ -158,7 +182,9 @@ export const Stage: React.FC<StageProps> = ({ controller, snapshot, onOpenPicker
             >
               {startStopPending ? (
                 <Spinner size="1" />
-              ) : selectedApp ? (
+              ) : isRoomMode && !roomReady ? (
+                <Users size={14} strokeWidth={1.8} aria-hidden="true" />
+              ) : canStartAudioOnly ? (
                 <Play size={13} strokeWidth={2.2} fill="currentColor" aria-hidden="true" />
               ) : (
                 <AppWindow size={14} strokeWidth={1.8} aria-hidden="true" />
@@ -166,9 +192,11 @@ export const Stage: React.FC<StageProps> = ({ controller, snapshot, onOpenPicker
               <span>
                 {startStopPending === 'starting'
                   ? 'Starting…'
-                  : selectedApp
-                    ? 'Start'
-                    : 'Choose Source'}
+                  : isRoomMode && !roomReady
+                    ? 'Paste Invite Link'
+                    : canStartAudioOnly
+                      ? 'Start'
+                      : 'Choose Source'}
               </span>
             </Button>
           </Flex>
@@ -271,16 +299,24 @@ export const Stage: React.FC<StageProps> = ({ controller, snapshot, onOpenPicker
               <Heading size="5" weight="medium" trim="both">
                 {selectedApp
                   ? selectedApp.name
-                  : rememberedApp
-                    ? `Waiting for ${rememberedApp.name}`
-                    : 'Translate live'}
+                  : isRoomMode
+                    ? 'Shared Audio'
+                    : rememberedApp
+                      ? `Waiting for ${rememberedApp.name}`
+                      : 'Translate live'}
               </Heading>
               <Text size="2" color="gray" style={{ maxWidth: 340, textWrap: 'balance' }}>
-                {selectedApp
-                  ? selectedSourceSubtitle
-                    ? `${selectedSourceSubtitle} · ${targetLangName}`
-                    : targetLangName
-                  : stageMessage}
+                {isRoomMode && !roomReady
+                  ? 'Paste a room invite link, then click Start.'
+                  : selectedApp
+                    ? isRoomMode
+                      ? `Shared audio · ${targetLangName}`
+                      : selectedSourceSubtitle
+                        ? `${selectedSourceSubtitle} · ${targetLangName}`
+                        : targetLangName
+                    : isRoomMode
+                      ? 'Pick Zoom for lip-sync, or switch to Audio Only.'
+                      : stageMessage}
               </Text>
             </Flex>
 
@@ -294,6 +330,8 @@ export const Stage: React.FC<StageProps> = ({ controller, snapshot, onOpenPicker
             >
               {startStopPending ? (
                 <Spinner size="2" />
+              ) : isRoomMode && !roomReady ? (
+                <Users size={15} strokeWidth={1.8} aria-hidden="true" />
               ) : selectedApp ? (
                 <Play size={15} strokeWidth={2.2} fill="currentColor" aria-hidden="true" />
               ) : (
@@ -302,13 +340,41 @@ export const Stage: React.FC<StageProps> = ({ controller, snapshot, onOpenPicker
               <span>
                 {startStopPending === 'starting'
                   ? 'Starting…'
-                  : selectedApp
-                    ? 'Start'
-                    : 'Choose Source'}
+                  : isRoomMode && !roomReady
+                    ? 'Paste Invite Link'
+                    : selectedApp
+                      ? 'Start'
+                      : 'Choose Source'}
               </span>
             </Button>
 
             <Flex align="center" justify="center" gap="2" wrap="wrap">
+              {isRoomMode && (
+                <Button
+                  type="button"
+                  size="1"
+                  variant="soft"
+                  color="teal"
+                  onClick={() => onOpenEngineSettings?.()}
+                  style={{ cursor: 'pointer' }}
+                >
+                  <Users size={12} strokeWidth={1.8} aria-hidden="true" />
+                  <span>{roomReady ? 'Shared Audio · Ready' : 'Shared Audio'}</span>
+                </Button>
+              )}
+              {hasOwnedRoom && (
+                <Button
+                  type="button"
+                  size="1"
+                  variant="soft"
+                  color="teal"
+                  onClick={() => void controller.copyRoomLink()}
+                  style={{ cursor: 'pointer' }}
+                >
+                  <Copy size={12} strokeWidth={1.8} aria-hidden="true" />
+                  <span>Copy room link</span>
+                </Button>
+              )}
               {snapshot.viewMode === 'sticky' && (
                 <Badge size="1" variant="soft" color="teal">
                   <Flex align="center" gap="1">

@@ -13,6 +13,7 @@ import {
   IconButton,
   Kbd,
   SegmentedControl,
+  Select,
   Separator,
   Slider,
   Spinner,
@@ -23,10 +24,13 @@ import {
   TextField,
   Tooltip,
 } from '@radix-ui/themes';
-import { ChevronDown, ChevronRight, ExternalLink, Minus, Plus, RotateCcw, Server, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Copy, ExternalLink, Minus, Plus, RotateCcw, Server, Users, X } from 'lucide-react';
 import {
   formatTranslationTermsText,
+  isSupportedLanguage,
   parseTranslationTermsText,
+  SUPPORTED_LANGUAGES,
+  type SupportedLanguage,
 } from '../../config/constants';
 import {
   AUDIO_SYNC_OFFSET_MAX_MS,
@@ -34,7 +38,9 @@ import {
   AUDIO_SYNC_OFFSET_STEP_MS,
   formatAudioSyncOffset,
 } from '../lipSyncMath';
+import type { EngineMode } from '../../preload';
 import type { MediaController, UISnapshot } from '../mediaController';
+import { LANG_DISPLAY_NAMES } from '../mediaController';
 
 interface SettingsDialogProps {
   controller: MediaController;
@@ -45,7 +51,42 @@ interface SettingsDialogProps {
   onTabChange: (tab: 'controls' | 'engine' | 'usage') => void;
   focusApiKeySeq: number;
   focusServerSeq?: number;
+  focusRoomSeq?: number;
 }
+
+function previewRoomInvite(input: string): {
+  host: string;
+  language: SupportedLanguage;
+} | null {
+  const trimmed = input.trim();
+  if (!trimmed || trimmed.length > 2048) return null;
+  try {
+    const url = new URL(trimmed);
+    const isLoopbackHttp =
+      url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+    if (url.username || url.password || url.search || (url.protocol !== 'https:' && !isLoopbackHttp)) {
+      return null;
+    }
+    const parts = new URLSearchParams(url.hash.slice(1));
+    const room = parts.get('room') ?? '';
+    const language = parts.get('language');
+    const token = parts.get('token') ?? '';
+    const role = parts.get('role') ?? 'listen';
+    if (
+      !/^[\w-]{16,64}$/.test(room) ||
+      !/^[\w-]{22,128}$/.test(token) ||
+      !isSupportedLanguage(language) ||
+      role !== 'listen'
+    ) {
+      return null;
+    }
+    return { host: url.host, language };
+  } catch {
+    return null;
+  }
+}
+
+const ALL_LANGUAGES: SupportedLanguage[] = SUPPORTED_LANGUAGES.map((l) => l.code);
 
 function formatUsd(usd: number): string {
   if (!Number.isFinite(usd) || usd <= 0) return '$0.000';
@@ -71,10 +112,14 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   onTabChange,
   focusApiKeySeq,
   focusServerSeq = 0,
+  focusRoomSeq = 0,
 }) => {
-  const { state, usage, viewMode, captionsEnabled, preferredBgmVolumePct, audioSyncOffsetMs } = snapshot;
+  const { state, usage, roomState, viewMode, captionsEnabled, preferredBgmVolumePct, audioSyncOffsetMs } = snapshot;
 
-  const [engineSource, setEngineSource] = useState<'local' | 'server'>('local');
+  const [engineSource, setEngineSource] = useState<EngineMode>('local');
+  const [roomInvite, setRoomInvite] = useState('');
+  const [shareRoomLang, setShareRoomLang] = useState<SupportedLanguage>('en');
+  const [roomActionBusy, setRoomActionBusy] = useState(false);
   const [serverOrigin, setServerOrigin] = useState('');
   const [serverToken, setServerToken] = useState('');
   const [serverError, setServerError] = useState('');
@@ -87,8 +132,10 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [resettingUsage, setResettingUsage] = useState(false);
   const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
   const serverOriginInputRef = useRef<HTMLInputElement | null>(null);
+  const roomInviteInputRef = useRef<HTMLInputElement | null>(null);
   const lastFocusedApiKeySeqRef = useRef(0);
   const lastFocusedServerSeqRef = useRef(0);
+  const lastFocusedRoomSeqRef = useRef(0);
   const hydratedRef = useRef(false);
 
   useEffect(() => {
@@ -96,12 +143,15 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       hydratedRef.current = false;
       setApiKey('');
       setServerToken('');
+      setRoomInvite('');
       setServerError('');
       return;
     }
     if (hydratedRef.current || !state) return;
     hydratedRef.current = true;
-    setEngineSource(state.useServer ? 'server' : 'local');
+    setEngineSource(state.engineMode ?? (state.useServer ? 'server' : 'local'));
+    setRoomInvite('');
+    setShareRoomLang(roomState?.ownedLanguage ?? state.targetLanguage ?? 'en');
     setServerOrigin(state.serverOrigin ?? '');
     setServerToken('');
     setServerError('');
@@ -132,6 +182,15 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   }, [open, activeTab, focusServerSeq]);
 
   useEffect(() => {
+    if (open && activeTab === 'engine' && focusRoomSeq > lastFocusedRoomSeqRef.current) {
+      lastFocusedRoomSeqRef.current = focusRoomSeq;
+      setEngineSource('room');
+      const id = window.setTimeout(() => roomInviteInputRef.current?.focus(), 60);
+      return () => window.clearTimeout(id);
+    }
+  }, [open, activeTab, focusRoomSeq]);
+
+  useEffect(() => {
     if (open && activeTab === 'usage') {
       void controller.refreshUsage();
     }
@@ -149,22 +208,45 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     e.preventDefault();
     if (saving) return;
     setServerError('');
-    const prevUseServer = Boolean(state?.useServer);
-    const wantsServer = engineSource === 'server';
-    const switchingSource = wantsServer !== prevUseServer;
+    const prevMode: EngineMode = state?.engineMode ?? (state?.useServer ? 'server' : 'local');
+    const prevUseServer = prevMode === 'server';
+    const switchingSource = engineSource !== prevMode;
 
     if (switchingSource && state?.running) {
       setServerError(
-        wantsServer
-          ? 'Stop translation before switching to Translation Server.'
-          : 'Stop translation before switching to Own API Keys.'
+        engineSource === 'room'
+          ? 'Stop translation before switching to Shared Audio.'
+          : engineSource === 'server'
+            ? 'Stop translation before switching to Translation Server.'
+            : 'Stop translation before switching to Own API Keys.'
       );
       return;
     }
 
     setSaving(true);
     try {
-      if (wantsServer) {
+      if (engineSource === 'room') {
+        const trimmedInvite = roomInvite.trim();
+        if (!trimmedInvite && !state?.roomInviteConfigured) {
+          setServerError('Paste a room invite link to join shared audio.');
+          roomInviteInputRef.current?.focus();
+          return;
+        }
+        if (trimmedInvite && !previewRoomInvite(trimmedInvite)) {
+          setServerError('Invalid room invite link.');
+          roomInviteInputRef.current?.focus();
+          return;
+        }
+        await controller.setRoomInvite({
+          invite: trimmedInvite || undefined,
+          enabled: true,
+        });
+        setRoomInvite('');
+        onOpenChange(false);
+        return;
+      }
+
+      if (engineSource === 'server') {
         const trimmedOrigin = serverOrigin.trim();
         const normalizedOrigin = trimmedOrigin.replace(/\/+$/, '');
         const savedOrigin = (state?.serverOrigin ?? '').replace(/\/+$/, '');
@@ -207,12 +289,14 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         return;
       }
 
-      if (prevUseServer) {
+      if (prevMode === 'server') {
         await controller.setTranslationServer({
           origin: state?.serverOrigin ?? '',
           token: '',
           enabled: false,
         });
+      } else if (prevMode === 'room') {
+        await controller.setRoomInvite({ enabled: false });
       }
 
       const ok = await controller.saveCredentials({
@@ -287,7 +371,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   return (
     <>
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog.Content maxWidth="460px" className="no-drag">
+      <Dialog.Content maxWidth="480px" className="no-drag">
         <Flex align="center" justify="between" mb="3">
           <Flex align="center" gap="2">
             <Dialog.Title mb="0" size="4">
@@ -314,21 +398,21 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 
         <Tabs.Root
           value={activeTab}
-          onValueChange={(val) => onTabChange(val as 'controls' | 'engine' | 'usage')}
+          onValueChange={(val) => onTabChange(val as 'engine' | 'controls' | 'usage')}
         >
           <Tabs.List mb="4">
-            <Tabs.Trigger value="controls" style={{ cursor: 'pointer' }}>
-              Audio &amp; View
-            </Tabs.Trigger>
             <Tabs.Trigger value="engine" style={{ cursor: 'pointer' }}>
               Engine &amp; Keys
+            </Tabs.Trigger>
+            <Tabs.Trigger value="controls" style={{ cursor: 'pointer' }}>
+              Audio &amp; View
             </Tabs.Trigger>
             <Tabs.Trigger value="usage" style={{ cursor: 'pointer' }}>
               Usage
             </Tabs.Trigger>
           </Tabs.List>
 
-          {/* Tab 1: Audio & View */}
+          {/* Tab 2: Audio & View */}
           <Tabs.Content value="controls">
             <Flex direction="column" gap="4">
               <Flex align="center" justify="between" gap="3">
@@ -520,7 +604,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           <Tabs.Content value="engine">
             <form onSubmit={(e) => void handleSaveEngine(e)}>
               <Flex direction="column" gap="3">
-                <Flex align="center" justify="between" gap="3">
+                <Flex direction="column" gap="2">
                   <Text size="2" weight="medium">
                     Connection
                   </Text>
@@ -530,9 +614,15 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     value={engineSource}
                     onValueChange={(val) => {
                       setServerError('');
-                      setEngineSource(val === 'server' ? 'server' : 'local');
+                      setEngineSource(
+                        val === 'room' ? 'room' : val === 'server' ? 'server' : 'local'
+                      );
                     }}
+                    style={{ width: '100%' }}
                   >
+                    <SegmentedControl.Item value="room" style={{ cursor: 'pointer' }}>
+                      Shared Audio
+                    </SegmentedControl.Item>
                     <SegmentedControl.Item value="server" style={{ cursor: 'pointer' }}>
                       Translation Server
                     </SegmentedControl.Item>
@@ -542,7 +632,87 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   </SegmentedControl.Root>
                 </Flex>
 
-                {engineSource === 'server' ? (
+                {engineSource === 'room' ? (() => {
+                  const draftPreview = roomInvite.trim() ? previewRoomInvite(roomInvite) : null;
+                  const savedSummary = state?.roomInviteSummary;
+                  const activePreview = draftPreview
+                    ? {
+                        language: draftPreview.language,
+                        host: draftPreview.host,
+                      }
+                    : savedSummary
+                      ? {
+                          language: savedSummary.language,
+                          host: (() => {
+                            try {
+                              return new URL(savedSummary.origin).host;
+                            } catch {
+                              return savedSummary.origin;
+                            }
+                          })(),
+                        }
+                      : null;
+                  return (
+                    <Card size="1" variant="surface">
+                      <Flex direction="column" gap="3">
+                        <Flex align="center" justify="between" gap="2">
+                          <Flex align="center" gap="2">
+                            <Users size={14} strokeWidth={1.75} aria-hidden="true" />
+                            <Text size="2" weight="medium">
+                              Join Shared Audio
+                            </Text>
+                          </Flex>
+                          {state?.roomInviteConfigured && (
+                            <Badge
+                              size="1"
+                              variant="soft"
+                              color={state.engineMode === 'room' ? 'teal' : 'gray'}
+                            >
+                              {state.engineMode === 'room' ? 'Active' : 'Saved'}
+                            </Badge>
+                          )}
+                        </Flex>
+
+                        <Flex direction="column" gap="1">
+                          <Text as="label" size="1" color="gray" htmlFor="settings-room-invite">
+                            Room invite link
+                          </Text>
+                          <TextField.Root
+                            ref={roomInviteInputRef}
+                            id="settings-room-invite"
+                            type="password"
+                            autoComplete="off"
+                            placeholder={
+                              state?.roomInviteConfigured
+                                ? 'Saved (paste to replace)'
+                                : 'Paste invite link'
+                            }
+                            value={roomInvite}
+                            onChange={(e) => {
+                              setServerError('');
+                              setRoomInvite(e.target.value);
+                            }}
+                          />
+                        </Flex>
+
+                        {activePreview && (
+                          <Flex align="center" gap="2" wrap="wrap">
+                            <Badge size="1" variant="soft" color="teal">
+                              {LANG_DISPLAY_NAMES[activePreview.language]}
+                            </Badge>
+                            <Text size="1" color="gray">
+                              {activePreview.host}
+                            </Text>
+                          </Flex>
+                        )}
+
+                        <Text size="1" color="gray">
+                          Voice stays silent until you click Start. Pick Zoom for lip-sync, or switch to Audio Only.
+                        </Text>
+                      </Flex>
+                    </Card>
+                  );
+                })() : engineSource === 'server' ? (
                   <Card size="1" variant="surface">
                     <Flex direction="column" gap="3">
                       <Flex align="center" justify="between" gap="2">
@@ -687,9 +857,118 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                 )}
 
                 {engineSource === 'server' && (
-                  <Card size="1" variant="surface">
-                    {renderVoiceSpeed(serverConnected ? 'Server Voice Speed' : 'Preferred Server Voice Speed')}
-                  </Card>
+                  <>
+                    <Card size="1" variant="surface">
+                      {renderVoiceSpeed(serverConnected ? 'Server Voice Speed' : 'Preferred Server Voice Speed')}
+                    </Card>
+
+                    {state?.serverOrigin && (
+                      <Card size="1" variant="surface">
+                        <Flex direction="column" gap="3">
+                          <Flex align="center" justify="between" gap="2">
+                            <Flex align="center" gap="2">
+                              <Users size={14} strokeWidth={1.75} aria-hidden="true" />
+                              <Text size="2" weight="medium">
+                                Share Room
+                              </Text>
+                            </Flex>
+                            {roomState?.hasOwnedRoom && (
+                              <Badge size="1" variant="soft" color={roomState.hosting ? 'teal' : 'amber'}>
+                                {roomState.hosting ? 'Live' : 'Ready'}
+                              </Badge>
+                            )}
+                          </Flex>
+
+                          {roomState?.hasOwnedRoom ? (
+                            <Flex direction="column" gap="2">
+                              <Flex align="center" justify="between" gap="2" wrap="wrap">
+                                <Badge size="1" variant="soft" color="teal">
+                                  {LANG_DISPLAY_NAMES[roomState.ownedLanguage ?? state.targetLanguage]}
+                                </Badge>
+                                <Flex align="center" gap="2">
+                                  <Button
+                                    type="button"
+                                    size="1"
+                                    variant="soft"
+                                    color="teal"
+                                    disabled={roomActionBusy}
+                                    onClick={() => void controller.copyRoomLink()}
+                                    style={{ cursor: 'pointer' }}
+                                  >
+                                    <Copy size={12} strokeWidth={1.85} aria-hidden="true" />
+                                    Copy invite link
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    size="1"
+                                    variant="soft"
+                                    color="red"
+                                    disabled={roomActionBusy}
+                                    onClick={() => {
+                                      if (roomActionBusy) return;
+                                      setRoomActionBusy(true);
+                                      setServerError('');
+                                      void controller.endRoom()
+                                        .catch((err) => setServerError(err instanceof Error ? err.message : String(err)))
+                                        .finally(() => setRoomActionBusy(false));
+                                    }}
+                                    style={{ cursor: 'pointer' }}
+                                  >
+                                    End room
+                                  </Button>
+                                </Flex>
+                              </Flex>
+                              <Text size="1" color="gray">
+                                Click Start in the top bar to share your selected app with listeners.
+                              </Text>
+                            </Flex>
+                          ) : (
+                            <Flex direction="column" gap="2">
+                              <Flex align="center" justify="between" gap="2">
+                                <Select.Root
+                                  size="1"
+                                  value={shareRoomLang}
+                                  onValueChange={(val) => setShareRoomLang(val as SupportedLanguage)}
+                                  disabled={roomActionBusy || Boolean(state.running)}
+                                >
+                                  <Select.Trigger variant="soft" color="gray" aria-label="Room language" style={{ cursor: 'pointer' }} />
+                                  <Select.Content position="popper">
+                                    {ALL_LANGUAGES.map((code) => (
+                                      <Select.Item key={code} value={code}>
+                                        {LANG_DISPLAY_NAMES[code]}
+                                      </Select.Item>
+                                    ))}
+                                  </Select.Content>
+                                </Select.Root>
+                                <Button
+                                  type="button"
+                                  size="1"
+                                  variant="soft"
+                                  color="teal"
+                                  disabled={roomActionBusy || Boolean(state.running)}
+                                  onClick={() => {
+                                    if (roomActionBusy) return;
+                                    setRoomActionBusy(true);
+                                    setServerError('');
+                                    void controller.createRoom(shareRoomLang)
+                                      .catch((err) => setServerError(err instanceof Error ? err.message : String(err)))
+                                      .finally(() => setRoomActionBusy(false));
+                                  }}
+                                  style={{ cursor: 'pointer' }}
+                                >
+                                  {roomActionBusy ? <Spinner size="1" /> : null}
+                                  <span>{roomActionBusy ? 'Creating…' : 'Create Room'}</span>
+                                </Button>
+                              </Flex>
+                              <Text size="1" color="gray">
+                                Share one translation stream with teammates via an invite link.
+                              </Text>
+                            </Flex>
+                          )}
+                        </Flex>
+                      </Card>
+                    )}
+                  </>
                 )}
 
                 {serverError && (
