@@ -632,14 +632,16 @@ let rotateArmed = false;
 let rotateTimer = null;
 let feedbackTimer = null;
 const copyTimers = new WeakMap();
+const schedule = typeof setTimeout === 'function' ? setTimeout : () => null;
+const cancelSchedule = typeof clearTimeout === 'function' ? clearTimeout : () => {};
 
 function setFeedback(text, isError = false) {
-  clearTimeout(feedbackTimer);
+  cancelSchedule(feedbackTimer);
   feedbackTimer = null;
   feedback.textContent = text;
   feedback.dataset.error = isError ? 'true' : 'false';
   if (text && !isError) {
-    feedbackTimer = setTimeout(() => {
+    feedbackTimer = schedule(() => {
       if (feedback.textContent === text) feedback.textContent = '';
     }, 3500);
   }
@@ -655,7 +657,7 @@ function setControlsReady(ready) {
 
 async function fetchJson(url, options) {
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
-  const timeout = controller ? setTimeout(() => controller.abort(), 12000) : null;
+  const timeout = controller ? schedule(() => controller.abort(), 12000) : null;
   try {
     const res = await fetch(
       url,
@@ -681,7 +683,7 @@ async function fetchJson(url, options) {
     }
     throw err;
   } finally {
-    if (timeout !== null) clearTimeout(timeout);
+    if (timeout !== null) cancelSchedule(timeout);
   }
 }
 
@@ -755,8 +757,8 @@ async function copyText(text, btn) {
     }
     const baseLabel = (btn.dataset && btn.dataset.label) || 'Copy';
     btn.textContent = 'Copied';
-    clearTimeout(copyTimers.get(btn));
-    copyTimers.set(btn, setTimeout(() => {
+    cancelSchedule(copyTimers.get(btn));
+    copyTimers.set(btn, schedule(() => {
       btn.textContent = baseLabel;
     }, 1400));
   } catch {
@@ -777,15 +779,15 @@ rotateTokenBtn.addEventListener('click', async () => {
   if (!rotateArmed) {
     rotateArmed = true;
     rotateTokenBtn.textContent = 'Confirm?';
-    clearTimeout(rotateTimer);
-    rotateTimer = setTimeout(() => {
+    cancelSchedule(rotateTimer);
+    rotateTimer = schedule(() => {
       rotateArmed = false;
       rotateTokenBtn.textContent = 'Rotate';
     }, 4000);
     return;
   }
   rotateArmed = false;
-  clearTimeout(rotateTimer);
+  cancelSchedule(rotateTimer);
   busy = true;
   rotateTokenBtn.textContent = 'Rotating…';
   setControlsReady(true);
