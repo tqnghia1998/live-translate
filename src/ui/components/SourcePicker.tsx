@@ -4,19 +4,24 @@ import {
   Box,
   Button,
   Flex,
+  IconButton,
   Popover,
   Separator,
+  Spinner,
   Text,
   TextField,
+  Tooltip,
 } from '@radix-ui/themes';
 import {
   AppWindow,
   Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   Globe,
   Monitor,
   MonitorPlay,
+  RefreshCw,
   Search,
   Volume2,
 } from 'lucide-react';
@@ -96,8 +101,9 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
   const [query, setQuery] = useState('');
   const [showAllApps, setShowAllApps] = useState(false);
   const [activeAppPid, setActiveAppPid] = useState<number | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
 
-  const { apps, selectedApp, rememberedApp, selectedSourceSubtitle } = snapshot;
+  const { apps, selectedApp, selectedSourceSubtitle } = snapshot;
 
   const baseApps = useMemo(() => {
     if (showAllApps) return apps;
@@ -156,7 +162,26 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
     void controller.selectApp(app, true);
   };
 
-  const primaryLabel = selectedApp?.name ?? rememberedApp?.name ?? 'Choose Source';
+  const handleRefreshApps = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await controller.refreshApps();
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const handleCopyExtensionsUrl = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      controller.showToast('info', `Copied ${url}`);
+    } catch {
+      controller.showToast('warn', `Open ${url}`);
+    }
+  };
+
+  const primaryLabel = selectedApp?.name ?? 'Choose Source';
 
   const renderSubmenu = (app: AppInfo) => {
     if (controller.isZoomApp(app)) {
@@ -208,11 +233,7 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
                 type="button"
                 className="source-row"
                 data-selected={isSharedSelected}
-                title={
-                  detectedShareWin?.title.trim()
-                    ? `Shared Screen — ${detectedShareWin.title.trim()}`
-                    : 'Automatically captures the active Zoom meeting or shared screen'
-                }
+                title={detectedShareWin?.title.trim() || undefined}
                 onClick={() => {
                   onOpenChange(false);
                   void controller.chooseZoomSource(app, 'shared-screen', null);
@@ -223,7 +244,7 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
                 {isSharedSelected ? (
                   <Check size={14} strokeWidth={2} aria-hidden="true" style={{ flexShrink: 0 }} />
                 ) : shareId !== null ? (
-                  <span className="live-dot" title="Shared screen detected" />
+                  <span className="live-dot" aria-label="Share active" />
                 ) : (
                   <Text size="1" color="gray" style={{ flexShrink: 0 }}>
                     Auto
@@ -266,7 +287,7 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
                         type="button"
                         className="source-row"
                         data-selected={isWinSelected}
-                        title={`${title} — ${win.width}×${win.height}`}
+                        title={title}
                         onClick={() => {
                           onOpenChange(false);
                           void controller.chooseZoomSource(app, 'shared-screen', win.windowId);
@@ -276,7 +297,7 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
                         {isWinSelected ? (
                           <Check size={14} strokeWidth={2} aria-hidden="true" style={{ flexShrink: 0 }} />
                         ) : win.windowId === shareId ? (
-                          <span className="live-dot" title="Detected shared screen" />
+                          <span className="live-dot" aria-label="Shared screen" />
                         ) : (
                           <Text size="1" color="gray" className="tabular-nums" style={{ flexShrink: 0 }}>
                             {win.width}×{win.height}
@@ -303,15 +324,15 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
             style={{ height: 38, flexShrink: 0, borderBottom: '1px solid var(--gray-a4)' }}
           >
             <Text size="1" weight="medium" color="gray">
-              Source Preview
+              Source
             </Text>
             {app.isProducingAudio ? (
               <Badge size="1" variant="soft" color="teal">
-                Playing audio
+                Audio
               </Badge>
             ) : (
               <Badge size="1" variant="soft" color="gray">
-                Whole window
+                Window
               </Badge>
             )}
           </Flex>
@@ -333,7 +354,7 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
                 {app.name}
               </Text>
               <Text size="1" color="gray">
-                Captures this app&apos;s audio and whole window.
+                Audio &amp; window
               </Text>
             </Flex>
             <Button
@@ -343,7 +364,7 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
               onClick={() => handlePickApp(app)}
               style={{ cursor: 'pointer' }}
             >
-              {selectedApp?.pid === app.pid ? 'Selected' : `Use ${app.name}`}
+              {selectedApp?.pid === app.pid ? 'Selected' : 'Select'}
             </Button>
           </Flex>
         </Flex>
@@ -397,16 +418,26 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
             </Box>
 
             {!bState.extensionConnected ? (
-              <Box px="2" py="3">
-                <Text size="1" color="gray" as="p">
-                  Load or reload the extension in {browserExtensionsUrl(bundle)}, or click Live
-                  Translator in {shortName}.
+              <Flex direction="column" align="start" gap="2" px="2" py="3">
+                <Text size="1" color="gray">
+                  Enable the Live Translator extension in {shortName}.
                 </Text>
-              </Box>
+                <Button
+                  type="button"
+                  size="1"
+                  variant="soft"
+                  color="gray"
+                  onClick={() => void handleCopyExtensionsUrl(browserExtensionsUrl(bundle))}
+                  style={{ cursor: 'pointer' }}
+                >
+                  <Copy size={12} strokeWidth={1.75} aria-hidden="true" />
+                  Copy {browserExtensionsUrl(bundle)}
+                </Button>
+              </Flex>
             ) : bState.tabs.length === 0 ? (
               <Box px="2" py="3">
                 <Text size="1" color="gray" as="p">
-                  No open {shortName} web tabs found.
+                  No open tabs.
                 </Text>
               </Box>
             ) : (
@@ -420,7 +451,7 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
                     type="button"
                     className="source-row"
                     data-selected={isTabSelected}
-                    title={tab.title ? `${tab.title}\n${tab.url}` : tab.url}
+                    title={title}
                     onClick={() => {
                       onOpenChange(false);
                       void controller.chooseBrowserSource(app, 'player', tab.id);
@@ -452,46 +483,51 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
 
   return (
     <Popover.Root open={open} onOpenChange={onOpenChange}>
-      <Popover.Trigger>
-        <Button
-          variant="ghost"
-          color="gray"
-          size="2"
-          className="no-drag"
-          style={{
-            margin: 0,
-            height: 32,
-            padding: '0 10px',
-            flex: '0 1 auto',
-            minWidth: 0,
-            maxWidth: hasAnySubmenu ? 580 : 280,
-            justifyContent: 'flex-start',
-            cursor: 'pointer',
-          }}
-          title={
-            selectedSourceSubtitle
-              ? `${primaryLabel} — ${selectedSourceSubtitle}`
-              : `${primaryLabel} (switches live while running)`
-          }
-        >
-          <Flex align="center" gap="2" minWidth="0">
-            {selectedApp?.iconDataUrl ? (
-              <img src={selectedApp.iconDataUrl} alt="" className="app-icon-sm" />
-            ) : (
-              <AppWindow size={15} strokeWidth={1.75} aria-hidden="true" style={{ flexShrink: 0 }} />
-            )}
-            <Text size="2" weight="medium" truncate>
-              {selectedSourceSubtitle || primaryLabel}
-            </Text>
-          </Flex>
-          <ChevronDown
-            size={14}
-            strokeWidth={1.75}
-            aria-hidden="true"
-            style={{ flexShrink: 0, opacity: 0.65 }}
-          />
-        </Button>
-      </Popover.Trigger>
+      <Tooltip
+        content={
+          selectedApp
+            ? selectedSourceSubtitle
+              ? `${selectedApp.name} · ${selectedSourceSubtitle}`
+              : selectedApp.name
+            : 'Choose source'
+        }
+      >
+        <Popover.Trigger>
+          <Button
+            variant="ghost"
+            color="gray"
+            size="2"
+            className="no-drag"
+            style={{
+              margin: 0,
+              height: 32,
+              padding: '0 10px',
+              flex: '0 1 auto',
+              minWidth: 0,
+              maxWidth: hasAnySubmenu ? 580 : 280,
+              justifyContent: 'flex-start',
+              cursor: 'pointer',
+            }}
+          >
+            <Flex align="center" gap="2" minWidth="0">
+              {selectedApp?.iconDataUrl ? (
+                <img src={selectedApp.iconDataUrl} alt="" className="app-icon-sm" />
+              ) : (
+                <AppWindow size={15} strokeWidth={1.75} aria-hidden="true" style={{ flexShrink: 0 }} />
+              )}
+              <Text size="2" weight="medium" truncate>
+                {selectedApp ? selectedSourceSubtitle || primaryLabel : 'Choose Source'}
+              </Text>
+            </Flex>
+            <ChevronDown
+              size={14}
+              strokeWidth={1.75}
+              aria-hidden="true"
+              style={{ flexShrink: 0, opacity: 0.65 }}
+            />
+          </Button>
+        </Popover.Trigger>
+      </Tooltip>
 
       <Popover.Content
         align="start"
@@ -522,11 +558,26 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
               style={{ height: 38, flexShrink: 0, borderBottom: '1px solid var(--gray-a4)' }}
             >
               <Text size="1" weight="medium" color="gray">
-                Applications
+                Apps
               </Text>
-              <Badge size="1" variant="soft" color="teal">
-                Live switch
-              </Badge>
+              <Tooltip content="Refresh apps">
+                <IconButton
+                  type="button"
+                  size="1"
+                  variant="ghost"
+                  color="gray"
+                  aria-label="Refresh apps"
+                  disabled={refreshing}
+                  onClick={() => void handleRefreshApps()}
+                  style={{ cursor: 'pointer' }}
+                >
+                  {refreshing ? (
+                    <Spinner size="1" />
+                  ) : (
+                    <RefreshCw size={12} strokeWidth={1.9} aria-hidden="true" />
+                  )}
+                </IconButton>
+              </Tooltip>
             </Flex>
 
             <div className="source-list-scroll">
@@ -559,8 +610,8 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
                   <Box px="2" py="4">
                     <Text size="2" color="gray" align="center" as="p">
                       {baseApps.length === 0
-                        ? 'No supported media apps running.'
-                        : 'No matching applications.'}
+                        ? 'No media apps running.'
+                        : 'No matches.'}
                     </Text>
                   </Box>
                 ) : (
@@ -593,7 +644,7 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
                           {app.windowTitle ? `${app.name} — ${app.windowTitle}` : app.name}
                         </span>
                         {app.isProducingAudio && (
-                          <span className="live-dot" title="Playing audio" />
+                          <span className="live-dot" aria-label="Playing audio" />
                         )}
                         {hasSub && (
                           <ChevronRight
@@ -619,7 +670,7 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
                       }}
                     >
                       <span className="source-row-label" style={{ opacity: 0.72 }}>
-                        {showAllApps ? 'Media apps only' : `Show all apps (${apps.length})`}
+                        {showAllApps ? 'Media only' : `Show all (${apps.length})`}
                       </span>
                     </button>
                   </Box>
@@ -642,7 +693,7 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
                   style={{ flex: '1 1 auto', minWidth: 260, height: 338 }}
                 >
                   <Text size="2" color="gray">
-                    Hover an app to inspect its source
+                    Select an app
                   </Text>
                 </Flex>
               )}

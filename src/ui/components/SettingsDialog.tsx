@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertDialog,
   Badge,
   Box,
   Button,
@@ -14,11 +15,13 @@ import {
   SegmentedControl,
   Separator,
   Slider,
+  Spinner,
   Switch,
   Tabs,
   Text,
   TextArea,
   TextField,
+  Tooltip,
 } from '@radix-ui/themes';
 import { ChevronDown, ChevronRight, ExternalLink, Minus, Plus, RotateCcw, Server, X } from 'lucide-react';
 import {
@@ -80,6 +83,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [translationTermsText, setTranslationTermsText] = useState('');
   const [showGlossary, setShowGlossary] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [confirmResetUsage, setConfirmResetUsage] = useState(false);
+  const [resettingUsage, setResettingUsage] = useState(false);
   const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
   const serverOriginInputRef = useRef<HTMLInputElement | null>(null);
   const lastFocusedApiKeySeqRef = useRef(0);
@@ -234,14 +239,11 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     onCheckedChange: (next: boolean) => void
   ) => (
     <Flex align="center" justify="between" gap="4">
-      <Flex direction="column" gap="1">
-        <Text size="2" weight="medium">
+      <Tooltip content={hint}>
+        <Text size="2" weight="medium" style={{ cursor: 'default' }}>
           {label}
         </Text>
-        <Text size="1" color="gray">
-          {hint}
-        </Text>
-      </Flex>
+      </Tooltip>
       <Switch checked={checked} onCheckedChange={onCheckedChange} style={{ cursor: 'pointer' }} />
     </Flex>
   );
@@ -271,7 +273,19 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     </Flex>
   );
 
+  const handleConfirmResetUsage = async () => {
+    if (resettingUsage) return;
+    setResettingUsage(true);
+    try {
+      await controller.resetUsage();
+    } finally {
+      setResettingUsage(false);
+      setConfirmResetUsage(false);
+    }
+  };
+
   return (
+    <>
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Content maxWidth="460px" className="no-drag">
         <Flex align="center" justify="between" mb="3">
@@ -317,100 +331,91 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           {/* Tab 1: Audio & View */}
           <Tabs.Content value="controls">
             <Flex direction="column" gap="4">
-              <Flex direction="column" gap="2">
-                <Flex align="center" justify="between" gap="3">
-                  <Text size="2" weight="medium">
+              <Flex align="center" justify="between" gap="3">
+                <Tooltip content="Mute app or keep background music">
+                  <Text size="2" weight="medium" style={{ cursor: 'default' }}>
                     Original Audio
                   </Text>
-                  <SegmentedControl.Root
-                    size="1"
-                    value={soundMode}
-                    onValueChange={(val) => {
-                      if (val === 'bgm' || val === 'mute') {
-                        void controller.setSoundMode(val);
-                      }
-                    }}
-                  >
-                    <SegmentedControl.Item value="mute" style={{ cursor: 'pointer' }}>
-                      Mute
-                    </SegmentedControl.Item>
-                    <SegmentedControl.Item value="bgm" style={{ cursor: 'pointer' }}>
-                      Keep BGM
-                    </SegmentedControl.Item>
-                  </SegmentedControl.Root>
-                </Flex>
-                <Text size="1" color="gray">
-                  {soundMode === 'bgm'
-                    ? 'AI removes original speech while preserving music and background sound.'
-                    : 'Mutes the captured app completely so only translated speech plays.'}
-                </Text>
+                </Tooltip>
+                <SegmentedControl.Root
+                  size="1"
+                  value={soundMode}
+                  onValueChange={(val) => {
+                    if (val === 'bgm' || val === 'mute') {
+                      void controller.setSoundMode(val);
+                    }
+                  }}
+                >
+                  <SegmentedControl.Item value="mute" style={{ cursor: 'pointer' }}>
+                    Mute
+                  </SegmentedControl.Item>
+                  <SegmentedControl.Item value="bgm" style={{ cursor: 'pointer' }}>
+                    Keep BGM
+                  </SegmentedControl.Item>
+                </SegmentedControl.Root>
               </Flex>
 
-              <Flex direction="column" gap="2" style={{ opacity: soundMode === 'bgm' ? 1 : 0.45 }}>
-                <Flex align="center" justify="between">
-                  <Text size="2" weight="medium">
-                    Background Volume
-                  </Text>
-                  <Text size="1" color="gray" className="tabular-nums">
-                    {preferredBgmVolumePct}%
-                  </Text>
+              {soundMode === 'bgm' && (
+                <Flex direction="column" gap="2">
+                  <Flex align="center" justify="between">
+                    <Text size="2" color="gray">
+                      BGM Volume
+                    </Text>
+                    <Text size="1" color="gray" className="tabular-nums">
+                      {preferredBgmVolumePct}%
+                    </Text>
+                  </Flex>
+                  <Slider
+                    size="1"
+                    min={10}
+                    max={100}
+                    step={1}
+                    value={[preferredBgmVolumePct]}
+                    onValueChange={([val]) => controller.setBgmVolumePct(val)}
+                  />
                 </Flex>
-                <Slider
-                  size="1"
-                  min={10}
-                  max={100}
-                  step={1}
-                  disabled={soundMode !== 'bgm'}
-                  value={[preferredBgmVolumePct]}
-                  onValueChange={([val]) => controller.setBgmVolumePct(val)}
-                />
-              </Flex>
+              )}
 
               <Separator size="4" />
 
-              <Flex direction="column" gap="2">
-                <Flex align="center" justify="between" gap="3">
-                  <Text size="2" weight="medium">
+              <Flex align="center" justify="between" gap="3">
+                <Tooltip content="Delayed video, floating overlay, or audio only">
+                  <Text size="2" weight="medium" style={{ cursor: 'default' }}>
                     Display Mode
                   </Text>
-                  <SegmentedControl.Root
-                    size="1"
-                    value={viewMode}
-                    onValueChange={(val) => {
-                      if (val === 'cinema' || val === 'sticky' || val === 'audio') {
-                        if (val === 'sticky') onOpenChange(false);
-                        void controller.setViewMode(val);
-                      }
-                    }}
-                  >
-                    <SegmentedControl.Item value="cinema" style={{ cursor: 'pointer' }}>
-                      Cinema
+                </Tooltip>
+                <SegmentedControl.Root
+                  size="1"
+                  value={viewMode}
+                  onValueChange={(val) => {
+                    if (val === 'cinema' || val === 'sticky' || val === 'audio') {
+                      if (val === 'sticky') onOpenChange(false);
+                      void controller.setViewMode(val);
+                    }
+                  }}
+                >
+                  <SegmentedControl.Item value="cinema" style={{ cursor: 'pointer' }}>
+                    Cinema
+                  </SegmentedControl.Item>
+                  {state?.platform === 'darwin' && (
+                    <SegmentedControl.Item value="sticky" style={{ cursor: 'pointer' }}>
+                      Stick
                     </SegmentedControl.Item>
-                    {state?.platform === 'darwin' && (
-                      <SegmentedControl.Item value="sticky" style={{ cursor: 'pointer' }}>
-                        Stick to Video
-                      </SegmentedControl.Item>
-                    )}
-                    <SegmentedControl.Item value="audio" style={{ cursor: 'pointer' }}>
-                      Audio Only
-                    </SegmentedControl.Item>
-                  </SegmentedControl.Root>
-                </Flex>
-                <Text size="1" color="gray">
-                  {viewMode === 'sticky'
-                    ? 'Pins a click-through video overlay onto Chrome/Edge players or Zoom windows with hover controls inside the video.'
-                    : viewMode === 'cinema'
-                      ? 'Shows lip-synced delayed video inside the Live Translator window.'
-                      : 'Compact audio and captions view without delayed video relay.'}
-                </Text>
+                  )}
+                  <SegmentedControl.Item value="audio" style={{ cursor: 'pointer' }}>
+                    Audio Only
+                  </SegmentedControl.Item>
+                </SegmentedControl.Root>
               </Flex>
 
-              <Flex direction="column" gap="2" style={{ opacity: viewMode === 'audio' ? 0.45 : 1 }}>
+              {viewMode !== 'audio' && (
                 <Flex align="center" justify="between" gap="3">
                   <Flex align="center" gap="2">
-                    <Text size="2" weight="medium">
-                      Audio Timing
-                    </Text>
+                    <Tooltip content="Nudge audio vs. video">
+                      <Text size="2" weight="medium" style={{ cursor: 'default' }}>
+                        Audio Timing
+                      </Text>
+                    </Tooltip>
                     <Badge
                       size="1"
                       variant="soft"
@@ -421,72 +426,73 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     </Badge>
                   </Flex>
                   <Flex align="center" gap="1">
+                    <Tooltip content="Audio late (−0.1s)">
+                      <Button
+                        type="button"
+                        size="1"
+                        variant="soft"
+                        color="gray"
+                        aria-label="Audio late (−0.1s)"
+                        disabled={audioSyncOffsetMs <= AUDIO_SYNC_OFFSET_MIN_MS}
+                        onClick={() => controller.adjustAudioSyncOffsetMs(-AUDIO_SYNC_OFFSET_STEP_MS)}
+                        style={{ cursor: 'pointer', minWidth: 28, padding: '0 6px' }}
+                      >
+                        <Minus size={13} strokeWidth={2} aria-hidden="true" />
+                      </Button>
+                    </Tooltip>
                     <Button
                       type="button"
                       size="1"
                       variant="soft"
                       color="gray"
-                      aria-label="Click if Audio comes late"
-                      title="Click if Audio comes late"
-                      disabled={viewMode === 'audio' || audioSyncOffsetMs <= AUDIO_SYNC_OFFSET_MIN_MS}
-                      onClick={() => controller.adjustAudioSyncOffsetMs(-AUDIO_SYNC_OFFSET_STEP_MS)}
-                      style={{ cursor: 'pointer', minWidth: 28, padding: '0 6px' }}
-                    >
-                      <Minus size={13} strokeWidth={2} aria-hidden="true" />
-                    </Button>
-                    <Button
-                      type="button"
-                      size="1"
-                      variant="soft"
-                      color="gray"
-                      disabled={viewMode === 'audio' || audioSyncOffsetMs === 0}
+                      disabled={audioSyncOffsetMs === 0}
                       onClick={() => controller.resetAudioSyncOffset()}
                       style={{ cursor: 'pointer' }}
                     >
                       Reset
                     </Button>
-                    <Button
-                      type="button"
-                      size="1"
-                      variant="soft"
-                      color="gray"
-                      aria-label="Click if Audio comes early"
-                      title="Click if Audio comes early"
-                      disabled={viewMode === 'audio' || audioSyncOffsetMs >= AUDIO_SYNC_OFFSET_MAX_MS}
-                      onClick={() => controller.adjustAudioSyncOffsetMs(AUDIO_SYNC_OFFSET_STEP_MS)}
-                      style={{ cursor: 'pointer', minWidth: 28, padding: '0 6px' }}
-                    >
-                      <Plus size={13} strokeWidth={2} aria-hidden="true" />
-                    </Button>
+                    <Tooltip content="Audio early (+0.1s)">
+                      <Button
+                        type="button"
+                        size="1"
+                        variant="soft"
+                        color="gray"
+                        aria-label="Audio early (+0.1s)"
+                        disabled={audioSyncOffsetMs >= AUDIO_SYNC_OFFSET_MAX_MS}
+                        onClick={() => controller.adjustAudioSyncOffsetMs(AUDIO_SYNC_OFFSET_STEP_MS)}
+                        style={{ cursor: 'pointer', minWidth: 28, padding: '0 6px' }}
+                      >
+                        <Plus size={13} strokeWidth={2} aria-hidden="true" />
+                      </Button>
+                    </Tooltip>
                   </Flex>
                 </Flex>
-                <Text size="1" color="gray">
-                  Original sound already out of sync with video? Use − if audio is late, + if audio is early.
-                </Text>
-              </Flex>
+              )}
+
+              <Separator size="4" />
 
               <Flex direction="column" gap="3">
                 {renderSwitchRow(
                   'Live Captions',
-                  'Display source and translated subtitles on stage',
+                  'Show subtitles on stage',
                   captionsEnabled,
                   (checked) => controller.setCaptionsEnabled(checked)
                 )}
                 {renderSwitchRow(
                   'Voice Output',
-                  'Speak translated audio aloud in real time',
+                  'Play translated speech',
                   state?.playback.playTranslatedVoice !== false,
                   (checked) => void controller.setPlayTranslatedVoice(checked)
                 )}
                 {renderSwitchRow(
                   'Multi-Speaker Voices',
-                  'Detect speakers and assign pitch-matched voices',
+                  'Match voice pitch per speaker',
                   state?.multiSpeakerVoices !== false,
                   (checked) => void controller.setMultiSpeakerVoices(checked)
                 )}
                 {renderSwitchRow(
                   'Always on Top',
-                  'Keep Live Translator floating above other windows',
+                  'Float above other windows',
                   Boolean(state?.pinned),
                   () => void controller.togglePin()
                 )}
@@ -494,20 +500,18 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 
               <Separator size="4" />
 
-              <Flex align="center" justify="between">
-                <Flex align="center" gap="3">
+              <Flex align="center" gap="3" wrap="wrap">
+                <Text size="1" color="gray">
+                  <Kbd size="1">⌘⇧T</Kbd> Start
+                </Text>
+                <Text size="1" color="gray">
+                  <Kbd size="1">⌘⇧M</Kbd> Audio
+                </Text>
+                {state?.platform === 'darwin' && (
                   <Text size="1" color="gray">
-                    <Kbd size="1">⌘⇧T</Kbd> Start / Stop
+                    <Kbd size="1">⌘⇧O</Kbd> Stick
                   </Text>
-                  <Text size="1" color="gray">
-                    <Kbd size="1">⌘⇧M</Kbd> Mute / BGM
-                  </Text>
-                  {state?.platform === 'darwin' && (
-                    <Text size="1" color="gray">
-                      <Kbd size="1">⌘⇧O</Kbd> Stick
-                    </Text>
-                  )}
-                </Flex>
+                )}
               </Flex>
             </Flex>
           </Tabs.Content>
@@ -516,33 +520,26 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           <Tabs.Content value="engine">
             <form onSubmit={(e) => void handleSaveEngine(e)}>
               <Flex direction="column" gap="3">
-                <Flex direction="column" gap="1">
-                  <Flex align="center" justify="between" gap="3">
-                    <Text size="2" weight="medium">
-                      Connection
-                    </Text>
-                    <SegmentedControl.Root
-                      size="1"
-                      aria-label="Translation connection source"
-                      value={engineSource}
-                      onValueChange={(val) => {
-                        setServerError('');
-                        setEngineSource(val === 'server' ? 'server' : 'local');
-                      }}
-                    >
-                      <SegmentedControl.Item value="server" style={{ cursor: 'pointer' }}>
-                        Translation Server
-                      </SegmentedControl.Item>
-                      <SegmentedControl.Item value="local" style={{ cursor: 'pointer' }}>
-                        Own API Keys
-                      </SegmentedControl.Item>
-                    </SegmentedControl.Root>
-                  </Flex>
-                  <Text size="1" color="gray">
-                    {engineSource === 'server'
-                      ? 'Connect to a shared translation server — no personal API keys needed.'
-                      : 'Translate directly using your own Soniox API key.'}
+                <Flex align="center" justify="between" gap="3">
+                  <Text size="2" weight="medium">
+                    Connection
                   </Text>
+                  <SegmentedControl.Root
+                    size="1"
+                    aria-label="Translation connection source"
+                    value={engineSource}
+                    onValueChange={(val) => {
+                      setServerError('');
+                      setEngineSource(val === 'server' ? 'server' : 'local');
+                    }}
+                  >
+                    <SegmentedControl.Item value="server" style={{ cursor: 'pointer' }}>
+                      Translation Server
+                    </SegmentedControl.Item>
+                    <SegmentedControl.Item value="local" style={{ cursor: 'pointer' }}>
+                      Own API Keys
+                    </SegmentedControl.Item>
+                  </SegmentedControl.Root>
                 </Flex>
 
                 {engineSource === 'server' ? (
@@ -564,7 +561,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 
                       <Flex direction="column" gap="1">
                         <Text as="label" size="1" color="gray" htmlFor="settings-server-origin">
-                          Server address
+                          Server URL
                         </Text>
                         <TextField.Root
                           ref={serverOriginInputRef}
@@ -590,8 +587,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                           autoComplete="off"
                           placeholder={
                             state?.serverOrigin
-                              ? '•••••••• (saved — enter new token to replace)'
-                              : 'Enter access token'
+                              ? 'Saved (enter to replace)'
+                              : 'Access token'
                           }
                           value={serverToken}
                           onChange={(e) => {
@@ -600,10 +597,6 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                           }}
                         />
                       </Flex>
-
-                      <Text size="1" color="gray">
-                        Shared rooms also use this server.
-                      </Text>
                     </Flex>
                   </Card>
                 ) : (
@@ -638,8 +631,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                           onChange={(e) => setApiKey(e.target.value)}
                           placeholder={
                             state?.hasApiKey
-                              ? '•••••••• (saved — enter new key to replace)'
-                              : 'Enter SONIOX_API_KEY'
+                              ? 'Saved (enter to replace)'
+                              : 'Soniox API key'
                           }
                         />
                       </Flex>
@@ -663,15 +656,15 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                               )}
                               <span>
                                 {parsedCount > 0
-                                  ? `Glossary (${parsedCount} ${parsedCount === 1 ? 'term' : 'terms'})`
-                                  : 'Glossary (optional)'}
+                                  ? `Glossary (${parsedCount})`
+                                  : 'Glossary'}
                               </span>
                             </Button>
 
                             {showGlossary && (
                               <Flex direction="column" gap="1">
                                 <Text as="label" size="1" color="gray" htmlFor="soniox-translation-terms">
-                                  Translation terms (<Code size="1">source -&gt; target</Code>, one per line)
+                                  One per line (<Code size="1">source -&gt; target</Code>)
                                 </Text>
                                 <TextArea
                                   id="soniox-translation-terms"
@@ -682,9 +675,6 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                                   placeholder={'熔断 -> circuit breaking\n限流 -> rate limiting'}
                                   style={{ resize: 'vertical' }}
                                 />
-                                <Text size="1" color="gray">
-                                  Applies when using your own Soniox API key.
-                                </Text>
                               </Flex>
                             )}
                           </Flex>
@@ -721,9 +711,10 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     color="teal"
                     type="submit"
                     disabled={saving}
-                    style={{ cursor: 'pointer' }}
+                    style={{ cursor: saving ? 'wait' : 'pointer' }}
                   >
-                    {saving ? 'Saving…' : 'Save Changes'}
+                    {saving && <Spinner size="1" />}
+                    <span>{saving ? 'Saving…' : 'Save'}</span>
                   </Button>
                 </Flex>
               </Flex>
@@ -757,10 +748,11 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
               </Grid>
 
               <Box>
-                <Text size="1" color="gray">
-                  Estimated from <Code size="1">stt-rt-v6</Code> (~$0.18/hr) +{' '}
-                  <Code size="1">tts-rt-v2</Code> (~$0.70/hr).
-                </Text>
+                <Tooltip content="stt-rt-v6 (~$0.18/hr) + tts-rt-v2 (~$0.70/hr)">
+                  <Text size="1" color="gray" style={{ cursor: 'default' }}>
+                    Estimated · ~$0.88/hr active
+                  </Text>
+                </Tooltip>
               </Box>
 
               <Separator size="4" />
@@ -771,7 +763,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   variant="soft"
                   color="gray"
                   type="button"
-                  onClick={() => void controller.resetUsage()}
+                  disabled={resettingUsage}
+                  onClick={() => setConfirmResetUsage(true)}
                   style={{ cursor: 'pointer' }}
                 >
                   <RotateCcw size={14} strokeWidth={1.75} aria-hidden="true" />
@@ -794,5 +787,33 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         </Tabs.Root>
       </Dialog.Content>
     </Dialog.Root>
+
+    <AlertDialog.Root open={confirmResetUsage} onOpenChange={setConfirmResetUsage}>
+      <AlertDialog.Content maxWidth="360px" className="no-drag">
+        <AlertDialog.Title>Reset usage counters?</AlertDialog.Title>
+        <AlertDialog.Description size="2" color="gray">
+          Clears session, today, and all-time totals.
+        </AlertDialog.Description>
+        <Flex gap="2" mt="4" justify="end">
+          <AlertDialog.Cancel>
+            <Button variant="soft" color="gray" style={{ cursor: 'pointer' }}>
+              Cancel
+            </Button>
+          </AlertDialog.Cancel>
+          <AlertDialog.Action>
+            <Button
+              variant="solid"
+              color="red"
+              disabled={resettingUsage}
+              onClick={() => void handleConfirmResetUsage()}
+              style={{ cursor: 'pointer' }}
+            >
+              Reset
+            </Button>
+          </AlertDialog.Action>
+        </Flex>
+      </AlertDialog.Content>
+    </AlertDialog.Root>
+    </>
   );
 };

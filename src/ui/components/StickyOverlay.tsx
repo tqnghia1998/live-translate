@@ -462,6 +462,19 @@ const OVERLAY_STYLES = `
       flex-wrap: wrap;
     }
   }
+  @media (prefers-reduced-motion: reduce) {
+    .sticky-overlay-root,
+    .sticky-video-canvas,
+    .sticky-hud-bar,
+    .sticky-subtitle-source,
+    .sticky-subtitle-translated,
+    .sticky-sync-btn,
+    .sticky-lang-btn,
+    .sticky-btn,
+    .sticky-icon-btn {
+      transition: none;
+    }
+  }
 `;
 
 export const StickyOverlay: React.FC<StickyOverlayProps> = ({
@@ -470,11 +483,16 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
   onOpenSettings,
 }) => {
   const [mountNode, setMountNode] = useState<HTMLDivElement | null>(null);
+  const [langBusy, setLangBusy] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
     const childWin = window.open('about:blank', 'sticky-overlay');
-    if (!childWin) return;
+    if (!childWin) {
+      controller.showToast('warn', 'Could not open overlay. Returning to Cinema.');
+      void controller.setViewMode('cinema');
+      return;
+    }
 
     childWin.document.title = 'Live Translator Overlay';
     const styleEl = childWin.document.createElement('style');
@@ -486,7 +504,14 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
     childWin.document.body.appendChild(container);
     setMountNode(container);
 
+    const handleBeforeUnload = () => {
+      controller.attachCanvas(null);
+      setMountNode(null);
+    };
+    childWin.addEventListener('beforeunload', handleBeforeUnload);
+
     return () => {
+      childWin.removeEventListener('beforeunload', handleBeforeUnload);
       controller.attachCanvas(null);
       setMountNode(null);
       try {
@@ -576,7 +601,7 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
           {paused ? (
             <span
               className="sticky-chip sticky-chip-warn"
-              title="Translation paused — original audio playing, overlay still attached"
+              title="Paused — original audio active"
             >
               <Pause size={11} strokeWidth={2.2} aria-hidden="true" />
               <span>Paused</span>
@@ -584,7 +609,7 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
           ) : barOnly ? (
             <span
               className="sticky-chip sticky-chip-synced"
-              title={`Translating ${appLabel} audio — return to the active video or shared screen to snap the overlay back`}
+              title={`Translating ${appLabel}`}
             >
               <Activity size={11} strokeWidth={2} aria-hidden="true" />
               <span>Translating {appLabel}</span>
@@ -607,8 +632,8 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
                     <button
                       type="button"
                       className="sticky-sync-btn"
-                      title="Click if Audio comes late"
-                      aria-label="Click if Audio comes late"
+                      title="Audio late (−0.1s)"
+                      aria-label="Audio late (−0.1s)"
                       disabled={audioSyncOffsetMs <= AUDIO_SYNC_OFFSET_MIN_MS}
                       onClick={() => controller.adjustAudioSyncOffsetMs(-AUDIO_SYNC_OFFSET_STEP_MS)}
                     >
@@ -617,11 +642,7 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
                     <button
                       type="button"
                       className={`sticky-sync-btn${audioSyncOffsetMs !== 0 ? ' sticky-sync-btn-active' : ''}`}
-                      title={
-                        audioSyncOffsetMs === 0
-                          ? 'Audio timing offset: 0.0s'
-                          : `Reset audio timing offset (${formatAudioSyncOffset(audioSyncOffsetMs)} to 0.0s)`
-                      }
+                      title={audioSyncOffsetMs === 0 ? 'Audio timing' : 'Reset timing'}
                       disabled={audioSyncOffsetMs === 0}
                       onClick={() => controller.resetAudioSyncOffset()}
                     >
@@ -633,8 +654,8 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
                     <button
                       type="button"
                       className="sticky-sync-btn"
-                      title="Click if Audio comes early"
-                      aria-label="Click if Audio comes early"
+                      title="Audio early (+0.1s)"
+                      aria-label="Audio early (+0.1s)"
                       disabled={audioSyncOffsetMs >= AUDIO_SYNC_OFFSET_MAX_MS}
                       onClick={() => controller.adjustAudioSyncOffsetMs(AUDIO_SYNC_OFFSET_STEP_MS)}
                     >
@@ -666,8 +687,18 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
                 key={lang.code}
                 type="button"
                 className={`sticky-lang-btn${currentLang === lang.code ? ' sticky-lang-btn-active' : ''}`}
-                title={`Translate to ${lang.label}`}
-                onClick={() => void controller.setTargetLanguage(lang.code)}
+                title={lang.label}
+                aria-pressed={currentLang === lang.code}
+                disabled={langBusy}
+                onClick={async () => {
+                  if (langBusy || currentLang === lang.code) return;
+                  setLangBusy(true);
+                  try {
+                    await controller.setTargetLanguage(lang.code);
+                  } finally {
+                    setLangBusy(false);
+                  }
+                }}
               >
                 {lang.shortLabel}
               </button>
@@ -679,11 +710,7 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
             className={`sticky-btn ${paused ? 'sticky-btn-resume' : 'sticky-btn-pause'}`}
             disabled={busy}
             onClick={() => void controller.togglePause()}
-            title={
-              paused
-                ? 'Resume translation on this video'
-                : 'Pause translation while keeping Stick to Video attached'
-            }
+            title={paused ? 'Resume' : 'Pause'}
           >
             {paused ? (
               <Play size={10} strokeWidth={2.2} fill="currentColor" aria-hidden="true" />
@@ -706,7 +733,7 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
             className="sticky-btn sticky-btn-stop"
             disabled={busy}
             onClick={() => void controller.toggleStartStop()}
-            title="Stop translating and exit Stick to Video (⌘⇧T)"
+            title="Stop (⌘⇧T)"
           >
             <Square size={10} strokeWidth={2.2} fill="currentColor" aria-hidden="true" />
             <span>Stop</span>
@@ -715,8 +742,8 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
           <button
             type="button"
             className="sticky-icon-btn"
-            aria-label="Open settings"
-            title="Open Settings"
+            aria-label="Settings"
+            title="Settings"
             onClick={() => {
               void controller.setViewMode('cinema');
               onOpenSettings();
@@ -728,8 +755,8 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
           <button
             type="button"
             className="sticky-icon-btn"
-            aria-label="Back to Cinema window"
-            title="Back to Cinema window (⌘⇧O)"
+            aria-label="Cinema view"
+            title="Cinema (⌘⇧O)"
             onClick={() => void controller.setViewMode('cinema')}
           >
             <Maximize2 size={13} strokeWidth={1.9} aria-hidden="true" />

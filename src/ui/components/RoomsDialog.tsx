@@ -17,6 +17,7 @@ import {
   TextField,
 } from '@radix-ui/themes';
 import {
+  AlertCircle,
   Copy,
   Info,
   LogOut,
@@ -56,6 +57,7 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
 
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
+  const [noticeLevel, setNoticeLevel] = useState<'info' | 'error'>('info');
   const [confirmEndOpen, setConfirmEndOpen] = useState(false);
   const [pendingChannelSwitch, setPendingChannelSwitch] = useState<SupportedLanguage | null>(null);
 
@@ -75,6 +77,7 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
     hydratedRef.current = true;
     setInvite('');
     setNotice(roomState?.notice ?? '');
+    setNoticeLevel('info');
     const fallback = state.targetLanguage ?? 'en';
     setSelectedLangs((prev) => (prev.length > 0 ? prev : [fallback]));
   }, [open, state, roomState?.notice]);
@@ -90,6 +93,7 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
     }
     if (roomState.notice) {
       setNotice(roomState.notice);
+      setNoticeLevel('info');
     }
   }, [roomState]);
 
@@ -105,15 +109,20 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
     if (busy) return;
     setBusy(true);
     setNotice('');
+    setNoticeLevel('info');
     try {
       await action();
-      if (done) setNotice(done);
+      if (done) {
+        setNotice(done);
+        setNoticeLevel('info');
+      }
     } catch (err) {
       const msg = (err instanceof Error ? err.message : String(err)).replace(
         /^Error invoking remote method '[^']+': (?:Error: )?/,
         ''
       );
-      setNotice(msg);
+      setNotice(msg || 'Action failed.');
+      setNoticeLevel('error');
     } finally {
       setBusy(false);
     }
@@ -129,15 +138,15 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
   const publisher = roomState?.publisher ?? 'off';
   const ended = roomState?.state === 'ended';
   const roomStatusLabel = ended
-    ? 'Channel ended'
+    ? 'Ended'
     : roomState?.state === 'waiting'
-      ? 'Waiting for a source'
+      ? 'Waiting'
       : roomState?.state === 'live'
         ? roomState.provider === 'ready'
           ? 'Live'
           : roomState.provider === 'unavailable'
-            ? 'Translation unavailable'
-            : 'Connecting to translation'
+            ? 'Unavailable'
+            : 'Connecting'
         : 'Connecting';
 
   const statusColor: 'teal' | 'amber' | 'red' | 'gray' =
@@ -149,8 +158,8 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
 
   const sourceName = selectedApp?.name;
   const consentText = sourceName
-    ? `I confirm this is the same call and agree to send ${sourceName} playback to the server and Soniox if selected.`
-    : 'Select the call app in the top bar before volunteering.';
+    ? `Send ${sourceName} audio to this room's server for translation.`
+    : 'Choose a source app in the top bar first.';
 
   const handleSelectChannel = (nextLang: SupportedLanguage) => {
     if (publisher !== 'off') {
@@ -166,7 +175,7 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
         <Dialog.Content maxWidth="480px" className="no-drag">
           <Flex align="center" justify="between" mb="3">
             <Dialog.Title mb="0" size="4">
-              Translation Rooms
+              Rooms
             </Dialog.Title>
             <Dialog.Close>
               <IconButton
@@ -188,7 +197,7 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
                   <Card size="1" variant="surface">
                     <Flex align="center" justify="between" gap="2" wrap="wrap">
                       <Text size="2" weight="medium">
-                        Return to your room
+                        Your room
                       </Text>
                       <Flex align="center" gap="2">
                         <Select.Root
@@ -233,7 +242,7 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
                 >
                   <Flex direction="column" gap="2">
                     <Text as="label" size="2" weight="medium" htmlFor="room-invite-input">
-                      Join with invitation link
+                      Join room
                     </Text>
                     <Flex gap="2">
                       <Box style={{ flex: 1 }}>
@@ -242,7 +251,7 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
                           type="password"
                           required
                           autoComplete="off"
-                          placeholder="Paste a room link"
+                          placeholder="Paste invite link"
                           value={invite}
                           onChange={(e) => setInvite(e.target.value)}
                         />
@@ -276,7 +285,7 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
                 >
                   <Flex direction="column" gap="3">
                     <Text size="2" weight="medium">
-                      Create a new room
+                      Create room
                     </Text>
                     <Flex gap="3" wrap="wrap">
                       {ALL_LANGUAGES.map((code) => (
@@ -369,7 +378,7 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
                           style={{ cursor: 'pointer' }}
                         >
                           <Copy size={13} strokeWidth={1.75} aria-hidden="true" />
-                          Copy listener link
+                          Listener link
                         </Button>
                       )}
                       {roomState?.ownsChannel && !ended && (
@@ -381,13 +390,13 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
                           onClick={() =>
                             void runAction(
                               () => controller.copyRoomInvite('publish'),
-                              'Publisher invite copied.'
+                              'Publisher link copied.'
                             )
                           }
                           style={{ cursor: 'pointer' }}
                         >
                           <Copy size={13} strokeWidth={1.75} aria-hidden="true" />
-                          Copy publisher invite
+                          Publisher link
                         </Button>
                       )}
                     </Flex>
@@ -395,7 +404,7 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
                     <Flex direction="column" gap="1">
                       <Flex align="center" justify="between">
                         <Text size="1" color="gray">
-                          Translation volume
+                          Volume
                         </Text>
                         <Text size="1" color="gray" className="tabular-nums">
                           {roomVol}%
@@ -474,7 +483,7 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
                           disabled={busy || !sourceName || !consent}
                           style={{ cursor: 'pointer' }}
                         >
-                          Volunteer to Publish
+                          Share audio
                         </Button>
                       </Box>
                     </Flex>
@@ -511,10 +520,10 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
                           variant="soft"
                           color="red"
                           disabled={busy}
-                          onClick={() => void controller.withdrawRoomPublisher()}
+                          onClick={() => void runAction(() => controller.withdrawRoomPublisher())}
                           style={{ cursor: 'pointer' }}
                         >
-                          Stop sharing my audio
+                          Stop sharing
                         </Button>
                       </Flex>
                     </Flex>
@@ -531,7 +540,7 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
                       onClick={() => setConfirmEndOpen(true)}
                       style={{ cursor: 'pointer' }}
                     >
-                      End channel for everyone
+                      End channel
                     </Button>
                   </Box>
                 )}
@@ -545,7 +554,7 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
               <Flex align="center" gap="2" minWidth="0">
                 <Server size={14} strokeWidth={1.75} aria-hidden="true" />
                 <Text size="2" weight="medium">
-                  Translation server
+                  Server
                 </Text>
                 <Badge size="1" variant="soft" color={state?.useServer ? 'teal' : state?.serverOrigin ? 'gray' : 'amber'}>
                   {state?.useServer ? 'Active' : state?.serverOrigin ? 'Saved' : 'Not set'}
@@ -559,14 +568,18 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
                 onClick={onOpenServerSettings}
                 style={{ cursor: 'pointer' }}
               >
-                {state?.serverOrigin ? 'Manage in Settings' : 'Set up in Settings'}
+                {state?.serverOrigin ? 'Configure' : 'Set up'}
               </Button>
             </Flex>
 
             {notice && (
-              <Callout.Root size="1" color="teal" variant="soft">
+              <Callout.Root size="1" color={noticeLevel === 'error' ? 'red' : 'teal'} variant="soft">
                 <Callout.Icon>
-                  <Info size={14} strokeWidth={1.75} aria-hidden="true" />
+                  {noticeLevel === 'error' ? (
+                    <AlertCircle size={14} strokeWidth={1.75} aria-hidden="true" />
+                  ) : (
+                    <Info size={14} strokeWidth={1.75} aria-hidden="true" />
+                  )}
                 </Callout.Icon>
                 <Callout.Text>{notice}</Callout.Text>
               </Callout.Root>
@@ -577,10 +590,10 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
 
       {/* Radix AlertDialog replacing window.confirm for ending a channel */}
       <AlertDialog.Root open={confirmEndOpen} onOpenChange={setConfirmEndOpen}>
-        <AlertDialog.Content maxWidth="380px" className="no-drag">
-          <AlertDialog.Title>End channel for everyone?</AlertDialog.Title>
+        <AlertDialog.Content maxWidth="360px" className="no-drag">
+          <AlertDialog.Title>End channel?</AlertDialog.Title>
           <AlertDialog.Description size="2" color="gray">
-            All listeners and publishers in this language channel will be disconnected immediately.
+            Disconnects everyone in this channel immediately.
           </AlertDialog.Description>
           <Flex gap="2" mt="4" justify="end">
             <AlertDialog.Cancel>
@@ -609,17 +622,16 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
           if (!isOpen) setPendingChannelSwitch(null);
         }}
       >
-        <AlertDialog.Content maxWidth="380px" className="no-drag">
-          <AlertDialog.Title>Stop publishing and switch channels?</AlertDialog.Title>
+        <AlertDialog.Content maxWidth="360px" className="no-drag">
+          <AlertDialog.Title>Switch channel?</AlertDialog.Title>
           <AlertDialog.Description size="2" color="gray">
-            Switching to{' '}
-            {pendingChannelSwitch ? LANG_DISPLAY_NAMES[pendingChannelSwitch] : 'another channel'}{' '}
-            will stop sharing your audio in the current channel.
+            Stops sharing audio in the current channel and joins{' '}
+            {pendingChannelSwitch ? LANG_DISPLAY_NAMES[pendingChannelSwitch] : 'another channel'}.
           </AlertDialog.Description>
           <Flex gap="2" mt="4" justify="end">
             <AlertDialog.Cancel>
               <Button variant="soft" color="gray" style={{ cursor: 'pointer' }}>
-                Stay Here
+                Stay
               </Button>
             </AlertDialog.Cancel>
             <AlertDialog.Action>
@@ -633,7 +645,7 @@ export const RoomsDialog: React.FC<RoomsDialogProps> = ({
                   if (target) void runAction(() => controller.selectRoomLanguage(target));
                 }}
               >
-                Switch Channel
+                Switch
               </Button>
             </AlertDialog.Action>
           </Flex>

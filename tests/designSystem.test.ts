@@ -69,4 +69,12 @@ describe('Live Translator Design System Contract', () => {
       expect(css).not.toContain(legacy);
     }
   });
+
+  it('wraps the root app in ErrorBoundary and confirms destructive usage reset via AlertDialog', () => {
+    const appSource = fs.readFileSync(path.join(UI_DIR, 'App.tsx'), 'utf8');
+    const settingsSource = fs.readFileSync(path.join(COMPONENTS_DIR, 'SettingsDialog.tsx'), 'utf8');
+    expect(appSource).toContain('<ErrorBoundary>');
+    expect(settingsSource).toContain('AlertDialog.Root');
+    expect(settingsSource).toContain('confirmResetUsage');
+  });
 });

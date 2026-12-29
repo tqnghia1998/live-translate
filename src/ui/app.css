@@ -299,12 +299,24 @@ body.platform-win32 .app-topbar-right {
   pointer-events: none;
 }
 
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 .toast-float {
   position: absolute;
   bottom: 16px;
   right: 16px;
   max-width: 360px;
   z-index: 90;
+  animation: toast-in 0.14s ease-out;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -312,5 +324,8 @@ body.platform-win32 .app-topbar-right {
   .cinema-subtitle-translated,
   .source-row {
     transition: none;
+  }
+  .toast-float {
+    animation: none;
   }
 }

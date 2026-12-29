@@ -370,7 +370,7 @@ export class MediaController {
 
   // Stage & subtitles state
   private stageMode: 'idle' | 'status' | 'buffering' | 'live' = 'idle';
-  private stageMessage = 'Select an app to start translating.';
+  private stageMessage = 'Pick an app to start.';
   private bufferPct = 0;
   private lastEmittedBufferPct = -1;
   private youtubeRetry = false;
@@ -385,6 +385,8 @@ export class MediaController {
   private toast: ToastMessage | null = null;
   private toastSeq = 0;
   private toastTimer: number | null = null;
+  private toastPaused = false;
+  private viewModeSwitchSeq = 0;
   private credentialsPromptSeq = 0;
   private needsCredentialsPrompt: { target: 'settings' | 'rooms'; seq: number } | null = null;
 
@@ -635,15 +637,44 @@ export class MediaController {
     return this.browserTabsState.browsers?.[bundleId] ?? emptyBrowserTabState(bundleId);
   }
 
-  showToast(level: 'info' | 'warn' | 'error', text: string): void {
-    this.toast = { id: ++this.toastSeq, level, text };
-    this.emitChange();
+  private formatUiError(err: unknown): string {
+    const raw = err instanceof Error ? err.message : String(err);
+    return raw.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '').trim() || 'Something went wrong.';
+  }
+
+  private scheduleToastDismiss(delayMs: number): void {
     if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
     this.toastTimer = window.setTimeout(() => {
       this.toastTimer = null;
+      this.toastPaused = false;
       this.toast = null;
       this.emitChange();
-    }, 4500);
+    }, delayMs);
+  }
+
+  showToast(level: 'info' | 'warn' | 'error', text: string): void {
+    const cleaned = text.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '').trim();
+    if (!cleaned) return;
+    this.toast = { id: ++this.toastSeq, level, text: cleaned };
+    this.toastPaused = false;
+    this.emitChange();
+    const durationMs = level === 'error' ? 6500 : level === 'warn' ? 4500 : 3200;
+    this.scheduleToastDismiss(durationMs);
+  }
+
+  pauseToastAutoDismiss(): void {
+    if (!this.toast) return;
+    this.toastPaused = true;
+    if (this.toastTimer !== null) {
+      window.clearTimeout(this.toastTimer);
+      this.toastTimer = null;
+    }
+  }
+
+  resumeToastAutoDismiss(): void {
+    if (!this.toast || !this.toastPaused) return;
+    this.toastPaused = false;
+    this.scheduleToastDismiss(1800);
   }
 
   dismissToast(): void {
@@ -651,6 +682,7 @@ export class MediaController {
       window.clearTimeout(this.toastTimer);
       this.toastTimer = null;
     }
+    this.toastPaused = false;
     if (this.toast) {
       this.toast = null;
       this.emitChange();
@@ -850,7 +882,7 @@ export class MediaController {
       this.emitChange();
       return true;
     } catch (err) {
-      this.showToast('error', `Failed to list apps: ${String(err)}`);
+      this.showToast('error', `Could not list apps: ${this.formatUiError(err)}`);
       return false;
     }
   }
@@ -862,8 +894,8 @@ export class MediaController {
     if (!this.state?.running) {
       this.stageMode = 'idle';
       this.stageMessage = this.rememberedApp
-        ? `Waiting for ${this.rememberedApp.name} to open.`
-        : 'Choose an app to translate.';
+        ? `Waiting for ${this.rememberedApp.name}.`
+        : 'Pick an app to start.';
     }
     this.emitChange();
   }
@@ -1032,6 +1064,8 @@ export class MediaController {
       this.emitChange();
       try {
         await this.api.stopTranslation();
+      } catch (err) {
+        this.showToast('error', this.formatUiError(err));
       } finally {
         this.startStopPending = null;
         this.emitChange();
@@ -1078,7 +1112,7 @@ export class MediaController {
       });
     } catch (err) {
       this.clearMovieSubtitles();
-      this.showToast('error', err instanceof Error ? err.message : String(err));
+      this.showToast('error', this.formatUiError(err));
     } finally {
       this.startStopPending = null;
       this.emitChange();
@@ -1096,7 +1130,7 @@ export class MediaController {
     try {
       await this.api.setPaused(nextPaused);
     } catch (err) {
-      this.showToast('error', err instanceof Error ? err.message : String(err));
+      this.showToast('error', this.formatUiError(err));
     } finally {
       this.pausePending = null;
       this.emitChange();
@@ -1110,15 +1144,19 @@ export class MediaController {
         this.clearMovieSubtitles();
         this.audioEngine.flushTranslated();
         this.clearBacklogSpeedBoost();
-        this.showToast('info', `Switched live to ${LANG_DISPLAY_NAMES[applied]}`);
+        this.showToast('info', `Language: ${LANG_DISPLAY_NAMES[applied]}`);
       }
     } catch (err) {
-      this.showToast('error', err instanceof Error ? err.message : String(err));
+      this.showToast('error', this.formatUiError(err));
     }
   }
 
   async setSoundMode(mode: 'mute' | 'bgm'): Promise<void> {
-    await this.api.setSoundMode(mode, this.preferredBgmVolumePct / 100);
+    try {
+      await this.api.setSoundMode(mode, this.preferredBgmVolumePct / 100);
+    } catch (err) {
+      this.showToast('error', this.formatUiError(err));
+    }
   }
 
   setBgmVolumePct(pct: number): void {
@@ -1126,7 +1164,9 @@ export class MediaController {
     this.preferredBgmVolumePct = clamped;
     this.emitChange();
     if (this.state?.playback.removeVoiceOnly) {
-      void this.api.setOriginalVolume(clamped / 100);
+      void this.api.setOriginalVolume(clamped / 100).catch((err) => {
+        this.showToast('error', this.formatUiError(err));
+      });
     }
   }
 
@@ -1176,8 +1216,10 @@ export class MediaController {
       }
     }
 
+    const switchSeq = ++this.viewModeSwitchSeq;
     const prevMode = this.viewMode;
     const prevCinema = this.cinemaOpen;
+    const prevPreset = this.videoPreset;
     this.viewMode = mode;
     this.cinemaOpen = mode !== 'audio';
 
@@ -1196,52 +1238,81 @@ export class MediaController {
     }
 
     this.emitChange();
-    if (typeof this.api.setViewMode === 'function') {
-      await this.api.setViewMode(mode);
-    } else {
-      await this.api.setSyncMode(this.cinemaOpen);
+    try {
+      if (typeof this.api.setViewMode === 'function') {
+        await this.api.setViewMode(mode);
+      } else {
+        await this.api.setSyncMode(this.cinemaOpen);
+      }
+    } catch (err) {
+      if (switchSeq === this.viewModeSwitchSeq) {
+        this.viewMode = prevMode;
+        this.cinemaOpen = prevCinema;
+        this.videoPreset = prevPreset;
+        this.emitChange();
+      }
+      this.showToast('error', this.formatUiError(err));
+      return;
     }
 
-    if (this.cinemaOpen && (!prevCinema || switchedToPlayerPreset)) {
-      const b = this.lipSyncMath.getBreakdown();
-      this.updateDelayTarget(b.targetQueueDelayMs);
-      this.audioEngine.setBackgroundDelayMs(this.computeBackgroundDelayMs(b));
-      if (this.state?.running && !this.state?.paused && this.selectedApp) {
-        await this.syncVideoToApp(this.selectedApp, true);
-      } else if (!this.state?.paused) {
-        await this.stopVideoCapture(true);
+    if (switchSeq !== this.viewModeSwitchSeq) return;
+
+    try {
+      if (this.cinemaOpen && (!prevCinema || switchedToPlayerPreset)) {
+        const b = this.lipSyncMath.getBreakdown();
+        this.updateDelayTarget(b.targetQueueDelayMs);
+        this.audioEngine.setBackgroundDelayMs(this.computeBackgroundDelayMs(b));
+        if (this.state?.running && !this.state?.paused && this.selectedApp) {
+          await this.syncVideoToApp(this.selectedApp, true);
+        } else if (!this.state?.paused) {
+          await this.stopVideoCapture(true);
+          this.syncBrowserBridgeAvailability();
+        } else {
+          this.syncBrowserBridgeAvailability();
+        }
+      } else if (!this.cinemaOpen && prevCinema) {
+        this.audioEngine.clearCinemaOriginalVoice();
+        this.audioEngine.setBackgroundDelayMs(25);
+        await this.stopVideoCapture(false);
         this.syncBrowserBridgeAvailability();
-      } else {
+        this.updateSyncStatusTooltip();
+      } else if (prevMode !== mode && this.cinemaOpen) {
         this.syncBrowserBridgeAvailability();
+        if (this.lastRenderedFrame) this.drawFrameToCanvas(this.lastRenderedFrame);
       }
-    } else if (!this.cinemaOpen && prevCinema) {
-      this.audioEngine.clearCinemaOriginalVoice();
-      this.audioEngine.setBackgroundDelayMs(25);
-      await this.stopVideoCapture(false);
-      this.syncBrowserBridgeAvailability();
-      this.updateSyncStatusTooltip();
-    } else if (prevMode !== mode && this.cinemaOpen) {
-      this.syncBrowserBridgeAvailability();
-      if (this.lastRenderedFrame) this.drawFrameToCanvas(this.lastRenderedFrame);
+    } catch (err) {
+      this.showToast('error', this.formatUiError(err));
     }
   }
 
   async setPlayTranslatedVoice(enabled: boolean): Promise<void> {
-    await this.api.setPlayTranslatedVoice(enabled);
+    try {
+      await this.api.setPlayTranslatedVoice(enabled);
+    } catch (err) {
+      this.showToast('error', this.formatUiError(err));
+    }
   }
 
   async setMultiSpeakerVoices(enabled: boolean): Promise<void> {
-    const applied = await this.api.setMultiSpeakerVoices(enabled);
-    if (this.state?.running) {
-      this.showToast(
-        'info',
-        applied ? 'Multi-speaker voices enabled.' : 'Single voice mode enabled.'
-      );
+    try {
+      const applied = await this.api.setMultiSpeakerVoices(enabled);
+      if (this.state?.running) {
+        this.showToast(
+          'info',
+          applied ? 'Multi-speaker voices on.' : 'Single voice on.'
+        );
+      }
+    } catch (err) {
+      this.showToast('error', this.formatUiError(err));
     }
   }
 
   async togglePin(): Promise<void> {
-    await this.api.togglePin();
+    try {
+      await this.api.togglePin();
+    } catch (err) {
+      this.showToast('error', this.formatUiError(err));
+    }
   }
 
   async saveCredentials(params: {
@@ -1268,23 +1339,31 @@ export class MediaController {
       });
       this.backlogBoostActive = false;
       this.backlogHighSincePerf = 0;
-      this.showToast('info', `Saved settings (${res.providerLabel}).`);
+      this.showToast('info', `Saved (${res.providerLabel})`);
       return true;
     } catch (err) {
-      this.showToast('error', err instanceof Error ? err.message : String(err));
+      this.showToast('error', this.formatUiError(err));
       return false;
     }
   }
 
   async refreshUsage(): Promise<void> {
-    this.usage = await this.api.getUsageSnapshot();
-    this.emitChange();
+    try {
+      this.usage = await this.api.getUsageSnapshot();
+      this.emitChange();
+    } catch {
+      // Keep last known usage snapshot if IPC read fails transiently
+    }
   }
 
   async resetUsage(): Promise<void> {
-    this.usage = await this.api.resetUsage();
-    this.emitChange();
-    this.showToast('info', 'Usage counters reset.');
+    try {
+      this.usage = await this.api.resetUsage();
+      this.emitChange();
+      this.showToast('info', 'Usage reset.');
+    } catch (err) {
+      this.showToast('error', this.formatUiError(err));
+    }
   }
 
   openBillingPage(): void {
@@ -2169,17 +2248,12 @@ export class MediaController {
 
     const b = this.lipSyncMath.getBreakdown(this.delayQueue.getDelayMs());
     const delayShortSec = (b.liveAudioDelayMs / 1000).toFixed(1);
-    const audSec = (b.liveAudioDelayMs / 1000).toFixed(2);
-    const hwTag = b.outputDeviceLabel ? ` (${b.outputDeviceLabel})` : '';
-    const backlogTag = b.liveQueueMs > 700 ? ` · ${b.liveQueueMs}ms live backlog` : '';
-    const delayTooltip =
-      `Delay behind realtime: ${audSec}s\n` +
-      `25ms tap + ${b.translationMs}ms translate + ${b.playoutMs}ms buffer + ${b.hwOutMs}ms output${hwTag}${backlogTag}`;
+    const hwTag = b.outputDeviceLabel ? ` · ${b.outputDeviceLabel}` : '';
+    const backlogTag = b.liveQueueMs > 700 ? ' · catching up' : '';
+    const delayTooltip = `${delayShortSec}s behind live${hwTag}${backlogTag}`;
 
     if (this.cinemaOpen && this.hasRenderedFirstFrame) {
-      const visSec = (b.liveVisualDelayMs / 1000).toFixed(2);
       const absDelta = Math.abs(b.avDeltaMs);
-      const sign = b.avDeltaMs >= 0 ? '+' : '';
       let severity: 'synced' | 'warn' | 'lag' = this.lastPillSeverity;
       if (absDelta <= 125) {
         severity = 'synced';
@@ -2198,21 +2272,14 @@ export class MediaController {
       const fpsLabel = this.currentFps > 0 ? `${this.currentFps} fps` : '';
       const offsetDesc =
         absDelta <= 20
-          ? 'lip-sync locked'
+          ? 'Lip-sync locked'
           : b.avDeltaMs > 0
-            ? `audio ${b.avDeltaMs}ms behind video`
-            : `audio ${absDelta}ms ahead of video`;
-      const manualOffsetLine =
-        b.audioSyncOffsetMs !== 0
-          ? `\nAudio timing offset: ${formatAudioSyncOffset(b.audioSyncOffsetMs)}`
-          : '';
-      const biasTag = b.visualBiasMs !== 0 ? ` + ${b.visualBiasMs}ms bias` : '';
-      const syncTooltip =
-        `Lip-sync: ${offsetDesc} (${sign}${b.avDeltaMs}ms)\n` +
-        `Video delay: ${visSec}s · Audio delay: ${audSec}s${manualOffsetLine}`;
-      const fpsTooltip =
-        `Video relay: ${this.currentFps} fps\n` +
-        `${Math.round(this.delayQueue.getDelayMs())}ms queue + 30ms display${biasTag}; ${b.decodeMs}ms decode pre-absorbed`;
+            ? `Audio ${b.avDeltaMs}ms behind`
+            : `Audio ${absDelta}ms ahead`;
+      const manualOffsetTag =
+        b.audioSyncOffsetMs !== 0 ? ` · Offset ${formatAudioSyncOffset(b.audioSyncOffsetMs)}` : '';
+      const syncTooltip = `${offsetDesc}${manualOffsetTag}`;
+      const fpsTooltip = `Video · ${this.currentFps} fps`;
 
       this.syncStatus = {
         visible: true,

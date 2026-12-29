@@ -141,3 +141,81 @@ it('crops Zoom Cinema canvas to detected nativeContentRect and falls back to ful
   expect(canvas).toEqual({ width: 2000, height: 1000 });
   expect(drawImage).toHaveBeenLastCalledWith(frame, 0, 0, 2000, 1000, 0, 0, 2000, 1000);
 });
+
+it('rolls back viewMode and surfaces clean error toast when setViewMode IPC fails', async () => {
+  const showToast = vi.fn();
+  const emitChange = vi.fn();
+  const controller = Object.assign(Object.create(MediaController.prototype), {
+    state: { platform: 'darwin', running: false, paused: false, playback: {} },
+    viewMode: 'cinema',
+    cinemaOpen: true,
+    videoPreset: 'window',
+    chromePreset: 'window',
+    viewModeSwitchSeq: 0,
+    selectedApp: {
+      pid: 10,
+      name: 'Google Chrome',
+      bundleId: 'com.google.Chrome',
+      audioChildPids: [],
+      windowIds: [1],
+      isProducingAudio: true,
+    },
+    api: {
+      setViewMode: vi.fn().mockRejectedValue(
+        new Error("Error invoking remote method 'translator:setViewMode': Error: Overlay denied")
+      ),
+    },
+    showToast,
+    emitChange,
+  });
+
+  await controller.setViewMode('sticky');
+  expect(controller.viewMode).toBe('cinema');
+  expect(controller.cinemaOpen).toBe(true);
+  expect(controller.videoPreset).toBe('window');
+  expect(showToast).toHaveBeenCalledWith('error', 'Overlay denied');
+});
+
+it('catches IPC failures in settings actions and cleans Electron IPC error prefixes in toasts', async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal('window', { setTimeout, clearTimeout });
+  try {
+    const controller = Object.assign(Object.create(MediaController.prototype), {
+      state: { running: false, paused: false, playback: {} },
+      preferredBgmVolumePct: 80,
+      toast: null,
+      toastSeq: 0,
+      toastTimer: null,
+      toastPaused: false,
+      api: {
+        setSoundMode: vi.fn().mockRejectedValue(
+          new Error("Error invoking remote method 'translator:setSoundMode': Error: Audio tap busy")
+        ),
+        togglePin: vi.fn().mockRejectedValue(new Error('Pin failed')),
+        resetUsage: vi.fn().mockRejectedValue(new Error('Disk read-only')),
+      },
+      emitChange: vi.fn(),
+    });
+
+    await controller.setSoundMode('bgm');
+    expect(controller.toast?.level).toBe('error');
+    expect(controller.toast?.text).toBe('Audio tap busy');
+
+    // Hover pauses dismissal, leave resumes with grace period
+    controller.pauseToastAutoDismiss();
+    vi.advanceTimersByTime(10000);
+    expect(controller.toast?.text).toBe('Audio tap busy');
+
+    controller.resumeToastAutoDismiss();
+    vi.advanceTimersByTime(2000);
+    expect(controller.toast).toBeNull();
+
+    await controller.togglePin();
+    expect(controller.toast?.text).toBe('Pin failed');
+
+    await controller.resetUsage();
+    expect(controller.toast?.text).toBe('Disk read-only');
+  } finally {
+    vi.useRealTimers();
+  }
+});

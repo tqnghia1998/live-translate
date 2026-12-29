@@ -15,7 +15,13 @@ import {
   toPublicHostedConfig,
 } from '../src/share/admin';
 
-async function loadAdminUi(config: Record<string, unknown>) {
+async function loadAdminUi(
+  config: Record<string, unknown>,
+  options: {
+    fetchImpl?: (url: string, init?: { method?: string; body?: string }) => Promise<unknown>;
+    expectLoadOk?: boolean;
+  } = {},
+) {
   const ids = new Map<string, any>();
   function element(properties: Record<string, unknown> = {}) {
     const listeners = new Map<string, (event?: unknown) => unknown>();
@@ -23,6 +29,7 @@ async function loadAdminUi(config: Record<string, unknown>) {
       value: '',
       textContent: '',
       placeholder: '',
+      title: '',
       hidden: false,
       disabled: false,
       checked: false,
@@ -39,7 +46,8 @@ async function loadAdminUi(config: Record<string, unknown>) {
     };
   }
   for (const [, id] of ADMIN_HTML.matchAll(/\bid="([^"]+)"/g)) {
-    ids.set(id, element());
+    const labelMatch = new RegExp(`id="${id}"[^>]*data-label="([^"]+)"`).exec(ADMIN_HTML);
+    ids.set(id, element(labelMatch ? { dataset: { label: labelMatch[1] } } : {}));
   }
   const get = (id: string) => {
     const el = ids.get(id);
@@ -71,38 +79,56 @@ async function loadAdminUi(config: Record<string, unknown>) {
     selector.endsWith(':checked') ? langBoxes.filter((b) => b.checked) : langBoxes;
 
   const posts: Record<string, unknown>[] = [];
+  let reloaded = 0;
+  const copied: string[] = [];
   runInNewContext(ADMIN_JS, {
     document: {
       getElementById: get,
     },
-    location: { href: 'https://example.test/live-translate/admin/', reload() {} },
+    navigator: {
+      clipboard: {
+        async writeText(text: string) {
+          copied.push(text);
+        },
+      },
+    },
+    location: {
+      href: 'https://example.test/live-translate/admin/',
+      reload() {
+        reloaded++;
+      },
+    },
     setTimeout,
     clearTimeout,
-    async fetch(url: string, options?: { method?: string; body?: string }) {
-      expect(url).toBe('./api/config');
-      if (options?.method === 'POST') {
-        posts.push(JSON.parse(options.body ?? '{}'));
-      }
-      const last = posts.at(-1) ?? {};
-      return {
-        ok: true,
-        status: 200,
-        async json() {
-          return {
-            configured: Boolean(config.hasSonioxKey || last.sonioxApiKey),
-            hasSonioxKey: Boolean(config.hasSonioxKey || last.sonioxApiKey),
-            languages: ['en'],
-            accessToken: 'token_1234567890123456789012',
-            storage: 'file',
-            ...config,
-            ...last,
-          };
-        },
-      };
-    },
+    fetch:
+      options.fetchImpl ??
+      (async (url: string, init?: { method?: string; body?: string }) => {
+        expect(url).toBe('./api/config');
+        if (init?.method === 'POST') {
+          posts.push(JSON.parse(init.body ?? '{}'));
+        }
+        const last = posts.at(-1) ?? {};
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              configured: Boolean(config.hasSonioxKey || last.sonioxApiKey),
+              hasSonioxKey: Boolean(config.hasSonioxKey || last.sonioxApiKey),
+              languages: ['en'],
+              accessToken: 'token_1234567890123456789012',
+              storage: 'file',
+              ...config,
+              ...last,
+            };
+          },
+        };
+      }),
   });
   await setImmediate();
-  expect(get('status-pill').dataset.state).not.toBe('error');
+  if (options.expectLoadOk !== false) {
+    expect(get('status-pill').dataset.state).not.toBe('error');
+  }
   return {
     get,
     customLabel,
@@ -110,6 +136,8 @@ async function loadAdminUi(config: Record<string, unknown>) {
     fast,
     langBoxes,
     posts,
+    copied,
+    getReloaded: () => reloaded,
     checkedSpeed: () => {
       const checked = radios.filter((r) => r.checked);
       expect(checked).toHaveLength(1);
@@ -280,5 +308,103 @@ describe('share hosted admin UI', () => {
       sonioxApiKey: 'new-soniox-key',
     });
     expect(admin.checkedSpeed()).toBe('1.3');
+  });
+
+  it('recovers cleanly from non-JSON server errors via Retry and validates empty languages', async () => {
+    let attempt = 0;
+    const admin = await loadAdminUi(
+      {},
+      {
+        expectLoadOk: false,
+        async fetchImpl() {
+          attempt++;
+          if (attempt === 1) {
+            return {
+              ok: false,
+              status: 502,
+              async json() {
+                throw new SyntaxError('Unexpected token <');
+              },
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                configured: true,
+                hasSonioxKey: true,
+                ttsSpeed: 1.15,
+                languages: ['en'],
+                accessToken: 'token_1234567890123456789012',
+                storage: 'redis',
+              };
+            },
+          };
+        },
+      },
+    );
+
+    expect(admin.get('status-pill').dataset.state).toBe('error');
+    expect(admin.get('retry-load').hidden).toBe(false);
+    expect(admin.get('save-btn').disabled).toBe(true);
+    expect(admin.get('form-feedback').textContent).toBe('Request failed (502)');
+
+    // Retry recovers cleanly and populates storage badge tooltip
+    admin.get('retry-load').fire('click');
+    await setImmediate();
+    expect(admin.get('status-pill').dataset.state).toBe('ready');
+    expect(admin.get('retry-load').hidden).toBe(true);
+    expect(admin.get('save-btn').disabled).toBe(false);
+    expect(admin.get('storage-badge').textContent).toBe('Redis');
+    expect(admin.get('storage-badge').title).toBe('Encrypted in Redis');
+
+    // Empty languages rejected client-side without hitting fetch
+    for (const box of admin.langBoxes) box.checked = false;
+    await admin.save();
+    expect(attempt).toBe(2);
+    expect(admin.get('form-feedback').dataset.error).toBe('true');
+    expect(admin.get('form-feedback').textContent).toBe('Select at least one language.');
+  });
+
+  it('reloads on 401 during save and handles repeated Copy clicks cleanly', async () => {
+    let call = 0;
+    const admin = await loadAdminUi(
+      {},
+      {
+        async fetchImpl() {
+          call++;
+          if (call === 1) {
+            return {
+              ok: true,
+              status: 200,
+              async json() {
+                return {
+                  configured: true,
+                  hasSonioxKey: true,
+                  ttsSpeed: 1.15,
+                  languages: ['en'],
+                  accessToken: 'token_1234567890123456789012',
+                  storage: 'file',
+                };
+              },
+            };
+          }
+          return { ok: false, status: 401, async json() { return {}; } };
+        },
+      },
+    );
+
+    admin.get('copy-token').fire('click');
+    admin.get('copy-token').fire('click');
+    await setImmediate();
+    expect(admin.copied).toEqual([
+      'token_1234567890123456789012',
+      'token_1234567890123456789012',
+    ]);
+    expect(admin.get('copy-token').textContent).toBe('Copied');
+
+    await admin.save();
+    expect(admin.getReloaded()).toBe(1);
   });
 });

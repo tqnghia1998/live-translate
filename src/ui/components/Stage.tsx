@@ -6,14 +6,15 @@ import {
   Card,
   Flex,
   Heading,
-  Kbd,
   Progress,
   Spinner,
   Text,
+  Tooltip,
 } from '@radix-ui/themes';
 import {
   AppWindow,
   Headphones,
+  Monitor,
   Pause,
   PictureInPicture2,
   Play,
@@ -39,15 +40,15 @@ interface PausedNoticeProps {
 }
 
 const PausedNotice: React.FC<PausedNoticeProps> = ({ busy, resuming, onResume, onStop }) => (
-  <Flex direction="column" align="center" gap="3" style={{ maxWidth: 420, textAlign: 'center' }}>
+  <Flex direction="column" align="center" gap="3" style={{ maxWidth: 360, textAlign: 'center' }}>
     <Badge size="2" variant="soft" color="amber">
       <Flex align="center" gap="1">
         <Pause size={12} strokeWidth={2} aria-hidden="true" />
-        <span>Translation paused</span>
+        <span>Paused</span>
       </Flex>
     </Badge>
     <Text size="2" color="gray">
-      Original audio restored — zero usage while paused.
+      Original audio active.
     </Text>
     <Flex align="center" gap="2">
       <Button
@@ -129,7 +130,7 @@ export const Stage: React.FC<StageProps> = ({ controller, snapshot, onOpenPicker
         style={{ padding: '24px 32px' }}
       >
         {!running ? (
-          <Flex direction="column" align="center" gap="3" style={{ maxWidth: 480, textAlign: 'center' }}>
+          <Flex direction="column" align="center" gap="3" style={{ maxWidth: 420, textAlign: 'center' }}>
             <Flex align="center" gap="2">
               {selectedApp?.iconDataUrl ? (
                 <img src={selectedApp.iconDataUrl} alt="" className="app-icon-sm" />
@@ -138,15 +139,38 @@ export const Stage: React.FC<StageProps> = ({ controller, snapshot, onOpenPicker
               )}
               <Heading size="4" weight="medium">
                 {selectedApp
-                  ? `Ready to translate ${selectedApp.name}`
+                  ? selectedApp.name
                   : rememberedApp
                     ? `Waiting for ${rememberedApp.name}`
-                    : 'Choose an app to translate'}
+                    : 'Choose an app'}
               </Heading>
             </Flex>
             <Text size="2" color="gray">
-              Audio-only mode · translating into {targetLangName}
+              Audio only · {targetLangName}
             </Text>
+            <Button
+              size="2"
+              variant="solid"
+              color="teal"
+              disabled={startStopPending !== null}
+              onClick={() => void handleHeroPrimary()}
+              style={{ cursor: 'pointer', minWidth: 136 }}
+            >
+              {startStopPending ? (
+                <Spinner size="1" />
+              ) : selectedApp ? (
+                <Play size={13} strokeWidth={2.2} fill="currentColor" aria-hidden="true" />
+              ) : (
+                <AppWindow size={14} strokeWidth={1.8} aria-hidden="true" />
+              )}
+              <span>
+                {startStopPending === 'starting'
+                  ? 'Starting…'
+                  : selectedApp
+                    ? 'Start'
+                    : 'Choose Source'}
+              </span>
+            </Button>
           </Flex>
         ) : paused ? (
           <PausedNotice
@@ -212,7 +236,7 @@ export const Stage: React.FC<StageProps> = ({ controller, snapshot, onOpenPicker
             style={{ cursor: 'pointer' }}
           >
             <RefreshCw size={14} strokeWidth={1.75} aria-hidden="true" />
-            Retry connection
+            Retry
           </Button>
         </div>
       )}
@@ -223,14 +247,14 @@ export const Stage: React.FC<StageProps> = ({ controller, snapshot, onOpenPicker
             direction="column"
             align="center"
             gap="4"
-            style={{ maxWidth: 440, textAlign: 'center' }}
+            style={{ maxWidth: 380, textAlign: 'center' }}
           >
             <Flex
               align="center"
               justify="center"
               style={{
-                width: 64,
-                height: 64,
+                width: 60,
+                height: 60,
                 borderRadius: 'var(--radius-4)',
                 background: 'var(--gray-2)',
                 border: '1px solid var(--gray-a4)',
@@ -239,23 +263,23 @@ export const Stage: React.FC<StageProps> = ({ controller, snapshot, onOpenPicker
               {selectedApp?.iconDataUrl ? (
                 <img src={selectedApp.iconDataUrl} alt="" className="app-icon-lg" />
               ) : (
-                <Headphones size={28} strokeWidth={1.6} color="var(--teal-10)" aria-hidden="true" />
+                <Headphones size={26} strokeWidth={1.6} color="var(--teal-10)" aria-hidden="true" />
               )}
             </Flex>
 
             <Flex direction="column" align="center" gap="1">
               <Heading size="5" weight="medium" trim="both">
                 {selectedApp
-                  ? `Ready for ${selectedApp.name}`
+                  ? selectedApp.name
                   : rememberedApp
                     ? `Waiting for ${rememberedApp.name}`
-                    : 'Translate any app live'}
+                    : 'Translate live'}
               </Heading>
-              <Text size="2" color="gray" style={{ maxWidth: 380, textWrap: 'balance' }}>
+              <Text size="2" color="gray" style={{ maxWidth: 340, textWrap: 'balance' }}>
                 {selectedApp
                   ? selectedSourceSubtitle
-                    ? `${selectedSourceSubtitle} · translating into ${targetLangName}`
-                    : `Live voice & lip-synced video translation into ${targetLangName}.`
+                    ? `${selectedSourceSubtitle} · ${targetLangName}`
+                    : targetLangName
                   : stageMessage}
               </Text>
             </Flex>
@@ -266,7 +290,7 @@ export const Stage: React.FC<StageProps> = ({ controller, snapshot, onOpenPicker
               color="teal"
               disabled={startStopPending !== null}
               onClick={() => void handleHeroPrimary()}
-              style={{ cursor: 'pointer', minWidth: 168 }}
+              style={{ cursor: 'pointer', minWidth: 152 }}
             >
               {startStopPending ? (
                 <Spinner size="2" />
@@ -279,36 +303,37 @@ export const Stage: React.FC<StageProps> = ({ controller, snapshot, onOpenPicker
                 {startStopPending === 'starting'
                   ? 'Starting…'
                   : selectedApp
-                    ? 'Start Translating'
+                    ? 'Start'
                     : 'Choose Source'}
               </span>
             </Button>
 
-            <Flex align="center" justify="center" gap="3" wrap="wrap" mt="1">
+            <Flex align="center" justify="center" gap="2" wrap="wrap">
               {snapshot.viewMode === 'sticky' && (
                 <Badge size="1" variant="soft" color="teal">
                   <Flex align="center" gap="1">
                     <PictureInPicture2 size={12} strokeWidth={1.8} aria-hidden="true" />
-                    <span>Stick to Video armed</span>
+                    <span>Stick armed</span>
                   </Flex>
                 </Badge>
               )}
-              <Badge size="1" variant="soft" color="gray">
-                <Flex align="center" gap="1">
+              <Tooltip content="Toggle original audio (⌘⇧M)">
+                <Button
+                  type="button"
+                  size="1"
+                  variant="soft"
+                  color="gray"
+                  onClick={() => void controller.setSoundMode(bgmOn ? 'mute' : 'bgm')}
+                  style={{ cursor: 'pointer' }}
+                >
                   {bgmOn ? (
                     <Volume2 size={12} strokeWidth={1.8} aria-hidden="true" />
                   ) : (
                     <VolumeX size={12} strokeWidth={1.8} aria-hidden="true" />
                   )}
-                  <span>{bgmOn ? 'Keep BGM' : 'Original Muted'}</span>
-                </Flex>
-              </Badge>
-              <Text size="1" color="gray">
-                <Kbd size="1">⌘⇧T</Kbd> Start
-              </Text>
-              <Text size="1" color="gray">
-                <Kbd size="1">⌘⇧M</Kbd> Mute
-              </Text>
+                  <span>{bgmOn ? 'Keep BGM' : 'Muted'}</span>
+                </Button>
+              </Tooltip>
             </Flex>
           </Flex>
         </div>
@@ -350,7 +375,7 @@ export const Stage: React.FC<StageProps> = ({ controller, snapshot, onOpenPicker
 
       {stageMode === 'status' && !paused && (
         <div className="stage-overlay stage-overlay-scrim">
-          <Card size="2" style={{ maxWidth: 420 }}>
+          <Card size="2" style={{ maxWidth: 380 }}>
             <Flex direction="column" align="center" gap="3" style={{ textAlign: 'center' }}>
               <Flex align="center" gap="2">
                 {(stageMessage.startsWith('Connecting') || stageMessage.startsWith('Waiting for video frames')) && (
@@ -362,20 +387,43 @@ export const Stage: React.FC<StageProps> = ({ controller, snapshot, onOpenPicker
               </Flex>
               {stageMessage.startsWith('Waiting for video frames') && (
                 <Text size="1" color="gray">
-                  Press Play if paused, or choose Whole Window in the source menu.
+                  Play the video, or switch to Whole Window.
                 </Text>
               )}
-              {showYoutubeRetry && (
-                <Button
-                  size="2"
-                  variant="soft"
-                  color="teal"
-                  onClick={() => controller.retryYoutubeCapture()}
-                  style={{ cursor: 'pointer' }}
-                >
-                  <RefreshCw size={14} strokeWidth={1.75} aria-hidden="true" />
-                  Retry connection
-                </Button>
+              {(showYoutubeRetry ||
+                (stageMessage.startsWith('Waiting for video frames') &&
+                  selectedApp &&
+                  controller.browserBundleForApp(selectedApp) &&
+                  snapshot.videoPreset === 'player')) && (
+                <Flex align="center" gap="2">
+                  {showYoutubeRetry && (
+                    <Button
+                      size="2"
+                      variant="soft"
+                      color="teal"
+                      onClick={() => controller.retryYoutubeCapture()}
+                      style={{ cursor: 'pointer' }}
+                    >
+                      <RefreshCw size={14} strokeWidth={1.75} aria-hidden="true" />
+                      Retry
+                    </Button>
+                  )}
+                  {stageMessage.startsWith('Waiting for video frames') &&
+                    selectedApp &&
+                    controller.browserBundleForApp(selectedApp) &&
+                    snapshot.videoPreset === 'player' && (
+                      <Button
+                        size="2"
+                        variant="soft"
+                        color="gray"
+                        onClick={() => void controller.chooseBrowserSource(selectedApp, 'window')}
+                        style={{ cursor: 'pointer' }}
+                      >
+                        <Monitor size={14} strokeWidth={1.75} aria-hidden="true" />
+                        Whole Window
+                      </Button>
+                    )}
+                </Flex>
               )}
             </Flex>
           </Card>

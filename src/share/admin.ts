@@ -208,7 +208,7 @@ export const ADMIN_HTML = `<!doctype html>
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Live Translate — Settings</title>
+    <title>Live Translate — Server</title>
     <link rel="icon" type="image/png" sizes="128x128" href="./favicon.png">
     <link rel="apple-touch-icon" href="./favicon.png">
     <link rel="stylesheet" href="./admin.css">
@@ -218,26 +218,26 @@ export const ADMIN_HTML = `<!doctype html>
     <div class="page">
       <header class="header">
         <div class="title-wrap">
-          <img class="brand-icon" src="./favicon.png" alt="Live Translate" width="42" height="42">
-          <div>
-            <h1>Live Translate</h1>
-            <p class="subtitle">Manage Soniox API key and desktop server access.</p>
-          </div>
+          <img class="brand-icon" src="./favicon.png" alt="Live Translate" width="36" height="36">
+          <h1>Live Translate</h1>
         </div>
-        <span id="status-pill" class="status-pill" data-state="loading">Checking…</span>
+        <div class="header-status">
+          <span id="status-pill" class="status-pill" data-state="loading">Checking…</span>
+          <button id="retry-load" type="button" class="btn-secondary btn-sm" hidden>Retry</button>
+        </div>
       </header>
 
       <section class="card" aria-labelledby="connect-heading">
         <div class="card-head">
-          <h2 id="connect-heading">Desktop Quick Connect</h2>
-          <p class="hint">Paste these into Live Translator → Settings → Engine &amp; Keys → Translation Server.</p>
+          <h2 id="connect-heading">Desktop Connect</h2>
+          <p class="hint">Paste into Settings → Engine &amp; Keys.</p>
         </div>
 
         <div class="field-row">
-          <label for="server-url">Server Address</label>
+          <label for="server-url">Server URL</label>
           <div class="copy-group">
             <input id="server-url" type="text" readonly>
-            <button id="copy-url" type="button" class="btn-secondary">Copy</button>
+            <button id="copy-url" type="button" class="btn-secondary" data-label="Copy" title="Copy URL">Copy</button>
           </div>
         </div>
 
@@ -245,18 +245,17 @@ export const ADMIN_HTML = `<!doctype html>
           <label for="access-token">Access Token</label>
           <div class="copy-group token-group">
             <input id="access-token" type="password" readonly>
-            <button id="toggle-token" type="button" class="btn-secondary">Show</button>
-            <button id="copy-token" type="button" class="btn-secondary">Copy</button>
-            <button id="rotate-token" type="button" class="btn-danger">Rotate</button>
+            <button id="toggle-token" type="button" class="btn-secondary" title="Show or hide token" disabled>Show</button>
+            <button id="copy-token" type="button" class="btn-secondary" data-label="Copy" title="Copy token" disabled>Copy</button>
+            <button id="rotate-token" type="button" class="btn-danger" title="Disconnects active clients" disabled>Rotate</button>
           </div>
-          <small id="token-hint" class="hint">Auto-generated and persisted automatically. Rotating immediately disconnects clients using the old token.</small>
         </div>
       </section>
 
       <section class="card" aria-labelledby="engine-heading">
-        <div class="card-head">
-          <h2 id="engine-heading">Translation Engine</h2>
-          <p id="storage-hint" class="hint">Changes save and apply immediately without restarting the server.</p>
+        <div class="card-head card-head-row">
+          <h2 id="engine-heading">Engine</h2>
+          <span id="storage-badge" class="chip" hidden></span>
         </div>
 
         <form id="config-form">
@@ -270,9 +269,8 @@ export const ADMIN_HTML = `<!doctype html>
             </div>
 
             <div class="field-row">
-              <label for="soniox-key">Soniox API Key</label>
-              <input id="soniox-key" type="password" autocomplete="off" placeholder="Enter SONIOX_API_KEY">
-              <small id="soniox-hint" class="hint"></small>
+              <label for="soniox-key">API Key</label>
+              <input id="soniox-key" type="password" autocomplete="off" placeholder="Soniox API key">
             </div>
 
             <div class="field-row">
@@ -295,7 +293,7 @@ export const ADMIN_HTML = `<!doctype html>
           </div>
 
           <fieldset class="lang-fieldset">
-            <legend>Default Room Languages</legend>
+            <legend>Room Languages</legend>
             <div class="lang-grid">
 ${LANGUAGE_CHECKBOXES_HTML}
             </div>
@@ -303,7 +301,7 @@ ${LANGUAGE_CHECKBOXES_HTML}
 
           <div class="actions">
             <p id="form-feedback" class="feedback" role="status" aria-live="polite"></p>
-            <button id="save-btn" type="submit" class="btn-primary">Save &amp; Apply</button>
+            <button id="save-btn" type="submit" class="btn-primary" title="Applies immediately" disabled>Save</button>
           </div>
         </form>
       </section>
@@ -313,16 +311,20 @@ ${LANGUAGE_CHECKBOXES_HTML}
 
 export const ADMIN_CSS = `:root {
   color-scheme: dark;
-  --bg: #0b1020;
-  --surface: #151e30;
-  --surface-2: #0e1727;
-  --border: #33415b;
-  --text: #f0f3fb;
-  --muted: #b0bdd2;
-  --accent: #a6bfff;
-  --ok: #82dfad;
-  --warn: #f2d199;
-  --danger: #ffb5ab;
+  --bg: #111318;
+  --surface: #181b22;
+  --surface-2: #12151b;
+  --border: rgba(226, 232, 240, 0.12);
+  --border-strong: rgba(226, 232, 240, 0.22);
+  --text: #eef1f6;
+  --muted: #98a2b3;
+  --accent: #14b8a6;
+  --accent-hover: #2dd4bf;
+  --accent-soft: rgba(20, 184, 166, 0.16);
+  --ok: #5eead4;
+  --warn: #fbbf24;
+  --danger: #f87171;
+  --radius: 10px;
 }
 * { box-sizing: border-box; }
 html { min-height: 100%; background: var(--bg); }
@@ -330,18 +332,18 @@ body {
   min-height: 100vh;
   margin: 0;
   color: var(--text);
-  background: var(--bg);
-  font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background: radial-gradient(ellipse 75% 45% at 50% 0%, rgba(20, 184, 166, 0.08), transparent 70%), var(--bg);
+  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 }
 button, input, select { font: inherit; }
 button { cursor: pointer; }
 [hidden] { display: none !important; }
 .page {
-  width: min(100% - 32px, 760px);
+  width: min(100% - 32px, 680px);
   margin: 0 auto;
-  padding: 24px 0 40px;
+  padding: 28px 0 44px;
   display: grid;
-  gap: 12px;
+  gap: 14px;
 }
 .header {
   display: flex;
@@ -355,21 +357,25 @@ button { cursor: pointer; }
   align-items: center;
   gap: 10px;
 }
+.header-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .brand-icon {
-  width: 36px;
-  height: 36px;
+  width: 34px;
+  height: 34px;
   border-radius: 8px;
   display: block;
   flex-shrink: 0;
 }
-h1 { margin: 0; font-size: 20px; }
-h2 { margin: 0; font-size: 16px; }
-.subtitle { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+h1 { margin: 0; font-size: 19px; font-weight: 600; letter-spacing: -0.01em; }
+h2 { margin: 0; font-size: 15px; font-weight: 600; }
 .status-pill {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 4px 9px;
+  gap: 7px;
+  padding: 4px 10px;
   border-radius: 999px;
   font-size: 12px;
   font-weight: 600;
@@ -384,22 +390,29 @@ h2 { margin: 0; font-size: 16px; }
   border-radius: 50%;
   background: currentColor;
 }
-.status-pill[data-state='ready'] { color: var(--ok); border-color: rgba(130, 223, 173, 0.35); }
-.status-pill[data-state='needs-key'] { color: var(--warn); border-color: rgba(242, 209, 153, 0.35); }
-.status-pill[data-state='error'] { color: var(--danger); border-color: rgba(255, 181, 171, 0.35); }
+.status-pill[data-state='ready'] { color: var(--ok); border-color: rgba(94, 234, 212, 0.32); }
+.status-pill[data-state='needs-key'] { color: var(--warn); border-color: rgba(251, 191, 36, 0.32); }
+.status-pill[data-state='error'] { color: var(--danger); border-color: rgba(248, 113, 113, 0.36); }
 .card {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 12px 14px;
+  border-radius: var(--radius);
+  padding: 16px;
   display: grid;
+  gap: 12px;
+}
+.card-head { display: grid; gap: 2px; }
+.card-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 10px;
 }
 .subcard {
   border-top: 1px solid var(--border);
-  padding-top: 8px;
+  padding-top: 12px;
   display: grid;
-  gap: 8px;
+  gap: 10px;
 }
 .subcard-head {
   display: flex;
@@ -420,8 +433,9 @@ h2 { margin: 0; font-size: 16px; }
   font-weight: 600;
   padding: 2px 8px;
   border-radius: 999px;
-  background: rgba(166, 191, 255, 0.12);
+  background: rgba(226, 232, 240, 0.08);
   color: var(--muted);
+  cursor: default;
 }
 .saved-badge {
   font-size: 11.5px;
@@ -429,9 +443,9 @@ h2 { margin: 0; font-size: 16px; }
   padding: 2px 9px;
   border-radius: 999px;
   color: var(--ok);
-  background: rgba(130, 223, 173, 0.14);
+  background: var(--accent-soft);
 }
-.field-label { font-size: 13px; font-weight: 600; color: var(--text); }
+.field-label { font-size: 13px; font-weight: 500; color: var(--muted); }
 .segmented {
   display: inline-grid;
   grid-auto-flow: column;
@@ -440,7 +454,7 @@ h2 { margin: 0; font-size: 16px; }
   max-width: 100%;
   gap: 2px;
   padding: 2px;
-  border-radius: 7px;
+  border-radius: 8px;
   background: var(--surface-2);
   border: 1px solid var(--border);
 }
@@ -451,13 +465,14 @@ h2 { margin: 0; font-size: 16px; }
   color: var(--muted);
   font-size: 12.5px;
   font-weight: 600;
-  padding: 6px 10px;
-  border-radius: 5px;
+  padding: 5px 10px;
+  border-radius: 6px;
   text-align: center;
+  transition: background-color 0.12s ease, color 0.12s ease;
 }
 .speed-option input:checked + .seg-btn {
-  background: #233a5c;
-  color: var(--text);
+  background: var(--accent-soft);
+  color: var(--ok);
 }
 .speed-segments { display: inline-flex; flex-wrap: wrap; }
 .speed-option { position: relative; cursor: pointer; }
@@ -476,27 +491,27 @@ h2 { margin: 0; font-size: 16px; }
   .speed-option input:checked + .seg-btn { outline: 1px solid Highlight; outline-offset: -1px; }
   .speed-option input:focus-visible + .seg-btn { outline: 2px dashed Highlight; }
 }
-.card-head { display: grid; gap: 2px; }
 .hint { margin: 0; color: var(--muted); font-size: 12.5px; }
-form { display: grid; gap: 10px; }
+form { display: grid; gap: 12px; }
 .field-row {
   display: grid;
-  grid-template-columns: 10rem minmax(0, 1fr);
+  grid-template-columns: 9.5rem minmax(0, 1fr);
   align-items: center;
-  gap: 3px 10px;
+  gap: 4px 12px;
 }
-.field-row > .hint { grid-column: 2; }
-label, legend { font-size: 13px; font-weight: 600; color: var(--text); }
+label, legend { font-size: 13px; font-weight: 500; color: var(--muted); }
 input[type='text'], input[type='password'], input[type='url'] {
   width: 100%;
   min-width: 0;
-  min-height: 32px;
-  padding: 5px 9px;
+  min-height: 34px;
+  padding: 6px 10px;
   color: var(--text);
   background: var(--surface-2);
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: 7px;
+  transition: border-color 0.12s ease;
 }
+input:hover:not(:disabled) { border-color: var(--border-strong); }
 input:focus-visible, button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
@@ -504,82 +519,92 @@ input:focus-visible, button:focus-visible {
 .copy-group {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
 }
 .copy-group input {
   flex: 1;
   min-width: 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 13px;
+  font-size: 12.5px;
 }
 .btn-primary, .btn-secondary, .btn-danger {
-  min-height: 32px;
-  padding: 0 10px;
-  border-radius: 6px;
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: 7px;
   font-size: 13px;
   font-weight: 600;
   white-space: nowrap;
+  transition: background-color 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
 }
+.btn-sm { min-height: 28px; padding: 0 10px; font-size: 12px; }
 .btn-primary {
-  background: #b9ccff;
-  color: #0b1020;
+  background: var(--accent);
+  color: #061816;
   border: 0;
 }
-.btn-primary:hover:not(:disabled) { background: #d0ddff; }
+.btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
 .btn-secondary {
-  background: #203655;
+  background: rgba(226, 232, 240, 0.08);
   color: var(--text);
-  border: 1px solid #526a91;
+  border: 1px solid var(--border);
 }
-.btn-secondary:hover:not(:disabled) { background: #294469; }
+.btn-secondary:hover:not(:disabled) { background: rgba(226, 232, 240, 0.14); border-color: var(--border-strong); }
 .btn-danger {
-  background: rgba(229, 72, 77, 0.16);
+  background: rgba(248, 113, 113, 0.14);
   color: var(--danger);
-  border: 1px solid rgba(255, 181, 171, 0.35);
+  border: 1px solid rgba(248, 113, 113, 0.3);
 }
-.btn-danger:hover:not(:disabled) { background: rgba(229, 72, 77, 0.28); }
-button:disabled { opacity: 0.55; cursor: not-allowed; }
+.btn-danger:hover:not(:disabled) { background: rgba(248, 113, 113, 0.24); }
+button:disabled { opacity: 0.48; cursor: not-allowed; }
 .lang-fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 .lang-grid {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
-  margin-top: 4px;
+  gap: 6px;
+  margin-top: 6px;
 }
 .lang-chip {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  padding: 5px 8px;
-  border-radius: 6px;
+  padding: 5px 10px;
+  border-radius: 7px;
   background: var(--surface-2);
   border: 1px solid var(--border);
+  color: var(--text);
   font-weight: 500;
   cursor: pointer;
+  transition: border-color 0.12s ease, background-color 0.12s ease;
 }
+.lang-chip:hover { border-color: var(--border-strong); }
 .lang-chip input { accent-color: var(--accent); margin: 0; }
 .actions {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding-top: 8px;
+  gap: 10px;
+  padding-top: 10px;
   border-top: 1px solid var(--border);
 }
-.feedback { margin: 0; font-size: 13px; color: var(--ok); }
+.feedback { margin: 0; font-size: 13px; color: var(--ok); min-height: 1.4em; }
 .feedback[data-error='true'] { color: var(--danger); }
 @media (max-width: 540px) {
-  .page { padding-top: 14px; }
+  .page { padding-top: 16px; }
   .field-row { grid-template-columns: minmax(0, 1fr); }
-  .field-row > .hint { grid-column: 1; }
   .token-group { flex-wrap: wrap; }
   .token-group input { flex-basis: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .seg-btn, input, .btn-primary, .btn-secondary, .btn-danger, .lang-chip {
+    transition: none;
+  }
 }
 `;
 
 export const ADMIN_JS = `'use strict';
 
 const statusPill = document.getElementById('status-pill');
+const retryLoadBtn = document.getElementById('retry-load');
 const serverUrlInput = document.getElementById('server-url');
 const accessTokenInput = document.getElementById('access-token');
 const copyUrlBtn = document.getElementById('copy-url');
@@ -587,11 +612,9 @@ const toggleTokenBtn = document.getElementById('toggle-token');
 const copyTokenBtn = document.getElementById('copy-token');
 const rotateTokenBtn = document.getElementById('rotate-token');
 const form = document.getElementById('config-form');
-const storageHint = document.getElementById('storage-hint');
-const tokenHint = document.getElementById('token-hint');
+const storageBadge = document.getElementById('storage-badge');
 const sonioxSaved = document.getElementById('soniox-saved');
 const sonioxInput = document.getElementById('soniox-key');
-const sonioxHint = document.getElementById('soniox-hint');
 const speedGroup = document.getElementById('tts-speed');
 const speedCustom = document.getElementById('tts-speed-custom');
 const speedOptions = [...speedGroup.querySelectorAll('input')];
@@ -603,12 +626,63 @@ serverUrlInput.value = baseUrl;
 
 let currentToken = '';
 let preferredSpeed = ${SONIOX_CONFIG.DEFAULT_TTS_SPEED};
+let configLoaded = false;
+let busy = false;
 let rotateArmed = false;
 let rotateTimer = null;
+let feedbackTimer = null;
+const copyTimers = new WeakMap();
 
 function setFeedback(text, isError = false) {
+  clearTimeout(feedbackTimer);
+  feedbackTimer = null;
   feedback.textContent = text;
   feedback.dataset.error = isError ? 'true' : 'false';
+  if (text && !isError) {
+    feedbackTimer = setTimeout(() => {
+      if (feedback.textContent === text) feedback.textContent = '';
+    }, 3500);
+  }
+}
+
+function setControlsReady(ready) {
+  configLoaded = ready;
+  toggleTokenBtn.disabled = !ready || !currentToken;
+  copyTokenBtn.disabled = !ready || !currentToken;
+  rotateTokenBtn.disabled = !ready || busy;
+  saveBtn.disabled = !ready || busy;
+}
+
+async function fetchJson(url, options) {
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timeout = controller ? setTimeout(() => controller.abort(), 12000) : null;
+  try {
+    const res = await fetch(
+      url,
+      controller ? { ...options, signal: controller.signal } : options,
+    );
+    if (res.status === 401) {
+      location.reload();
+      return null;
+    }
+    let data = {};
+    try {
+      data = await res.json();
+    } catch {
+      data = {};
+    }
+    if (!res.ok) {
+      throw new Error(data.error || ('Request failed (' + res.status + ')'));
+    }
+    return data;
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      throw new Error('Request timed out.');
+    }
+    throw err;
+  } finally {
+    if (timeout !== null) clearTimeout(timeout);
+  }
 }
 
 function renderSpeed() {
@@ -629,22 +703,21 @@ function applyConfig(cfg) {
   accessTokenInput.value = currentToken;
 
   statusPill.dataset.state = cfg.configured ? 'ready' : 'needs-key';
-  statusPill.textContent = cfg.configured ? 'Ready' : 'Needs Soniox API Key';
+  statusPill.textContent = cfg.configured ? 'Ready' : 'Needs API key';
+  retryLoadBtn.hidden = true;
 
-  const where = cfg.storage === 'redis' ? 'in Redis (encrypted)' : 'on disk';
-  storageHint.textContent = cfg.storage === 'redis'
-    ? 'Encrypted in Redis — persists across redeploys and syncs across replicas immediately.'
-    : 'Stored on local disk (.data/live-translate) — use Redis or Devtools Backup & Restore to persist across redeploys.';
-  tokenHint.textContent = 'Auto-generated and stored ' + where + '. Rotating immediately disconnects clients using the old token.';
+  const isRedis = cfg.storage === 'redis';
+  storageBadge.hidden = false;
+  storageBadge.textContent = isRedis ? 'Redis' : 'Local disk';
+  storageBadge.title = isRedis
+    ? 'Encrypted in Redis'
+    : 'Local disk — back up before redeploy';
 
   sonioxSaved.hidden = !cfg.hasSonioxKey;
   sonioxInput.value = '';
   sonioxInput.placeholder = cfg.hasSonioxKey
-    ? '•••••••• (saved — enter new key to replace)'
-    : 'Enter SONIOX_API_KEY';
-  sonioxHint.textContent = cfg.hasSonioxKey
-    ? 'Soniox API key is saved ' + where + '.'
-    : 'Required for real-time STT translation and voice output.';
+    ? 'Saved (enter to replace)'
+    : 'Soniox API key';
 
   preferredSpeed = Number(cfg.ttsSpeed) || ${SONIOX_CONFIG.DEFAULT_TTS_SPEED};
   renderSpeed();
@@ -653,6 +726,8 @@ function applyConfig(cfg) {
   for (const box of form.querySelectorAll('input[name="languages"]')) {
     box.checked = selectedLangs.has(box.value);
   }
+
+  setControlsReady(true);
 }
 
 speedGroup.addEventListener('change', (event) => {
@@ -660,13 +735,32 @@ speedGroup.addEventListener('change', (event) => {
 });
 
 async function copyText(text, btn) {
+  if (!text) return;
   try {
-    await navigator.clipboard.writeText(text);
-    const prev = btn.textContent;
+    if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else if (typeof document.execCommand === 'function') {
+      const tmp = document.createElement('textarea');
+      tmp.value = text;
+      tmp.setAttribute('readonly', '');
+      tmp.style.position = 'fixed';
+      tmp.style.opacity = '0';
+      document.body.appendChild(tmp);
+      tmp.select();
+      const copied = document.execCommand('copy');
+      document.body.removeChild(tmp);
+      if (!copied) throw new Error('Copy failed');
+    } else {
+      throw new Error('Clipboard unavailable');
+    }
+    const baseLabel = (btn.dataset && btn.dataset.label) || 'Copy';
     btn.textContent = 'Copied';
-    setTimeout(() => { btn.textContent = prev; }, 1400);
+    clearTimeout(copyTimers.get(btn));
+    copyTimers.set(btn, setTimeout(() => {
+      btn.textContent = baseLabel;
+    }, 1400));
   } catch {
-    setFeedback('Could not copy to clipboard.', true);
+    setFeedback('Could not copy.', true);
   }
 }
 
@@ -679,9 +773,10 @@ toggleTokenBtn.addEventListener('click', () => {
 });
 
 rotateTokenBtn.addEventListener('click', async () => {
+  if (!configLoaded || busy) return;
   if (!rotateArmed) {
     rotateArmed = true;
-    rotateTokenBtn.textContent = 'Confirm Rotate';
+    rotateTokenBtn.textContent = 'Confirm?';
     clearTimeout(rotateTimer);
     rotateTimer = setTimeout(() => {
       rotateArmed = false;
@@ -691,69 +786,82 @@ rotateTokenBtn.addEventListener('click', async () => {
   }
   rotateArmed = false;
   clearTimeout(rotateTimer);
+  busy = true;
   rotateTokenBtn.textContent = 'Rotating…';
-  rotateTokenBtn.disabled = true;
+  setControlsReady(true);
+  setFeedback('');
   try {
-    const res = await fetch('./api/rotate-token', {
+    const data = await fetchJson('./api/rotate-token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: '{}',
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Could not rotate token.');
+    if (!data) return;
     applyConfig(data);
-    setFeedback('Access token rotated and applied.');
+    setFeedback('Token rotated.');
   } catch (err) {
-    setFeedback(err.message || 'Could not rotate token.', true);
+    setFeedback((err && err.message) || 'Could not rotate token.', true);
   } finally {
+    busy = false;
     rotateTokenBtn.textContent = 'Rotate';
-    rotateTokenBtn.disabled = false;
+    setControlsReady(configLoaded);
   }
 });
 
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
-  saveBtn.disabled = true;
+  if (!configLoaded || busy) return;
+  const languages = [...form.querySelectorAll('input[name="languages"]:checked')].map((b) => b.value);
+  if (!languages.length) {
+    setFeedback('Select at least one language.', true);
+    return;
+  }
+  busy = true;
+  saveBtn.textContent = 'Saving…';
+  setControlsReady(true);
   setFeedback('');
   try {
-    const languages = [...form.querySelectorAll('input[name="languages"]:checked')].map((b) => b.value);
     const payload = {
       ttsSpeed: preferredSpeed,
       languages,
     };
     if (sonioxInput.value.trim()) payload.sonioxApiKey = sonioxInput.value.trim();
 
-    const res = await fetch('./api/config', {
+    const data = await fetchJson('./api/config', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Could not save settings.');
+    if (!data) return;
     applyConfig(data);
-    setFeedback(data.configured ? 'Settings saved and applied live.' : 'Settings saved (enter Soniox API key to activate).');
+    setFeedback(data.configured ? 'Saved.' : 'Saved — add API key to start.');
   } catch (err) {
-    setFeedback(err.message || 'Could not save settings.', true);
+    setFeedback((err && err.message) || 'Could not save.', true);
   } finally {
-    saveBtn.disabled = false;
+    busy = false;
+    saveBtn.textContent = 'Save';
+    setControlsReady(configLoaded);
   }
 });
 
 async function load() {
+  statusPill.dataset.state = 'loading';
+  statusPill.textContent = 'Checking…';
+  retryLoadBtn.hidden = true;
+  setControlsReady(false);
   try {
-    const res = await fetch('./api/config', { cache: 'no-store' });
-    if (res.status === 401) {
-      location.reload();
-      return;
-    }
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Unable to load configuration.');
+    const data = await fetchJson('./api/config', { cache: 'no-store' });
+    if (!data) return;
     applyConfig(data);
+    setFeedback('');
   } catch (err) {
     statusPill.dataset.state = 'error';
-    statusPill.textContent = 'Error';
-    setFeedback(err.message || 'Unable to load configuration.', true);
+    statusPill.textContent = 'Offline';
+    retryLoadBtn.hidden = false;
+    setFeedback((err && err.message) || 'Unable to load settings.', true);
   }
 }
+
+retryLoadBtn.addEventListener('click', () => void load());
 
 void load();`;

@@ -1,13 +1,14 @@
 import React, { useState } from 'react';
 import {
   Badge,
-  Box,
   Button,
   Flex,
   IconButton,
+  Popover,
   Select,
   Separator,
   Spinner,
+  Text,
   Tooltip,
 } from '@radix-ui/themes';
 import {
@@ -73,6 +74,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   const inRoom = Boolean(roomState?.language);
   const isSticky = viewMode === 'sticky';
   const showStickyButton = state?.platform === 'darwin';
+  const stickySupported = controller.appSupportsSticky(snapshot.selectedApp);
   const busy = startStopPending !== null || pausePending !== null;
 
   const badgeColor: 'teal' | 'amber' | 'red' | 'gray' =
@@ -133,113 +135,94 @@ export const TopBar: React.FC<TopBarProps> = ({
           <>
             <Flex align="center" gap="1" className="no-drag" style={{ flexShrink: 0 }}>
               {syncStatus.syncLabel && (
-                <>
-                  <Tooltip
-                    content={
-                      <Box style={{ whiteSpace: 'pre-line', fontSize: 11, lineHeight: 1.45 }}>
-                        {syncStatus.syncTooltip}
-                      </Box>
-                    }
-                  >
-                    <Badge
-                      size="2"
-                      variant="soft"
-                      color={badgeColor}
-                      className="tabular-nums"
-                      style={{ height: 32, padding: '0 10px', cursor: 'default' }}
-                    >
-                      {syncStatus.severity === 'synced' ? (
-                        <Check size={13} strokeWidth={2.1} aria-hidden="true" />
-                      ) : syncStatus.severity === 'warn' ? (
-                        <RefreshCw size={12} strokeWidth={1.9} aria-hidden="true" />
-                      ) : (
-                        <AlertTriangle size={13} strokeWidth={1.9} aria-hidden="true" />
-                      )}
-                      <span>{syncStatus.syncLabel}</span>
-                    </Badge>
-                  </Tooltip>
-
-                  <Flex
-                    align="center"
-                    role="group"
-                    aria-label="Audio timing offset"
-                    style={{
-                      height: 32,
-                      padding: '0 2px',
-                      gap: 2,
-                      borderRadius: 'var(--radius-3)',
-                      background: 'var(--gray-a3)',
-                    }}
-                  >
-                    <Tooltip content="Click if Audio comes late">
-                      <IconButton
-                        type="button"
-                        size="1"
-                        variant="ghost"
-                        color="gray"
-                        aria-label="Click if Audio comes late"
-                        disabled={audioSyncOffsetMs <= AUDIO_SYNC_OFFSET_MIN_MS}
-                        onClick={() => controller.adjustAudioSyncOffsetMs(-AUDIO_SYNC_OFFSET_STEP_MS)}
-                        style={{ margin: 0, width: 26, height: 26, cursor: 'pointer' }}
-                      >
-                        <Minus size={13} strokeWidth={2} aria-hidden="true" />
-                      </IconButton>
-                    </Tooltip>
-                    <Tooltip
-                      content={
-                        audioSyncOffsetMs === 0
-                          ? 'Audio timing offset (0.0s) — adjust if source audio is out of sync with video'
-                          : `Reset audio timing offset (${formatAudioSyncOffset(audioSyncOffsetMs)} → 0.0s)`
-                      }
-                    >
+                <Popover.Root>
+                  <Tooltip content={`${syncStatus.syncTooltip} · Click to nudge`}>
+                    <Popover.Trigger>
                       <Button
                         type="button"
-                        size="1"
-                        variant={audioSyncOffsetMs !== 0 ? 'soft' : 'ghost'}
-                        color={audioSyncOffsetMs !== 0 ? 'teal' : 'gray'}
+                        size="2"
+                        variant="soft"
+                        color={badgeColor}
                         className="tabular-nums"
-                        disabled={audioSyncOffsetMs === 0}
-                        onClick={() => controller.resetAudioSyncOffset()}
-                        style={{
-                          margin: 0,
-                          height: 26,
-                          padding: '0 7px',
-                          gap: 4,
-                          cursor: audioSyncOffsetMs !== 0 ? 'pointer' : 'default',
-                        }}
+                        aria-label="Audio sync status and timing"
+                        style={{ height: 32, padding: '0 10px', cursor: 'pointer' }}
                       >
-                        {audioSyncOffsetMs !== 0 && (
-                          <RotateCcw size={11} strokeWidth={2} aria-hidden="true" />
+                        {syncStatus.severity === 'synced' ? (
+                          <Check size={13} strokeWidth={2.1} aria-hidden="true" />
+                        ) : syncStatus.severity === 'warn' ? (
+                          <RefreshCw size={12} strokeWidth={1.9} aria-hidden="true" />
+                        ) : (
+                          <AlertTriangle size={13} strokeWidth={1.9} aria-hidden="true" />
                         )}
-                        <span>{formatAudioSyncOffset(audioSyncOffsetMs)}</span>
+                        <span>
+                          {audioSyncOffsetMs !== 0
+                            ? `${syncStatus.syncLabel} ${formatAudioSyncOffset(audioSyncOffsetMs)}`
+                            : syncStatus.syncLabel}
+                        </span>
                       </Button>
-                    </Tooltip>
-                    <Tooltip content="Click if Audio comes early">
-                      <IconButton
-                        type="button"
-                        size="1"
-                        variant="ghost"
-                        color="gray"
-                        aria-label="Click if Audio comes early"
-                        disabled={audioSyncOffsetMs >= AUDIO_SYNC_OFFSET_MAX_MS}
-                        onClick={() => controller.adjustAudioSyncOffsetMs(AUDIO_SYNC_OFFSET_STEP_MS)}
-                        style={{ margin: 0, width: 26, height: 26, cursor: 'pointer' }}
-                      >
-                        <Plus size={13} strokeWidth={2} aria-hidden="true" />
-                      </IconButton>
-                    </Tooltip>
-                  </Flex>
-                </>
+                    </Popover.Trigger>
+                  </Tooltip>
+
+                  <Popover.Content align="end" sideOffset={8} className="no-drag" style={{ padding: 12, width: 224 }}>
+                    <Flex direction="column" gap="2">
+                      <Flex align="center" justify="between" gap="2">
+                        <Text size="1" weight="medium" color="gray">
+                          Audio timing
+                        </Text>
+                        {audioSyncOffsetMs !== 0 && (
+                          <Button
+                            type="button"
+                            size="1"
+                            variant="ghost"
+                            color="teal"
+                            onClick={() => controller.resetAudioSyncOffset()}
+                            style={{ cursor: 'pointer' }}
+                          >
+                            <RotateCcw size={11} strokeWidth={2} aria-hidden="true" />
+                            Reset
+                          </Button>
+                        )}
+                      </Flex>
+                      <Flex align="center" justify="between" gap="2" role="group" aria-label="Audio timing offset">
+                        <Tooltip content="Audio late (−0.1s)">
+                          <IconButton
+                            type="button"
+                            size="1"
+                            variant="soft"
+                            color="gray"
+                            aria-label="Audio late (−0.1s)"
+                            disabled={audioSyncOffsetMs <= AUDIO_SYNC_OFFSET_MIN_MS}
+                            onClick={() => controller.adjustAudioSyncOffsetMs(-AUDIO_SYNC_OFFSET_STEP_MS)}
+                            style={{ cursor: 'pointer' }}
+                          >
+                            <Minus size={13} strokeWidth={2} aria-hidden="true" />
+                          </IconButton>
+                        </Tooltip>
+                        <Text size="2" weight="medium" className="tabular-nums">
+                          {formatAudioSyncOffset(audioSyncOffsetMs)}
+                        </Text>
+                        <Tooltip content="Audio early (+0.1s)">
+                          <IconButton
+                            type="button"
+                            size="1"
+                            variant="soft"
+                            color="gray"
+                            aria-label="Audio early (+0.1s)"
+                            disabled={audioSyncOffsetMs >= AUDIO_SYNC_OFFSET_MAX_MS}
+                            onClick={() => controller.adjustAudioSyncOffsetMs(AUDIO_SYNC_OFFSET_STEP_MS)}
+                            style={{ cursor: 'pointer' }}
+                          >
+                            <Plus size={13} strokeWidth={2} aria-hidden="true" />
+                          </IconButton>
+                        </Tooltip>
+                      </Flex>
+                    </Flex>
+                  </Popover.Content>
+                </Popover.Root>
               )}
 
               {syncStatus.delayLabel && (
-                <Tooltip
-                  content={
-                    <Box style={{ whiteSpace: 'pre-line', fontSize: 11, lineHeight: 1.45 }}>
-                      {syncStatus.delayTooltip}
-                    </Box>
-                  }
-                >
+                <Tooltip content={syncStatus.delayTooltip}>
                   <Badge
                     size="2"
                     variant="soft"
@@ -254,13 +237,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               )}
 
               {syncStatus.fpsLabel && (
-                <Tooltip
-                  content={
-                    <Box style={{ whiteSpace: 'pre-line', fontSize: 11, lineHeight: 1.45 }}>
-                      {syncStatus.fpsTooltip}
-                    </Box>
-                  }
-                >
+                <Tooltip content={syncStatus.fpsTooltip}>
                   <Badge
                     size="2"
                     variant="soft"
@@ -334,32 +311,34 @@ export const TopBar: React.FC<TopBarProps> = ({
             </Button>
           )}
 
-          <Button
-            size="2"
-            variant="solid"
-            color={running || startStopPending === 'stopping' ? 'red' : 'teal'}
-            disabled={busy}
-            onClick={() => void handleStartStop()}
-            style={{ minWidth: 88, cursor: busy ? 'wait' : 'pointer' }}
-            aria-busy={startStopPending !== null}
-          >
-            {startStopPending ? (
-              <Spinner size="1" />
-            ) : running ? (
-              <Square size={13} strokeWidth={2.2} fill="currentColor" aria-hidden="true" />
-            ) : (
-              <Play size={13} strokeWidth={2.2} fill="currentColor" aria-hidden="true" />
-            )}
-            <span>
-              {startStopPending === 'starting'
-                ? 'Starting…'
-                : startStopPending === 'stopping'
-                  ? 'Stopping…'
-                  : running
-                    ? 'Stop'
-                    : 'Start'}
-            </span>
-          </Button>
+          <Tooltip content={running ? 'Stop (⌘⇧T)' : 'Start (⌘⇧T)'}>
+            <Button
+              size="2"
+              variant="solid"
+              color={running || startStopPending === 'stopping' ? 'red' : 'teal'}
+              disabled={busy}
+              onClick={() => void handleStartStop()}
+              style={{ minWidth: 88, cursor: busy ? 'wait' : 'pointer' }}
+              aria-busy={startStopPending !== null}
+            >
+              {startStopPending ? (
+                <Spinner size="1" />
+              ) : running ? (
+                <Square size={13} strokeWidth={2.2} fill="currentColor" aria-hidden="true" />
+              ) : (
+                <Play size={13} strokeWidth={2.2} fill="currentColor" aria-hidden="true" />
+              )}
+              <span>
+                {startStopPending === 'starting'
+                  ? 'Starting…'
+                  : startStopPending === 'stopping'
+                    ? 'Stopping…'
+                    : running
+                      ? 'Stop'
+                      : 'Start'}
+              </span>
+            </Button>
+          </Tooltip>
         </Flex>
 
         <Separator orientation="vertical" size="1" style={{ height: 16 }} />
@@ -368,29 +347,33 @@ export const TopBar: React.FC<TopBarProps> = ({
           <Tooltip
             content={
               isSticky
-                ? 'Back to Cinema window (⌘⇧O)'
-                : 'Stick to Video overlay (⌘⇧O)'
+                ? 'Cinema view (⌘⇧O)'
+                : stickySupported
+                  ? 'Stick to Video (⌘⇧O)'
+                  : 'Stick to Video · Chrome, Edge, or Zoom'
             }
           >
-            <IconButton
-              size="2"
-              variant={isSticky ? 'soft' : 'ghost'}
-              color={isSticky ? 'teal' : 'gray'}
-              className="no-drag"
-              aria-label={isSticky ? 'Exit stick to video' : 'Stick to video'}
-              onClick={() => void controller.setViewMode(isSticky ? 'cinema' : 'sticky')}
-              style={{ cursor: 'pointer' }}
-            >
-              <PictureInPicture2 size={16} strokeWidth={1.75} aria-hidden="true" />
-            </IconButton>
+            <span className="no-drag" style={{ display: 'inline-flex' }}>
+              <IconButton
+                size="2"
+                variant={isSticky ? 'soft' : 'ghost'}
+                color={isSticky ? 'teal' : 'gray'}
+                disabled={!isSticky && !stickySupported}
+                aria-label={isSticky ? 'Cinema view' : 'Stick to video'}
+                onClick={() => void controller.setViewMode(isSticky ? 'cinema' : 'sticky')}
+                style={{ cursor: !isSticky && !stickySupported ? 'not-allowed' : 'pointer' }}
+              >
+                <PictureInPicture2 size={16} strokeWidth={1.75} aria-hidden="true" />
+              </IconButton>
+            </span>
           </Tooltip>
         )}
 
         <Tooltip
           content={
             inRoom && roomState?.language
-              ? `Room: ${LANG_DISPLAY_NAMES[roomState.language]}`
-              : 'Translation Rooms'
+              ? `Room · ${LANG_DISPLAY_NAMES[roomState.language]}`
+              : 'Rooms'
           }
         >
           <IconButton
@@ -398,7 +381,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             variant={inRoom ? 'soft' : 'ghost'}
             color={inRoom ? 'teal' : 'gray'}
             className="no-drag"
-            aria-label="Translation rooms"
+            aria-label="Rooms"
             onClick={onOpenRooms}
             style={{ position: 'relative', cursor: 'pointer' }}
           >
@@ -412,13 +395,13 @@ export const TopBar: React.FC<TopBarProps> = ({
           </IconButton>
         </Tooltip>
 
-        <Tooltip content="Settings & Usage">
+        <Tooltip content="Settings">
           <IconButton
             size="2"
             variant="ghost"
             color="gray"
             className="no-drag"
-            aria-label="Settings and usage"
+            aria-label="Settings"
             onClick={() => onOpenSettings('controls')}
             style={{ cursor: 'pointer' }}
           >
