@@ -352,9 +352,19 @@ export const Stage: React.FC<StageProps> = ({ controller, snapshot, onOpenPicker
         <div className="stage-overlay stage-overlay-scrim">
           <Card size="2" style={{ maxWidth: 420 }}>
             <Flex direction="column" align="center" gap="3" style={{ textAlign: 'center' }}>
-              <Text size="2" color="gray">
-                {stageMessage}
-              </Text>
+              <Flex align="center" gap="2">
+                {(stageMessage.startsWith('Connecting') || stageMessage.startsWith('Waiting for video frames')) && (
+                  <Spinner size="2" />
+                )}
+                <Text size="2" color="gray">
+                  {stageMessage}
+                </Text>
+              </Flex>
+              {stageMessage.startsWith('Waiting for video frames') && (
+                <Text size="1" color="gray">
+                  Press Play if paused, or choose Whole Window in the source menu.
+                </Text>
+              )}
               {showYoutubeRetry && (
                 <Button
                   size="2"

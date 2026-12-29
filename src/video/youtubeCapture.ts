@@ -443,6 +443,7 @@ export class YoutubeCapture {
                 emitTabs();
               } else if (msg.type === 'tab-selected' && typeof msg.tabId === 'number' &&
                   Number.isSafeInteger(msg.tabId) && msg.tabId > 0) {
+                console.log(`[YoutubeCapture] tab-selected (${browser}, tabId=${msg.tabId})`);
                 client.selectedTabId = msg.tabId;
                 client.lastTimestamp = -1;
                 client.needsKeyframe = true;
@@ -485,8 +486,24 @@ export class YoutubeCapture {
         const timestampUs = Number(data.readBigUInt64LE(4));
         const capturedAtMs = Number(data.readBigUInt64LE(12));
         const isKeyFrame = data[20] === 1;
+        const ageMs = Date.now() - capturedAtMs;
         if (!Number.isSafeInteger(timestampUs) || timestampUs <= client.lastTimestamp ||
-            Math.abs(Date.now() - capturedAtMs) > 3000 || (client.needsKeyframe && !isKeyFrame)) return;
+            Math.abs(ageMs) > 3000 || (client.needsKeyframe && !isKeyFrame)) {
+          if (client.lastTimestamp === -1) {
+            const reason = !Number.isSafeInteger(timestampUs)
+              ? 'bad-ts'
+              : Math.abs(ageMs) > 3000
+                ? `stale(age=${ageMs}ms)`
+                : !isKeyFrame
+                  ? 'awaiting-keyframe'
+                  : 'out-of-order';
+            console.warn(`[YoutubeCapture] Dropping first frame (${reason}, key=${isKeyFrame})`);
+          }
+          return;
+        }
+        if (client.lastTimestamp === -1) {
+          console.log(`[YoutubeCapture] First frame accepted (${browser}, age=${ageMs}ms, bytes=${data.length - HEADER_BYTES})`);
+        }
         client.lastTimestamp = timestampUs;
         client.needsKeyframe = false;
         session.onFrame({ data: new Uint8Array(data.subarray(HEADER_BYTES)), timestampUs, capturedAtMs, isKeyFrame });

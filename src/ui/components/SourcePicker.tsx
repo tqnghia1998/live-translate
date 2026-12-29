@@ -24,6 +24,62 @@ import type { AppInfo } from '../../audio/appDiscovery';
 import type { MediaController, UISnapshot } from '../mediaController';
 import { browserExtensionsUrl, browserShortName } from '../mediaController';
 
+const MEDIA_BUNDLE_ID_PREFIXES: readonly string[] = [
+  // Browsers
+  'com.google.Chrome',
+  'com.microsoft.edgemac',
+  'org.mozilla.firefox',
+  'com.apple.Safari',
+  'com.citrolabs.ego',
+  'company.thebrowser.Browser',
+  'com.brave.Browser',
+  'com.operasoftware.Opera',
+  'com.vivaldi.Vivaldi',
+  'org.chromium.Chromium',
+  // Video & audio players
+  'org.videolan.vlc',
+  'com.apple.QuickTimePlayerX',
+  'com.colliderli.iina',
+  'io.mpv',
+  'com.apple.TV',
+  'com.firecore.infuse',
+  'com.spotify.client',
+  'com.apple.Music',
+  'com.apple.podcasts',
+  // Meetings & calls
+  'us.zoom.xos',
+  'com.microsoft.teams',
+  'com.microsoft.teams2',
+  'com.apple.FaceTime',
+  'com.tinyspeck.slackmacgap',
+  'com.hnc.Discord',
+  'com.cisco.webexmeetingsapp',
+  'com.webex.meetingmanager',
+  'com.loom.desktop',
+  'com.seagroup.seatalkmac',
+  'ru.keepcoder.Telegram',
+  'com.tdesktop.Telegram',
+  'net.whatsapp.WhatsApp',
+  'com.skype.skype',
+];
+
+const MEDIA_NAME_RE =
+  /\b(?:chrome|edge|msedge|firefox|safari|ego(?:\s+lite|\s+browser)?|arc|brave|opera|vivaldi|chromium|vlc|quicktime|iina|mpv|potplayer|media\s+player|apple\s+tv|infuse|spotify|apple\s+music|podcasts|zoom|teams|facetime|slack|discord|webex|loom|seatalk|telegram|whatsapp|skype)\b/i;
+
+function isMediaApp(app: AppInfo): boolean {
+  const bundle = (app.bundleId || '').trim();
+  if (bundle) {
+    // Skip installed browser PWAs (e.g. com.google.Chrome.app.*) unless user clicks "Show all apps"
+    if (bundle.startsWith('com.google.Chrome.app.') || bundle.startsWith('com.microsoft.edgemac.app.')) {
+      return false;
+    }
+    if (MEDIA_BUNDLE_ID_PREFIXES.some((prefix) => bundle === prefix || bundle.startsWith(`${prefix}.`))) {
+      return true;
+    }
+  }
+  return MEDIA_NAME_RE.test(app.name || '');
+}
+
 interface SourcePickerProps {
   controller: MediaController;
   snapshot: UISnapshot;
@@ -38,47 +94,63 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
   onOpenChange,
 }) => {
   const [query, setQuery] = useState('');
-  const [submenuAppPid, setSubmenuAppPid] = useState<number | null>(null);
+  const [showAllApps, setShowAllApps] = useState(false);
+  const [activeAppPid, setActiveAppPid] = useState<number | null>(null);
 
   const { apps, selectedApp, rememberedApp, selectedSourceSubtitle } = snapshot;
+
+  const baseApps = useMemo(() => {
+    if (showAllApps) return apps;
+    return apps.filter((app) => isMediaApp(app) || selectedApp?.pid === app.pid);
+  }, [apps, showAllApps, selectedApp?.pid]);
+
+  const hiddenCount = apps.length - baseApps.length;
+
+  const hasAnySubmenu = useMemo(
+    () => baseApps.some((a) => controller.appHasSubmenu(a)),
+    [baseApps, controller]
+  );
 
   useEffect(() => {
     controller.setPickerOpen(open);
     if (open) {
       setQuery('');
-      const initial =
-        selectedApp && controller.appHasSubmenu(selectedApp) ? selectedApp.pid : null;
-      setSubmenuAppPid(initial);
-      if (initial !== null && selectedApp) {
+      setShowAllApps(false);
+      const initial = selectedApp?.pid ?? null;
+      setActiveAppPid(initial);
+      if (selectedApp && controller.appHasSubmenu(selectedApp)) {
         controller.inspectSubmenuApp(selectedApp);
+      } else {
+        controller.inspectSubmenuApp(null);
       }
     } else {
-      setSubmenuAppPid(null);
+      setActiveAppPid(null);
     }
   }, [open, controller]);
 
   const filteredApps = useMemo(() => {
     const trimmed = query.trim().toLowerCase();
-    if (!trimmed) return apps;
-    return apps.filter(
+    if (!trimmed) return baseApps;
+    return baseApps.filter(
       (app) =>
         app.name.toLowerCase().includes(trimmed) ||
         (app.windowTitle && app.windowTitle.toLowerCase().includes(trimmed))
     );
-  }, [apps, query]);
+  }, [baseApps, query]);
 
-  const submenuApp: AppInfo | null = useMemo(() => {
-    if (submenuAppPid === null) return null;
-    const found = apps.find((a) => a.pid === submenuAppPid) ?? null;
-    return found && controller.appHasSubmenu(found) ? found : null;
-  }, [apps, submenuAppPid, controller]);
+  const activeApp: AppInfo | null = useMemo(() => {
+    if (activeAppPid !== null) {
+      const found = baseApps.find((a) => a.pid === activeAppPid);
+      if (found) return found;
+    }
+    return selectedApp ?? filteredApps[0] ?? null;
+  }, [baseApps, activeAppPid, selectedApp, filteredApps]);
 
   const handleInspect = (app: AppInfo | null) => {
+    setActiveAppPid(app?.pid ?? null);
     if (app && controller.appHasSubmenu(app)) {
-      setSubmenuAppPid(app.pid);
       controller.inspectSubmenuApp(app);
     } else {
-      setSubmenuAppPid(null);
       controller.inspectSubmenuApp(null);
     }
   };
@@ -101,13 +173,12 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
       const isZoomSelected = selectedApp?.pid === app.pid;
 
       return (
-        <Flex direction="column" style={{ width: 270, flexShrink: 0 }}>
+        <Flex direction="column" style={{ flex: '1 1 auto', minWidth: 260 }}>
           <Flex
             align="center"
             justify="between"
             px="3"
-            py="2"
-            style={{ borderBottom: '1px solid var(--gray-a4)' }}
+            style={{ height: 38, flexShrink: 0, borderBottom: '1px solid var(--gray-a4)' }}
           >
             <Text size="1" weight="medium" color="gray">
               Zoom Source
@@ -210,7 +281,62 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
     }
 
     const bundle = controller.browserBundleForApp(app);
-    if (!bundle) return null;
+    if (!bundle) {
+      return (
+        <Flex direction="column" style={{ flex: '1 1 auto', minWidth: 260 }}>
+          <Flex
+            align="center"
+            justify="between"
+            px="3"
+            style={{ height: 38, flexShrink: 0, borderBottom: '1px solid var(--gray-a4)' }}
+          >
+            <Text size="1" weight="medium" color="gray">
+              Source Preview
+            </Text>
+            {app.isProducingAudio ? (
+              <Badge size="1" variant="soft" color="teal">
+                Playing audio
+              </Badge>
+            ) : (
+              <Badge size="1" variant="soft" color="gray">
+                Whole window
+              </Badge>
+            )}
+          </Flex>
+          <Flex
+            direction="column"
+            align="center"
+            justify="center"
+            gap="3"
+            px="5"
+            style={{ height: 300, textAlign: 'center' }}
+          >
+            {app.iconDataUrl ? (
+              <img src={app.iconDataUrl} alt="" className="app-icon-lg" />
+            ) : (
+              <AppWindow size={36} strokeWidth={1.5} aria-hidden="true" style={{ opacity: 0.5 }} />
+            )}
+            <Flex direction="column" align="center" gap="1">
+              <Text size="3" weight="medium">
+                {app.name}
+              </Text>
+              <Text size="1" color="gray">
+                Captures this app&apos;s audio and whole window.
+              </Text>
+            </Flex>
+            <Button
+              size="2"
+              variant={selectedApp?.pid === app.pid ? 'soft' : 'solid'}
+              color={selectedApp?.pid === app.pid ? 'gray' : 'teal'}
+              onClick={() => handlePickApp(app)}
+              style={{ cursor: 'pointer' }}
+            >
+              {selectedApp?.pid === app.pid ? 'Selected' : `Use ${app.name}`}
+            </Button>
+          </Flex>
+        </Flex>
+      );
+    }
     const bState = controller.getBrowserTabState(bundle);
     const shortName = browserShortName(bundle);
     const isAppSelected = selectedApp?.pid === app.pid;
@@ -218,13 +344,12 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
       bState.selectedTabId ?? snapshot.preferredBrowserTabByBundle[bundle] ?? null;
 
     return (
-      <Flex direction="column" style={{ width: 280, flexShrink: 0 }}>
+      <Flex direction="column" style={{ flex: '1 1 auto', minWidth: 280 }}>
         <Flex
           align="center"
           justify="between"
           px="3"
-          py="2"
-          style={{ borderBottom: '1px solid var(--gray-a4)' }}
+          style={{ height: 38, flexShrink: 0, borderBottom: '1px solid var(--gray-a4)' }}
         >
           <Text size="1" weight="medium" color="gray">
             {shortName} Source
@@ -317,16 +442,18 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
     <Popover.Root open={open} onOpenChange={onOpenChange}>
       <Popover.Trigger>
         <Button
-          variant="soft"
+          variant="ghost"
           color="gray"
           size="2"
           className="no-drag"
           style={{
-            flex: '0 1 260px',
-            width: 260,
-            minWidth: 110,
-            maxWidth: '100%',
-            justifyContent: 'space-between',
+            margin: 0,
+            height: 32,
+            padding: '0 10px',
+            flex: '0 1 auto',
+            minWidth: 0,
+            maxWidth: hasAnySubmenu ? 580 : 280,
+            justifyContent: 'flex-start',
             cursor: 'pointer',
           }}
           title={
@@ -335,14 +462,14 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
               : `${primaryLabel} (switches live while running)`
           }
         >
-          <Flex align="center" gap="2" minWidth="0" style={{ flex: 1 }}>
+          <Flex align="center" gap="2" minWidth="0">
             {selectedApp?.iconDataUrl ? (
               <img src={selectedApp.iconDataUrl} alt="" className="app-icon-sm" />
             ) : (
               <AppWindow size={15} strokeWidth={1.75} aria-hidden="true" style={{ flexShrink: 0 }} />
             )}
             <Text size="2" weight="medium" truncate>
-              {selectedSourceSubtitle ? `${primaryLabel} · ${selectedSourceSubtitle}` : primaryLabel}
+              {selectedSourceSubtitle || primaryLabel}
             </Text>
           </Flex>
           <ChevronDown
@@ -358,14 +485,21 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
         align="start"
         sideOffset={8}
         className="no-drag"
-        style={{ padding: 0, overflow: 'hidden', maxWidth: 'calc(100vw - 24px)' }}
+        onOpenAutoFocus={(e) => e.preventDefault()}
+        style={{
+          padding: 0,
+          overflow: 'hidden',
+          minWidth: 0,
+          width: hasAnySubmenu ? 580 : 256,
+          maxWidth: 'calc(100vw - 24px)',
+        }}
       >
-        <Flex align="stretch">
+        <Flex align="stretch" style={{ width: '100%' }}>
           <Flex
             direction="column"
             style={{
-              width: 'var(--radix-popover-trigger-width)',
-              minWidth: 'var(--radix-popover-trigger-width)',
+              width: hasAnySubmenu ? 228 : '100%',
+              minWidth: hasAnySubmenu ? 210 : undefined,
               flexShrink: 0,
             }}
           >
@@ -373,8 +507,7 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
               align="center"
               justify="between"
               px="3"
-              py="2"
-              style={{ borderBottom: '1px solid var(--gray-a4)' }}
+              style={{ height: 38, flexShrink: 0, borderBottom: '1px solid var(--gray-a4)' }}
             >
               <Text size="1" weight="medium" color="gray">
                 Applications
@@ -384,27 +517,26 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
               </Badge>
             </Flex>
 
-            {apps.length > 6 && (
-              <Box px="2" pt="2">
-                <TextField.Root
-                  size="1"
-                  placeholder="Filter apps…"
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                >
-                  <TextField.Slot>
-                    <Search size={13} strokeWidth={1.75} aria-hidden="true" />
-                  </TextField.Slot>
-                </TextField.Root>
-              </Box>
-            )}
-
             <div className="source-list-scroll">
+                {baseApps.length > 6 && (
+                  <Box pb="2" style={{ flexShrink: 0 }}>
+                    <TextField.Root
+                      size="1"
+                      placeholder="Filter apps…"
+                      value={query}
+                      onChange={(e) => setQuery(e.target.value)}
+                    >
+                      <TextField.Slot>
+                        <Search size={13} strokeWidth={1.75} aria-hidden="true" />
+                      </TextField.Slot>
+                    </TextField.Root>
+                  </Box>
+                )}
                 {filteredApps.length === 0 ? (
                   <Box px="2" py="4">
                     <Text size="2" color="gray" align="center" as="p">
-                      {apps.length === 0
-                        ? 'No running applications found.'
+                      {baseApps.length === 0
+                        ? 'No supported media apps running.'
                         : 'No matching applications.'}
                     </Text>
                   </Box>
@@ -412,14 +544,14 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
                   filteredApps.map((app) => {
                     const hasSub = controller.appHasSubmenu(app);
                     const isSelected = selectedApp?.pid === app.pid;
-                    const isSubOpen = hasSub && submenuApp?.pid === app.pid;
+                    const isActive = activeApp?.pid === app.pid;
                     return (
                       <button
                         key={app.pid}
                         type="button"
                         className="source-row"
                         data-selected={isSelected}
-                        data-highlighted={isSubOpen}
+                        data-highlighted={isActive && !isSelected}
                         onMouseEnter={() => handleInspect(app)}
                         onFocus={() => handleInspect(app)}
                         onClick={() => handlePickApp(app)}
@@ -452,13 +584,45 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
                     );
                   })
                 )}
+                {(hiddenCount > 0 || showAllApps) && (
+                  <Box pt="2" mt="auto" style={{ flexShrink: 0 }}>
+                    <Separator size="4" mb="2" />
+                    <button
+                      type="button"
+                      className="source-row"
+                      onClick={() => {
+                        setShowAllApps((prev) => !prev);
+                        setQuery('');
+                      }}
+                    >
+                      <span className="source-row-label" style={{ opacity: 0.72 }}>
+                        {showAllApps ? 'Media apps only' : `Show all apps (${apps.length})`}
+                      </span>
+                    </button>
+                  </Box>
+                )}
             </div>
           </Flex>
 
-          {submenuApp && (
+          {hasAnySubmenu && (
             <>
-              <Separator orientation="vertical" size="4" />
-              {renderSubmenu(submenuApp)}
+              <div
+                aria-hidden="true"
+                style={{ width: 1, background: 'var(--gray-a4)', flexShrink: 0 }}
+              />
+              {activeApp ? (
+                renderSubmenu(activeApp)
+              ) : (
+                <Flex
+                  align="center"
+                  justify="center"
+                  style={{ flex: '1 1 auto', minWidth: 260, height: 338 }}
+                >
+                  <Text size="2" color="gray">
+                    Hover an app to inspect its source
+                  </Text>
+                </Flex>
+              )}
             </>
           )}
         </Flex>

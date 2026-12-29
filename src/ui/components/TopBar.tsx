@@ -85,7 +85,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   return (
     <header className="app-topbar">
-      {/* Left: Step 1 — Source */}
+      {/* Left: Full-width Source selector */}
       <Flex align="center" gap="2" minWidth="0" className="app-topbar-left">
         <SourcePicker
           controller={controller}
@@ -95,93 +95,8 @@ export const TopBar: React.FC<TopBarProps> = ({
         />
       </Flex>
 
-      {/* Center: Step 2 (Target Language) + Step 3 (Start / Stop) */}
-      <Flex align="center" justify="center" gap="2" className="no-drag">
-        <Select.Root
-          size="2"
-          value={state?.targetLanguage ?? 'en'}
-          onValueChange={(val) => void handleLanguageChange(val)}
-          disabled={langBusy}
-        >
-          <Select.Trigger
-            variant="soft"
-            color="gray"
-            aria-label="Target language"
-            style={{ minWidth: 132, cursor: 'pointer' }}
-          >
-            <Flex align="center" gap="2">
-              <Languages size={14} strokeWidth={1.75} aria-hidden="true" style={{ opacity: 0.7 }} />
-              <span>{LANG_DISPLAY_NAMES[state?.targetLanguage ?? 'en']}</span>
-            </Flex>
-          </Select.Trigger>
-          <Select.Content position="popper" sideOffset={6}>
-            {LANGUAGES.map((code) => (
-              <Select.Item key={code} value={code}>
-                {LANG_DISPLAY_NAMES[code]}
-              </Select.Item>
-            ))}
-          </Select.Content>
-        </Select.Root>
-
-        {running && (
-          <Button
-            size="2"
-            variant={paused ? 'solid' : 'soft'}
-            color={paused ? 'teal' : 'gray'}
-            disabled={busy}
-            onClick={() => void controller.togglePause()}
-            style={{ cursor: busy ? 'wait' : 'pointer' }}
-            aria-busy={pausePending !== null}
-          >
-            {pausePending ? (
-              <Spinner size="1" />
-            ) : paused ? (
-              <Play size={13} strokeWidth={2.2} fill="currentColor" aria-hidden="true" />
-            ) : (
-              <Pause size={13} strokeWidth={2} aria-hidden="true" />
-            )}
-            <span>
-              {pausePending === 'pausing'
-                ? 'Pausing…'
-                : pausePending === 'resuming'
-                  ? 'Resuming…'
-                  : paused
-                    ? 'Resume'
-                    : 'Pause'}
-            </span>
-          </Button>
-        )}
-
-        <Button
-          size="2"
-          variant="solid"
-          color={running || startStopPending === 'stopping' ? 'red' : 'teal'}
-          disabled={busy}
-          onClick={() => void handleStartStop()}
-          style={{ minWidth: 96, cursor: busy ? 'wait' : 'pointer' }}
-          aria-busy={startStopPending !== null}
-        >
-          {startStopPending ? (
-            <Spinner size="1" />
-          ) : running ? (
-            <Square size={13} strokeWidth={2.2} fill="currentColor" aria-hidden="true" />
-          ) : (
-            <Play size={13} strokeWidth={2.2} fill="currentColor" aria-hidden="true" />
-          )}
-          <span>
-            {startStopPending === 'starting'
-              ? 'Starting…'
-              : startStopPending === 'stopping'
-                ? 'Stopping…'
-                : running
-                  ? 'Stop'
-                  : 'Start'}
-          </span>
-        </Button>
-      </Flex>
-
-      {/* Right: Live status metrics + quiet secondary tools (Rooms & Settings) */}
-      <Flex align="center" justify="end" gap="2" minWidth="0" className="app-topbar-right">
+      {/* Right: Live status metrics + Language + Start/Stop + secondary tools */}
+      <Flex align="center" justify="end" gap="2" className="app-topbar-right">
         {running && paused && (
           <>
             <Badge
@@ -272,6 +187,92 @@ export const TopBar: React.FC<TopBarProps> = ({
             <Separator orientation="vertical" size="1" style={{ height: 16 }} />
           </>
         )}
+
+        <Flex align="center" gap="2" className="no-drag" style={{ flexShrink: 0 }}>
+          <Select.Root
+            size="2"
+            value={state?.targetLanguage ?? 'en'}
+            onValueChange={(val) => void handleLanguageChange(val)}
+            disabled={langBusy}
+          >
+            <Select.Trigger
+              variant="soft"
+              color="gray"
+              aria-label="Target language"
+              style={{ minWidth: 124, cursor: 'pointer' }}
+            >
+              <Flex align="center" gap="2">
+                <Languages size={14} strokeWidth={1.75} aria-hidden="true" style={{ opacity: 0.7 }} />
+                <span>{LANG_DISPLAY_NAMES[state?.targetLanguage ?? 'en']}</span>
+              </Flex>
+            </Select.Trigger>
+            <Select.Content position="popper" sideOffset={6}>
+              {LANGUAGES.map((code) => (
+                <Select.Item key={code} value={code}>
+                  {LANG_DISPLAY_NAMES[code]}
+                </Select.Item>
+              ))}
+            </Select.Content>
+          </Select.Root>
+
+          {running && (
+            <Button
+              size="2"
+              variant={paused ? 'solid' : 'soft'}
+              color={paused ? 'teal' : 'gray'}
+              disabled={busy}
+              onClick={() => void controller.togglePause()}
+              style={{ cursor: busy ? 'wait' : 'pointer' }}
+              aria-busy={pausePending !== null}
+            >
+              {pausePending ? (
+                <Spinner size="1" />
+              ) : paused ? (
+                <Play size={13} strokeWidth={2.2} fill="currentColor" aria-hidden="true" />
+              ) : (
+                <Pause size={13} strokeWidth={2} aria-hidden="true" />
+              )}
+              <span>
+                {pausePending === 'pausing'
+                  ? 'Pausing…'
+                  : pausePending === 'resuming'
+                    ? 'Resuming…'
+                    : paused
+                      ? 'Resume'
+                      : 'Pause'}
+              </span>
+            </Button>
+          )}
+
+          <Button
+            size="2"
+            variant="solid"
+            color={running || startStopPending === 'stopping' ? 'red' : 'teal'}
+            disabled={busy}
+            onClick={() => void handleStartStop()}
+            style={{ minWidth: 88, cursor: busy ? 'wait' : 'pointer' }}
+            aria-busy={startStopPending !== null}
+          >
+            {startStopPending ? (
+              <Spinner size="1" />
+            ) : running ? (
+              <Square size={13} strokeWidth={2.2} fill="currentColor" aria-hidden="true" />
+            ) : (
+              <Play size={13} strokeWidth={2.2} fill="currentColor" aria-hidden="true" />
+            )}
+            <span>
+              {startStopPending === 'starting'
+                ? 'Starting…'
+                : startStopPending === 'stopping'
+                  ? 'Stopping…'
+                  : running
+                    ? 'Stop'
+                    : 'Start'}
+            </span>
+          </Button>
+        </Flex>
+
+        <Separator orientation="vertical" size="1" style={{ height: 16 }} />
 
         {showStickyButton && (
           <Tooltip

@@ -2697,7 +2697,7 @@ export class MediaController {
     const shortName = bundle ? browserShortName(bundle) : 'Browser';
     const connected = bundle ? this.getBrowserTabState(bundle).extensionConnected : false;
     const messages = {
-      connected: 'Waiting for the video player…',
+      connected: `Waiting for video frames from ${shortName}…`,
       waiting: 'Video player is unavailable. Translation is still running.',
       unsupported: `${shortName} could not capture this video. Try Whole Window.`,
       ended: connected

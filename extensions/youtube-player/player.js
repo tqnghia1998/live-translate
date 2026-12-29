@@ -352,7 +352,8 @@
               const header = new DataView(packet.buffer);
               header.setUint32(0, chunk.byteLength, true);
               header.setBigUint64(4, BigInt(chunk.timestamp), true);
-              header.setBigUint64(12, BigInt(Math.round(performance.timeOrigin + chunk.timestamp / 1000)), true);
+              const encodeAgeMs = Math.max(0, performance.now() - chunk.timestamp / 1000);
+              header.setBigUint64(12, BigInt(Math.round(Date.now() - encodeAgeMs)), true);
               packet[20] = Number(key);
               chunk.copyTo(packet.subarray(21));
               pendingFrames++;

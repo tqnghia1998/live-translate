@@ -235,15 +235,38 @@ func getWindowIdsByPid() -> [pid_t: [Int32]] {
     return map
 }
 
+func isAutomationBrowserProcess(_ pid: pid_t) -> Bool {
+    var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+    var size: Int = 0
+    guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 0, size < 262_144 else {
+        return false
+    }
+    var buf = [UInt8](repeating: 0, count: size)
+    guard sysctl(&mib, 3, &buf, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
+        return false
+    }
+    let text = String(decoding: buf.prefix(size), as: UTF8.self)
+    return text.contains("ms-playwright") || text.contains("--remote-debugging-pipe")
+}
+
 func listAppsCommand(includeIcons: Bool) {
     let myPid = ProcessInfo.processInfo.processIdentifier
     let myParentPid = getParentPid(myPid) ?? -1
-    let runningApps = NSWorkspace.shared.runningApplications.filter { app in
+    let rawRunningApps = NSWorkspace.shared.runningApplications.filter { app in
         app.activationPolicy == .regular
             && !app.isTerminated
             && app.processIdentifier != myPid
             && app.processIdentifier != myParentPid
             && (app.localizedName != nil)
+    }
+    let bundleCounts = Dictionary(grouping: rawRunningApps, by: { $0.bundleIdentifier ?? "" })
+        .mapValues(\.count)
+    let runningApps = rawRunningApps.filter { app in
+        let bundleId = app.bundleIdentifier ?? ""
+        if !bundleId.isEmpty && (bundleCounts[bundleId] ?? 0) > 1 {
+            return !isAutomationBrowserProcess(app.processIdentifier)
+        }
+        return true
     }
 
     // Exclude our own parent Electron app's audio helpers so its translated speech output
