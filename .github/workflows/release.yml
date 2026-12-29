@@ -36,6 +36,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Build UI bundle & native macOS helpers
+        run: npm run build:ui && node scripts/build-native.mjs
+
       - name: Verify typecheck, JS & Rust tests
         run: npm run typecheck && npm test && npm run test:rust
 
