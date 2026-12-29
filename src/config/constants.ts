@@ -91,8 +91,68 @@ export const SONIOX_CONFIG = {
   CONTEXT_MAX_CHARS: 2000,
 } as const;
 
+export type TtsProviderId = 'soniox' | 'inworld';
+export type InworldTtsModel = 'inworld-tts-2-flash' | 'inworld-tts-2';
+
+export const INWORLD_CONFIG = {
+  /** Real-Time Bidirectional Text-to-Speech WebSocket endpoint */
+  TTS_WS_URL: 'wss://api.inworld.ai/tts/v1/voice:streamBidirectional',
+  /** Fast, lowest-latency model (20ms P90 TTFB, ~$15/1M chars) */
+  TTS_MODEL_FLASH: 'inworld-tts-2-flash' as InworldTtsModel,
+  /** Flagship highest-quality multilingual model (100ms P90 TTFB, ~$25/1M chars) */
+  TTS_MODEL_STANDARD: 'inworld-tts-2' as InworldTtsModel,
+  DEFAULT_TTS_MODEL: 'inworld-tts-2-flash' as InworldTtsModel,
+  DEFAULT_VOICE: 'Ashley',
+  KEEPALIVE_INTERVAL_MS: 30 * 1000,
+  MIN_SPEED: 0.5,
+  MAX_SPEED: 1.5,
+} as const;
+
+/** Cross-lingual built-in Inworld Realtime TTS-2 voices (all voices speak EN/ZH/ID/VI natively) */
+export const INWORLD_VOICE_POOLS: {
+  female: readonly string[];
+  male: readonly string[];
+} = {
+  female: ['Ashley', 'Olivia', 'Sarah', 'Wendy'],
+  male: ['Dennis', 'Alex', 'Edward', 'Mark'],
+};
+
+export const LANGUAGE_BCP47: Record<SupportedLanguage, string> = {
+  en: 'en-US',
+  zh: 'zh-CN',
+  id: 'id-ID',
+  vi: 'vi-VN',
+};
+
+export function normalizeTtsProvider(raw: unknown): TtsProviderId {
+  return typeof raw === 'string' && raw.trim().toLowerCase() === 'inworld' ? 'inworld' : 'soniox';
+}
+
+export function normalizeInworldModel(raw: unknown): InworldTtsModel {
+  return typeof raw === 'string' && raw.trim() === INWORLD_CONFIG.TTS_MODEL_STANDARD
+    ? INWORLD_CONFIG.TTS_MODEL_STANDARD
+    : INWORLD_CONFIG.TTS_MODEL_FLASH;
+}
+
+export function isValidInworldApiKey(raw: string | undefined): boolean {
+  const key = (raw || '').trim();
+  return key.length > 0 && key !== 'your_inworld_api_key_here';
+}
+
+export function normalizeInworldAuthHeader(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.toLowerCase().startsWith('basic ')) {
+    return `Basic ${trimmed.slice(6).trim()}`;
+  }
+  return `Basic ${trimmed}`;
+}
+
 export function clampTtsSpeed(value: number): number {
   return Math.max(0.7, Math.min(1.3, value));
+}
+
+export function clampInworldTtsSpeed(value: number): number {
+  return Number(Math.max(INWORLD_CONFIG.MIN_SPEED, Math.min(INWORLD_CONFIG.MAX_SPEED, value)).toFixed(2));
 }
 
 export interface TranslationTerm {
@@ -163,8 +223,14 @@ export function parseTtsSpeedEnv(raw: string | undefined): number {
 export function resolveSonioxEndpointEnv(env: NodeJS.ProcessEnv = process.env) {
   const rawSonioxKey = (env.SONIOX_API_KEY || '').trim();
   const apiKey = isValidSonioxApiKey(rawSonioxKey) ? rawSonioxKey : '';
+  const rawInworldKey = (env.INWORLD_API_KEY || '').trim();
+  const inworldApiKey = isValidInworldApiKey(rawInworldKey) ? rawInworldKey : '';
   return {
     apiKey,
+    ttsProvider: normalizeTtsProvider(env.TTS_PROVIDER),
+    inworldApiKey,
+    inworldModel: normalizeInworldModel(env.INWORLD_TTS_MODEL),
+    inworldVoiceId: (env.INWORLD_VOICE_ID || '').trim() || undefined,
     ttsSpeed: parseTtsSpeedEnv(env.SONIOX_TTS_SPEED),
     multiSpeakerVoices: true,
     sttModel: SONIOX_CONFIG.STT_MODEL,

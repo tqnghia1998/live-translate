@@ -8,6 +8,14 @@ pub const STT_WS_URL: &str = "wss://stt-rt.soniox.com/transcribe-websocket";
 pub const TTS_WS_URL: &str = "wss://tts-rt.soniox.com/tts-websocket";
 pub const STT_MODEL: &str = "stt-rt-v6";
 pub const TTS_MODEL: &str = "tts-rt-v2";
+pub const INWORLD_TTS_WS_URL: &str = "wss://api.inworld.ai/tts/v1/voice:streamBidirectional";
+pub const INWORLD_TTS_MODEL_FLASH: &str = "inworld-tts-2-flash";
+pub const INWORLD_TTS_MODEL_STANDARD: &str = "inworld-tts-2";
+pub const INWORLD_DEFAULT_TTS_MODEL: &str = INWORLD_TTS_MODEL_FLASH;
+pub const INWORLD_DEFAULT_VOICE: &str = "Ashley";
+pub const INWORLD_FEMALE_VOICES: &[&str] = &["Ashley", "Olivia", "Sarah", "Wendy"];
+pub const INWORLD_MALE_VOICES: &[&str] = &["Dennis", "Alex", "Edward", "Mark"];
+pub const INWORLD_KEEPALIVE_INTERVAL_MS: u64 = 30_000;
 pub const DEFAULT_TTS_SPEED: f64 = 1.15;
 pub const MAX_ENDPOINT_DELAY_MS: u32 = 500;
 pub const ENDPOINT_LATENCY_ADJUSTMENT_LEVEL: u32 = 1;
@@ -95,16 +103,80 @@ impl SupportedLanguage {
             Self::Vi => &["Logan", "Daniel", "Wei"],
         }
     }
+
+    pub fn bcp47_tag(&self) -> &'static str {
+        match self {
+            Self::En => "en-US",
+            Self::Zh => "zh-CN",
+            Self::Id => "id-ID",
+            Self::Vi => "vi-VN",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TtsProvider {
+    #[default]
+    Soniox,
+    Inworld,
+}
+
+impl TtsProvider {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Soniox => "soniox",
+            Self::Inworld => "inworld",
+        }
+    }
+
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_lowercase().as_str() {
+            "soniox" => Some(Self::Soniox),
+            "inworld" => Some(Self::Inworld),
+            _ => None,
+        }
+    }
+}
+
+pub fn clamp_tts_speed_range(value: f64, min: f64, max: f64) -> f64 {
+    let clamped = value.clamp(min, max);
+    (clamped * 100.0).round() / 100.0
 }
 
 pub fn clamp_tts_speed(value: f64) -> f64 {
-    let clamped = value.clamp(0.7, 1.3);
-    (clamped * 100.0).round() / 100.0
+    clamp_tts_speed_range(value, 0.7, 1.3)
+}
+
+pub fn clamp_inworld_tts_speed(value: f64) -> f64 {
+    clamp_tts_speed_range(value, 0.5, 1.5)
 }
 
 pub fn is_valid_soniox_api_key(raw: &str) -> bool {
     let key = raw.trim();
     !key.is_empty() && key != "your_soniox_api_key_here"
+}
+
+pub fn is_valid_inworld_api_key(raw: &str) -> bool {
+    let key = raw.trim();
+    !key.is_empty() && key != "your_inworld_api_key_here"
+}
+
+pub fn normalize_inworld_auth_header(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lowered = trimmed.to_ascii_lowercase();
+    if lowered.starts_with("basic ") {
+        format!("Basic {}", trimmed[6..].trim())
+    } else {
+        format!("Basic {trimmed}")
+    }
+}
+
+pub fn normalize_inworld_model(raw: &str) -> String {
+    match raw.trim() {
+        INWORLD_TTS_MODEL_STANDARD => INWORLD_TTS_MODEL_STANDARD.to_string(),
+        _ => INWORLD_TTS_MODEL_FLASH.to_string(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,6 +289,12 @@ pub fn canonical_tab_key(raw_url: &str) -> Option<(String, String)> {
 pub struct PersistedSettings {
     #[serde(default)]
     pub api_key: String,
+    #[serde(default)]
+    pub tts_provider: TtsProvider,
+    #[serde(default)]
+    pub inworld_api_key: String,
+    #[serde(default = "default_inworld_model")]
+    pub inworld_model: String,
     #[serde(default = "default_tts_speed")]
     pub tts_speed: f64,
     #[serde(default = "default_true")]
@@ -243,6 +321,9 @@ pub struct PersistedSettings {
     pub target_language: Option<SupportedLanguage>,
 }
 
+fn default_inworld_model() -> String {
+    INWORLD_DEFAULT_TTS_MODEL.to_string()
+}
 fn default_tts_speed() -> f64 {
     DEFAULT_TTS_SPEED
 }
@@ -260,6 +341,9 @@ impl Default for PersistedSettings {
     fn default() -> Self {
         Self {
             api_key: String::new(),
+            tts_provider: TtsProvider::Soniox,
+            inworld_api_key: String::new(),
+            inworld_model: INWORLD_DEFAULT_TTS_MODEL.to_string(),
             tts_speed: DEFAULT_TTS_SPEED,
             multi_speaker_voices: true,
             translation_terms: Vec::new(),
@@ -331,6 +415,7 @@ pub fn load_persisted_settings() -> PersistedSettings {
     }
     settings.tts_speed = clamp_tts_speed(settings.tts_speed);
     settings.bgm_volume = settings.bgm_volume.clamp(0.1, 1.0);
+    settings.inworld_model = normalize_inworld_model(&settings.inworld_model);
     settings.translation_terms =
         normalize_translation_terms(&settings.translation_terms, MAX_TRANSLATION_TERMS);
 
@@ -338,6 +423,21 @@ pub fn load_persisted_settings() -> PersistedSettings {
     if let Ok(env_key) = std::env::var("SONIOX_API_KEY") {
         if is_valid_soniox_api_key(&env_key) {
             settings.api_key = env_key.trim().to_string();
+        }
+    }
+    if let Ok(env_provider) = std::env::var("TTS_PROVIDER") {
+        if let Some(p) = TtsProvider::from_str_opt(&env_provider) {
+            settings.tts_provider = p;
+        }
+    }
+    if let Ok(env_inworld_key) = std::env::var("INWORLD_API_KEY") {
+        if is_valid_inworld_api_key(&env_inworld_key) {
+            settings.inworld_api_key = env_inworld_key.trim().to_string();
+        }
+    }
+    if let Ok(env_inworld_model) = std::env::var("INWORLD_TTS_MODEL") {
+        if !env_inworld_model.trim().is_empty() {
+            settings.inworld_model = normalize_inworld_model(&env_inworld_model);
         }
     }
     if let Ok(env_lang) = std::env::var("DEFAULT_TARGET_LANGUAGE") {

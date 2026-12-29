@@ -11,9 +11,19 @@ export const SONIOX_PRICING = {
   TTS_USD_PER_HOUR: 0.7,
 } as const;
 
+export const INWORLD_PRICING = {
+  FLASH_USD_PER_MILLION_CHARS: 15.0,
+  STANDARD_USD_PER_MILLION_CHARS: 25.0,
+  FLASH_APPROX_USD_PER_HOUR: 0.81,
+  STANDARD_APPROX_USD_PER_HOUR: 1.35,
+} as const;
+
 export interface UsageBucket {
   inputAudioSec: number;
   outputAudioSec: number;
+  inworldOutputAudioSec?: number;
+  inworldFlashChars?: number;
+  inworldStandardChars?: number;
 }
 
 export interface UsageBucketView {
@@ -44,6 +54,9 @@ function createEmptyBucket(): UsageBucket {
   return {
     inputAudioSec: 0,
     outputAudioSec: 0,
+    inworldOutputAudioSec: 0,
+    inworldFlashChars: 0,
+    inworldStandardChars: 0,
   };
 }
 
@@ -53,6 +66,9 @@ function sanitizeBucket(raw: Partial<UsageBucket> | undefined): UsageBucket {
   return {
     inputAudioSec: safe(raw?.inputAudioSec),
     outputAudioSec: safe(raw?.outputAudioSec),
+    inworldOutputAudioSec: safe(raw?.inworldOutputAudioSec),
+    inworldFlashChars: safe(raw?.inworldFlashChars),
+    inworldStandardChars: safe(raw?.inworldStandardChars),
   };
 }
 
@@ -65,11 +81,15 @@ export function getLocalDateKey(now = new Date()): string {
 
 export function computeBucketView(bucket: UsageBucket): UsageBucketView {
   const sttUsd = (bucket.inputAudioSec / 3600) * SONIOX_PRICING.STT_TRANSLATION_USD_PER_HOUR;
-  const ttsUsd = (bucket.outputAudioSec / 3600) * SONIOX_PRICING.TTS_USD_PER_HOUR;
+  const sonioxOutputSec = Math.max(0, bucket.outputAudioSec - (bucket.inworldOutputAudioSec ?? 0));
+  const sonioxTtsUsd = (sonioxOutputSec / 3600) * SONIOX_PRICING.TTS_USD_PER_HOUR;
+  const inworldTtsUsd =
+    ((bucket.inworldFlashChars ?? 0) / 1_000_000) * INWORLD_PRICING.FLASH_USD_PER_MILLION_CHARS +
+    ((bucket.inworldStandardChars ?? 0) / 1_000_000) * INWORLD_PRICING.STANDARD_USD_PER_MILLION_CHARS;
   return {
     inputAudioSec: bucket.inputAudioSec,
     outputAudioSec: bucket.outputAudioSec,
-    estimatedCostUsd: sttUsd + ttsUsd,
+    estimatedCostUsd: sttUsd + sonioxTtsUsd + inworldTtsUsd,
   };
 }
 
@@ -79,6 +99,8 @@ export function computeBucketView(bucket: UsageBucket): UsageBucketView {
  */
 export class UsageTracker {
   private readonly persistPath: string | null;
+  private activeTtsProvider: 'soniox' | 'inworld' = 'soniox';
+  private activeInworldModel: 'inworld-tts-2-flash' | 'inworld-tts-2' = 'inworld-tts-2-flash';
   private session: UsageBucket = createEmptyBucket();
   private today: UsageBucket = createEmptyBucket();
   private allTime: UsageBucket = createEmptyBucket();
@@ -114,7 +136,13 @@ export class UsageTracker {
     this.scheduleSave();
   }
 
-  /** Record output 24kHz 16-bit mono PCM bytes streamed from Soniox TTS (`tts-rt-v2`). */
+  setTtsEngine(provider: 'soniox' | 'inworld', inworldModel?: string): void {
+    this.activeTtsProvider = provider;
+    this.activeInworldModel =
+      inworldModel === 'inworld-tts-2' ? 'inworld-tts-2' : 'inworld-tts-2-flash';
+  }
+
+  /** Record output 24kHz 16-bit mono PCM bytes streamed from active TTS. */
   recordOutputAudioBytes(bytes: number, now = new Date()): void {
     if (!Number.isFinite(bytes) || bytes <= 0) return;
     this.ensureTodayCurrent(now);
@@ -122,6 +150,27 @@ export class UsageTracker {
     this.session.outputAudioSec += sec;
     this.today.outputAudioSec += sec;
     this.allTime.outputAudioSec += sec;
+    if (this.activeTtsProvider === 'inworld') {
+      this.session.inworldOutputAudioSec = (this.session.inworldOutputAudioSec ?? 0) + sec;
+      this.today.inworldOutputAudioSec = (this.today.inworldOutputAudioSec ?? 0) + sec;
+      this.allTime.inworldOutputAudioSec = (this.allTime.inworldOutputAudioSec ?? 0) + sec;
+    }
+    this.scheduleSave();
+  }
+
+  /** Record synthesized characters reported by Inworld Realtime TTS-2. */
+  recordInworldChars(chars: number, model?: string, now = new Date()): void {
+    if (!Number.isFinite(chars) || chars <= 0) return;
+    this.ensureTodayCurrent(now);
+    if (model === 'inworld-tts-2') {
+      this.session.inworldStandardChars = (this.session.inworldStandardChars ?? 0) + chars;
+      this.today.inworldStandardChars = (this.today.inworldStandardChars ?? 0) + chars;
+      this.allTime.inworldStandardChars = (this.allTime.inworldStandardChars ?? 0) + chars;
+    } else {
+      this.session.inworldFlashChars = (this.session.inworldFlashChars ?? 0) + chars;
+      this.today.inworldFlashChars = (this.today.inworldFlashChars ?? 0) + chars;
+      this.allTime.inworldFlashChars = (this.allTime.inworldFlashChars ?? 0) + chars;
+    }
     this.scheduleSave();
   }
 
@@ -141,6 +190,12 @@ export class UsageTracker {
 
   getSnapshot(now = new Date()): UsageSnapshot {
     this.ensureTodayCurrent(now);
+    const ttsPerHourUsd =
+      this.activeTtsProvider === 'inworld'
+        ? this.activeInworldModel === 'inworld-tts-2'
+          ? INWORLD_PRICING.STANDARD_APPROX_USD_PER_HOUR
+          : INWORLD_PRICING.FLASH_APPROX_USD_PER_HOUR
+        : SONIOX_PRICING.TTS_USD_PER_HOUR;
     return {
       session: computeBucketView(this.session),
       today: computeBucketView(this.today),
@@ -148,9 +203,8 @@ export class UsageTracker {
       todayKey: this.todayKey,
       rates: {
         sttPerHourUsd: SONIOX_PRICING.STT_TRANSLATION_USD_PER_HOUR,
-        ttsPerHourUsd: SONIOX_PRICING.TTS_USD_PER_HOUR,
-        approxUsdPerMin:
-          (SONIOX_PRICING.STT_TRANSLATION_USD_PER_HOUR + SONIOX_PRICING.TTS_USD_PER_HOUR) / 60,
+        ttsPerHourUsd,
+        approxUsdPerMin: (SONIOX_PRICING.STT_TRANSLATION_USD_PER_HOUR + ttsPerHourUsd) / 60,
       },
     };
   }

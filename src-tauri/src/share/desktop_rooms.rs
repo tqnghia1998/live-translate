@@ -2,7 +2,7 @@ use crate::audio::app_discovery::list_audio_apps;
 use crate::audio::process_tap::{ProcessTap, TapEvent, TapFormat};
 use crate::audio::resampler::AudioResampler;
 use crate::audio::vad::SilenceGate;
-use crate::config::SupportedLanguage;
+use crate::config::{SupportedLanguage, TranslationTerm};
 use crate::share::protocol::{
     room_id_re, socket_url, token_re, RoomAccess, RoomInvite, ServerCredentials, HEARTBEAT_MS,
     STREAM_PATH,
@@ -266,16 +266,21 @@ impl DesktopRooms {
         &self,
         credentials: ServerCredentials,
         languages: Vec<SupportedLanguage>,
+        translation_terms: Vec<TranslationTerm>,
     ) -> Result<RoomAccess, String> {
         let revision = self.inner.lock().phase;
         let lang_strs: Vec<&str> = languages.iter().map(|l| l.as_str()).collect();
+        let mut req_payload = serde_json::json!({
+            "type": "create",
+            "token": credentials.token,
+            "languages": lang_strs,
+        });
+        if !translation_terms.is_empty() {
+            req_payload["translationTerms"] = serde_json::json!(translation_terms);
+        }
         let data = request_stream(
             &credentials.origin,
-            serde_json::json!({
-                "type": "create",
-                "token": credentials.token,
-                "languages": lang_strs,
-            }),
+            req_payload,
             "created",
             None,
         )

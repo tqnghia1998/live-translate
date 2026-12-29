@@ -1,6 +1,8 @@
 import {
+  InworldTtsModel,
   SupportedLanguage,
   TranslationTerm,
+  TtsProviderId,
 } from '../config/constants';
 
 export type SonioxLanguageCode = SupportedLanguage;
@@ -16,7 +18,17 @@ export type ConnectionState =
 
 export interface SonioxEndpointConfig {
   apiKey: string;
-  /** Speaking speed multiplier (0.7..1.3, default 1.15) */
+  /** Pluggable TTS backend provider (default `'soniox'`) */
+  ttsProvider?: TtsProviderId;
+  /** Inworld API key (Basic auth credential) when `ttsProvider === 'inworld'` */
+  inworldApiKey?: string;
+  /** Inworld TTS model (`inworld-tts-2-flash` default or `inworld-tts-2`) */
+  inworldModel?: InworldTtsModel;
+  /** Optional custom Inworld WebSocket URL */
+  inworldWsUrl?: string;
+  /** Optional custom Inworld voice ID override (built-in voice name or custom clone ID) */
+  inworldVoiceId?: string;
+  /** Speaking speed multiplier (0.7..1.3 for Soniox, 0.5..1.5 for Inworld; default 1.15) */
   ttsSpeed?: number;
   /** Detect different speakers via Soniox diarization and assign pitch-matched distinct voices (default true) */
   multiSpeakerVoices?: boolean;
@@ -161,6 +173,7 @@ export interface TranslationRuntimeControls {
   ttsSpeed?: number;
   speedOverride?: number | null;
   multiSpeakerVoices?: boolean;
+  translationTerms?: TranslationTerm[];
 }
 
 /**

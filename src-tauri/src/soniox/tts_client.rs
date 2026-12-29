@@ -1,13 +1,12 @@
 use crate::config::{
-    clamp_tts_speed, SupportedLanguage, KEEPALIVE_INTERVAL_MS, OUTPUT_SAMPLE_RATE,
+    clamp_tts_speed, SupportedLanguage, TtsProvider, KEEPALIVE_INTERVAL_MS, OUTPUT_SAMPLE_RATE,
 };
 use crate::soniox::phrase_buffer::{FlushedPhrase, SmartPhraseBuffer};
-use crate::soniox::types::TranslatedAudioEvent;
+use crate::tts::{OrderedStreamQueue, TtsCapabilities, TtsClientHandle, TtsCommand, TtsEvent};
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -99,28 +98,6 @@ pub struct TtsConnectOptions {
     pub voice_resolver: Option<VoiceResolver>,
 }
 
-#[derive(Debug)]
-pub enum TtsEvent {
-    Audio(TranslatedAudioEvent),
-    IdleTimeout(String),
-    Error(String),
-    Closed { manual: bool },
-}
-
-enum TtsCommand {
-    SendText {
-        text: String,
-        language: SupportedLanguage,
-        onset_wall_ms: Option<f64>,
-        speaker: Option<String>,
-    },
-    FlushPending,
-    ClearPending,
-    SetSpeed(f64),
-    StopSpeaking,
-    Close,
-}
-
 #[derive(Debug, Deserialize)]
 struct TtsResponseMessage {
     stream_id: Option<String>,
@@ -132,76 +109,12 @@ struct TtsResponseMessage {
     error_type: Option<String>,
 }
 
-struct ActiveTtsStream {
-    stream_id: String,
-    direction: String,
-    text: String,
-    onset_wall_ms: Option<f64>,
-    first_audio_received_wall_ms: Option<f64>,
-    buffered_chunks: VecDeque<Vec<u8>>,
-    ended: bool,
-    voice_started: bool,
-    first_emitted: bool,
-    last_activity: Instant,
-}
-
-pub struct SonioxTtsHandle {
-    cmd_tx: mpsc::UnboundedSender<TtsCommand>,
-    ready: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl SonioxTtsHandle {
-    pub fn is_ready(&self) -> bool {
-        self.ready.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub fn send_text_chunk(
-        &self,
-        text: String,
-        language: SupportedLanguage,
-        onset_wall_ms: Option<f64>,
-        speaker: Option<String>,
-    ) -> bool {
-        if !self.is_ready() || text.is_empty() {
-            return false;
-        }
-        self.cmd_tx
-            .send(TtsCommand::SendText {
-                text,
-                language,
-                onset_wall_ms,
-                speaker,
-            })
-            .is_ok()
-    }
-
-    pub fn flush_pending_buffer(&self) {
-        let _ = self.cmd_tx.send(TtsCommand::FlushPending);
-    }
-
-    pub fn clear_pending_buffer(&self) {
-        let _ = self.cmd_tx.send(TtsCommand::ClearPending);
-    }
-
-    pub fn set_speed(&self, speed: f64) {
-        let _ = self.cmd_tx.send(TtsCommand::SetSpeed(clamp_tts_speed(speed)));
-    }
-
-    pub fn stop_speaking(&self) {
-        let _ = self.cmd_tx.send(TtsCommand::StopSpeaking);
-    }
-
-    pub fn close(&self) {
-        self.ready
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        let _ = self.cmd_tx.send(TtsCommand::Close);
-    }
-}
+pub type SonioxTtsHandle = TtsClientHandle;
 
 pub async fn connect_soniox_tts(
     opts: TtsConnectOptions,
     event_tx: mpsc::UnboundedSender<TtsEvent>,
-) -> Result<(SonioxTtsHandle, u64, bool), String> {
+) -> Result<(TtsClientHandle, u64, bool), String> {
     if opts.api_key.trim().is_empty() {
         return Err("Missing SONIOX_API_KEY.".to_string());
     }
@@ -233,18 +146,20 @@ pub async fn connect_soniox_tts(
 
     let ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<TtsCommand>();
-    let handle = SonioxTtsHandle {
+    let handle = TtsClientHandle::new(
+        TtsProvider::Soniox,
+        opts.model.clone(),
+        TtsCapabilities::SONIOX,
         cmd_tx,
-        ready: ready.clone(),
-    };
+        ready.clone(),
+    );
 
     tokio::spawn(async move {
         let (mut write, mut read) = ws_stream.split();
         let mut phrase_buffer = SmartPhraseBuffer::new_soniox_tts();
         let mut speed = clamp_tts_speed(opts.speed);
         let mut stream_seq: u64 = 0;
-        let mut stream_order: VecDeque<String> = VecDeque::new();
-        let mut active_streams: HashMap<String, ActiveTtsStream> = HashMap::new();
+        let mut queue = OrderedStreamQueue::new();
         let mut last_activity = Instant::now();
         let mut debounce_deadline: Option<tokio::time::Instant> = None;
         let mut maintenance_ticker = tokio::time::interval(Duration::from_millis(1000));
@@ -258,8 +173,7 @@ pub async fn connect_soniox_tts(
             initial_lang: SupportedLanguage,
             voice_resolver: &Option<VoiceResolver>,
             stream_seq: &mut u64,
-            stream_order: &mut VecDeque<String>,
-            active_streams: &mut HashMap<String, ActiveTtsStream>,
+            queue: &mut OrderedStreamQueue,
             last_activity: &mut Instant,
         ) -> bool
         where
@@ -301,66 +215,13 @@ pub async fn connect_soniox_tts(
                 return false;
             }
             *last_activity = Instant::now();
-            active_streams.insert(
-                stream_id.clone(),
-                ActiveTtsStream {
-                    stream_id: stream_id.clone(),
-                    direction,
-                    text: flushed.phrase.trim().to_string(),
-                    onset_wall_ms: flushed.onset_wall_ms,
-                    first_audio_received_wall_ms: None,
-                    buffered_chunks: VecDeque::new(),
-                    ended: false,
-                    voice_started: false,
-                    first_emitted: false,
-                    last_activity: Instant::now(),
-                },
+            queue.register(
+                stream_id,
+                direction,
+                flushed.phrase.trim().to_string(),
+                flushed.onset_wall_ms,
             );
-            stream_order.push_back(stream_id);
             true
-        }
-
-        fn flush_ordered(
-            stream_order: &mut VecDeque<String>,
-            active_streams: &mut HashMap<String, ActiveTtsStream>,
-            event_tx: &mpsc::UnboundedSender<TtsEvent>,
-        ) {
-            while let Some(head_id) = stream_order.front().cloned() {
-                let Some(head) = active_streams.get_mut(&head_id) else {
-                    stream_order.pop_front();
-                    continue;
-                };
-                while let Some(chunk) = head.buffered_chunks.pop_front() {
-                    let is_first_chunk = !head.first_emitted;
-                    let mut latency_ms = None;
-                    if is_first_chunk {
-                        head.first_emitted = true;
-                        if let Some(onset) = head.onset_wall_ms {
-                            let recv = head
-                                .first_audio_received_wall_ms
-                                .unwrap_or_else(|| chrono::Utc::now().timestamp_millis() as f64);
-                            let elapsed = (recv - onset).max(0.0);
-                            if (350.0..=8000.0).contains(&elapsed) {
-                                latency_ms = Some(elapsed);
-                            }
-                        }
-                    }
-                    let _ = event_tx.send(TtsEvent::Audio(TranslatedAudioEvent {
-                        pcm24k: chunk,
-                        direction: head.direction.clone(),
-                        stream_id: Some(head.stream_id.clone()),
-                        is_first_chunk,
-                        text: if is_first_chunk { Some(head.text.clone()) } else { None },
-                        latency_ms,
-                    }));
-                }
-                if head.ended {
-                    active_streams.remove(&head_id);
-                    stream_order.pop_front();
-                    continue;
-                }
-                break;
-            }
         }
 
         loop {
@@ -379,7 +240,7 @@ pub async fn connect_soniox_tts(
                             for p in phrases {
                                 if !dispatch_phrase(
                                     &mut write, p, &opts.model, speed, opts.initial_language, &opts.voice_resolver,
-                                    &mut stream_seq, &mut stream_order, &mut active_streams, &mut last_activity
+                                    &mut stream_seq, &mut queue, &mut last_activity
                                 ).await {
                                     break;
                                 }
@@ -395,7 +256,7 @@ pub async fn connect_soniox_tts(
                             if let Some(p) = phrase_buffer.flush_now() {
                                 let _ = dispatch_phrase(
                                     &mut write, p, &opts.model, speed, opts.initial_language, &opts.voice_resolver,
-                                    &mut stream_seq, &mut stream_order, &mut active_streams, &mut last_activity
+                                    &mut stream_seq, &mut queue, &mut last_activity
                                 ).await;
                             }
                         }
@@ -409,8 +270,7 @@ pub async fn connect_soniox_tts(
                         Some(TtsCommand::StopSpeaking) => {
                             debounce_deadline = None;
                             phrase_buffer.clear();
-                            active_streams.clear();
-                            stream_order.clear();
+                            queue.clear();
                         }
                         Some(TtsCommand::Close) | None => {
                             manual_close = true;
@@ -424,24 +284,14 @@ pub async fn connect_soniox_tts(
                     if let Some(p) = phrase_buffer.flush_now() {
                         if !dispatch_phrase(
                             &mut write, p, &opts.model, speed, opts.initial_language, &opts.voice_resolver,
-                            &mut stream_seq, &mut stream_order, &mut active_streams, &mut last_activity
+                            &mut stream_seq, &mut queue, &mut last_activity
                         ).await {
                             break;
                         }
                     }
                 }
                 _ = maintenance_ticker.tick() => {
-                    // Expire wedged head streams (>12s idle)
-                    let mut expired_any = false;
-                    for s in active_streams.values_mut() {
-                        if !s.ended && s.last_activity.elapsed() >= Duration::from_secs(12) {
-                            s.ended = true;
-                            expired_any = true;
-                        }
-                    }
-                    if expired_any {
-                        flush_ordered(&mut stream_order, &mut active_streams, &event_tx);
-                    }
+                    queue.expire_stale(Duration::from_secs(12), &event_tx);
                     // CRITICAL INVARIANT: Soniox TTS requires {"keep_alive":true} every 10s (NOT {"type":"ping"})
                     if last_activity.elapsed() >= Duration::from_millis(KEEPALIVE_INTERVAL_MS) {
                         if write.send(Message::Text(r#"{"keep_alive":true}"#.into())).await.is_err() {
@@ -459,10 +309,7 @@ pub async fn connect_soniox_tts(
                                     let timed_out = parsed.error_code == Some(408)
                                         || parsed.error_type.as_deref() == Some("request_timeout");
                                     if let Some(sid) = &parsed.stream_id {
-                                        if let Some(s) = active_streams.get_mut(sid) {
-                                            s.ended = true;
-                                        }
-                                        flush_ordered(&mut stream_order, &mut active_streams, &event_tx);
+                                        queue.mark_ended(sid, &event_tx);
                                     }
                                     if timed_out {
                                         if parsed.stream_id.is_none() {
@@ -487,63 +334,14 @@ pub async fn connect_soniox_tts(
                                     if b64.is_empty() { None } else { base64::engine::general_purpose::STANDARD.decode(b64).ok() }
                                 });
                                 let ended = parsed.audio_end == Some(true) || parsed.terminated == Some(true);
-
-                                if let Some(stream) = active_streams.get_mut(&stream_id) {
-                                    stream.last_activity = Instant::now();
-                                    if let Some(raw_pcm) = pcm {
-                                        if !raw_pcm.is_empty() {
-                                            let mut processed = Some(raw_pcm);
-                                            if !stream.voice_started {
-                                                let (trimmed, started) = trim_leading_silence_pcm16(processed.as_ref().unwrap());
-                                                stream.voice_started = started;
-                                                processed = trimmed;
-                                            }
-                                            if ended {
-                                                if let Some(p) = processed {
-                                                    processed = trim_trailing_silence_pcm16(&p);
-                                                }
-                                            }
-                                            if let Some(p) = processed {
-                                                if !p.is_empty() {
-                                                    if stream.first_audio_received_wall_ms.is_none() {
-                                                        stream.first_audio_received_wall_ms =
-                                                            Some(chrono::Utc::now().timestamp_millis() as f64);
-                                                    }
-                                                    stream.buffered_chunks.push_back(p);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if ended {
-                                        stream.ended = true;
-                                    }
-                                    flush_ordered(&mut stream_order, &mut active_streams, &event_tx);
-                                }
+                                queue.push_chunk(&stream_id, pcm.as_deref(), ended, &event_tx);
                             }
                         }
                         Some(Ok(Message::Binary(bin))) => {
                             last_activity = Instant::now();
                             if !bin.is_empty() {
-                                if let Some(head_id) = stream_order.front().cloned() {
-                                    if let Some(stream) = active_streams.get_mut(&head_id) {
-                                        stream.last_activity = Instant::now();
-                                        let mut processed = Some(bin.to_vec());
-                                        if !stream.voice_started {
-                                            let (trimmed, started) = trim_leading_silence_pcm16(processed.as_ref().unwrap());
-                                            stream.voice_started = started;
-                                            processed = trimmed;
-                                        }
-                                        if let Some(p) = processed {
-                                            if !p.is_empty() {
-                                                if stream.first_audio_received_wall_ms.is_none() {
-                                                    stream.first_audio_received_wall_ms =
-                                                        Some(chrono::Utc::now().timestamp_millis() as f64);
-                                                }
-                                                stream.buffered_chunks.push_back(p);
-                                            }
-                                        }
-                                        flush_ordered(&mut stream_order, &mut active_streams, &event_tx);
-                                    }
+                                if let Some(head_id) = queue.head_id() {
+                                    queue.push_chunk(&head_id, Some(&bin), false, &event_tx);
                                 }
                             }
                         }

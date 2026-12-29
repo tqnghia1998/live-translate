@@ -1,63 +1,16 @@
 import { EventEmitter } from 'node:events';
 import WebSocket, { ClientOptions } from 'ws';
 import { AUDIO_CONFIG, LANGUAGE_VOICES, normalizeLanguageCode, SONIOX_CONFIG } from '../config/constants';
+import { OrderedStreamQueue } from '../tts/orderedStreamQueue';
+import { trimLeadingSilencePcm16, trimTrailingSilencePcm16 } from '../tts/pcmTrim';
+import { SONIOX_TTS_CAPABILITIES, TtsClientLike } from '../tts/types';
 import { SmartPhraseBuffer } from './phraseBuffer';
 import type { WebSocketFactory, WebSocketLike } from './sttClient';
-import { SingleDirection, SonioxLanguageCode, TranslatedAudioEvent } from './types';
+import { SingleDirection, SonioxLanguageCode } from './types';
+
+export { trimLeadingSilencePcm16, trimTrailingSilencePcm16 };
 
 const WS_OPEN = 1;
-const SILENCE_THRESHOLD_INT16 = 220; // ~ -43.5 dBFS (pure digital silence/breath floor)
-const MIN_TRIM_SAMPLES = 480; // 20ms at 24kHz (leaves tiny synthetic test buffers untouched)
-const LEAD_KEEP_SAMPLES = 240; // 10ms natural lead-in
-const LEAD_FADE_SAMPLES = 96; // 4ms anti-click fade-in
-const TRAIL_KEEP_SAMPLES = 480; // 20ms natural trailing breath
-const TRAIL_FADE_SAMPLES = 144; // 6ms anti-click fade-out
-
-export function trimLeadingSilencePcm16(pcm: Buffer): { out: Buffer | null; voiceStarted: boolean } {
-  const n = Math.floor(pcm.length / 2);
-  let firstSound = -1;
-  for (let i = 0; i < n; i++) {
-    if (Math.abs(pcm.readInt16LE(i * 2)) > SILENCE_THRESHOLD_INT16) {
-      firstSound = i;
-      break;
-    }
-  }
-  if (firstSound < 0) return { out: null, voiceStarted: false };
-  if (n < MIN_TRIM_SAMPLES) return { out: pcm, voiceStarted: true };
-  const start = Math.max(0, firstSound - LEAD_KEEP_SAMPLES);
-  if (start === 0) return { out: pcm, voiceStarted: true };
-  const trimmed = Buffer.from(pcm.subarray(start * 2));
-  const fadeLen = Math.min(LEAD_FADE_SAMPLES, Math.floor(trimmed.length / 2));
-  for (let i = 0; i < fadeLen; i++) {
-    const gain = i / fadeLen;
-    trimmed.writeInt16LE(Math.round(trimmed.readInt16LE(i * 2) * gain), i * 2);
-  }
-  return { out: trimmed, voiceStarted: true };
-}
-
-export function trimTrailingSilencePcm16(pcm: Buffer): Buffer | null {
-  const n = Math.floor(pcm.length / 2);
-  if (n < MIN_TRIM_SAMPLES) return pcm;
-  let lastSound = -1;
-  for (let i = n - 1; i >= 0; i--) {
-    if (Math.abs(pcm.readInt16LE(i * 2)) > SILENCE_THRESHOLD_INT16) {
-      lastSound = i;
-      break;
-    }
-  }
-  if (lastSound < 0) return null;
-  const end = Math.min(n, lastSound + 1 + TRAIL_KEEP_SAMPLES);
-  if (end >= n) return pcm;
-  const trimmed = Buffer.from(pcm.subarray(0, end * 2));
-  const outSamples = Math.floor(trimmed.length / 2);
-  const fadeLen = Math.min(TRAIL_FADE_SAMPLES, outSamples);
-  for (let i = 0; i < fadeLen; i++) {
-    const idx = outSamples - fadeLen + i;
-    const gain = (fadeLen - 1 - i) / fadeLen;
-    trimmed.writeInt16LE(Math.round(trimmed.readInt16LE(idx * 2) * gain), idx * 2);
-  }
-  return trimmed;
-}
 
 export interface SonioxTtsClientOptions {
   apiKey: string;
@@ -80,41 +33,13 @@ export interface SonioxTtsClientOptions {
   wsFactory?: WebSocketFactory;
 }
 
-interface ActiveTtsStream {
-  streamId: string;
-  direction: SingleDirection;
-  text: string;
-  onsetWallMs?: number;
-  firstAudioReceivedWallMs?: number;
-  bufferedChunks: Buffer[];
-  ended: boolean;
-  voiceStarted: boolean;
-  firstEmitted: boolean;
-  timeoutHandle: NodeJS.Timeout;
-}
+export class SonioxTtsClient extends EventEmitter implements TtsClientLike {
+  readonly provider = 'soniox' as const;
+  readonly model: string;
+  readonly capabilities = SONIOX_TTS_CAPABILITIES;
 
-interface SonioxTtsResponseMessage {
-  stream_id?: string;
-  audio?: string;
-  audio_end?: boolean;
-  terminated?: boolean;
-  error_code?: number;
-  error_message?: string;
-  error_type?: string;
-}
-
-/**
- * Persistent pipelined WebSocket client for Soniox Real-Time TTS (`tts-rt-v2`).
- *
- * Streams natural clauses via `SmartPhraseBuffer` with a fresh `stream_id` + `text_end: true`
- * per clause over a single warm `TCP_NODELAY` WebSocket (`~420ms` warm TTFA, 0% local CPU).
- * Multiple clauses synthesize concurrently on Soniox GPUs and emit strictly in order so
- * back-to-back clauses have zero inter-clause gap.
- */
-export class SonioxTtsClient extends EventEmitter {
   private readonly apiKey: string;
   private readonly initialLanguage: SonioxLanguageCode;
-  private readonly model: string;
   private readonly wsUrl: string;
   private readonly voices: Record<SonioxLanguageCode, string>;
   private readonly voiceResolver?: (
@@ -124,6 +49,7 @@ export class SonioxTtsClient extends EventEmitter {
   private readonly keepaliveIntervalMs: number;
   private readonly wsFactory: WebSocketFactory;
   private readonly phraseBuffer: SmartPhraseBuffer;
+  private readonly queue: OrderedStreamQueue;
 
   private speed: number;
   private ws: WebSocketLike | null = null;
@@ -133,8 +59,6 @@ export class SonioxTtsClient extends EventEmitter {
   private lastActivityAt = 0;
   private keepaliveTimer: NodeJS.Timeout | null = null;
   private streamSeq = 0;
-  private streamOrder: string[] = [];
-  private activeStreams = new Map<string, ActiveTtsStream>();
 
   constructor(options: SonioxTtsClientOptions) {
     super();
@@ -147,6 +71,7 @@ export class SonioxTtsClient extends EventEmitter {
     this.voiceResolver = options.voiceResolver;
     this.keepaliveIntervalMs = options.keepaliveIntervalMs ?? SONIOX_CONFIG.KEEPALIVE_INTERVAL_MS;
     this.wsFactory = options.wsFactory ?? ((url, opts) => new WebSocket(url, opts));
+    this.queue = new OrderedStreamQueue((evt) => this.emit('audio', evt));
 
     // Quality-first full-sentence / grammatical-clause buffering:
     // keeps short phrases ("Oh,", "In my opinion,") intact while splitting long run-on sentences
@@ -251,8 +176,9 @@ export class SonioxTtsClient extends EventEmitter {
         this.lastActivityAt = Date.now();
         if (isBinary) {
           const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
-          if (buf.length > 0 && this.streamOrder.length > 0) {
-            this.handleStreamChunk(this.streamOrder[0], buf, false);
+          const headId = this.queue.headId();
+          if (buf.length > 0 && headId) {
+            this.queue.pushChunk(headId, buf, false);
           }
           return;
         }
@@ -263,7 +189,15 @@ export class SonioxTtsClient extends EventEmitter {
               ? data.toString('utf8')
               : Buffer.from(data as ArrayBuffer).toString('utf8');
         try {
-          const msg = JSON.parse(text) as SonioxTtsResponseMessage;
+          const msg = JSON.parse(text) as {
+            stream_id?: string;
+            audio?: string;
+            audio_end?: boolean;
+            terminated?: boolean;
+            error_code?: number;
+            error_message?: string;
+            error_type?: string;
+          };
           this.handleServerMessage(msg);
         } catch {
           // Ignore malformed JSON frame
@@ -370,29 +304,7 @@ export class SonioxTtsClient extends EventEmitter {
       this.voices[language] ||
       LANGUAGE_VOICES.en;
 
-    // Guard against a wedged stream stalling later pipelined clauses
-    const timeoutHandle = setTimeout(() => {
-      const stale = this.activeStreams.get(streamId);
-      if (stale) {
-        stale.ended = true;
-        this.flushOrderedStreams();
-      }
-    }, 12_000);
-
-    const stream: ActiveTtsStream = {
-      streamId,
-      direction,
-      text: phrase.trim(),
-      onsetWallMs,
-      bufferedChunks: [],
-      ended: false,
-      voiceStarted: false,
-      firstEmitted: false,
-      timeoutHandle,
-    };
-
-    this.activeStreams.set(streamId, stream);
-    this.streamOrder.push(streamId);
+    this.queue.register(streamId, direction, phrase.trim(), onsetWallMs);
 
     try {
       this.ws.send(
@@ -416,33 +328,25 @@ export class SonioxTtsClient extends EventEmitter {
       );
       this.lastActivityAt = Date.now();
     } catch (err) {
-      clearTimeout(timeoutHandle);
-      this.activeStreams.delete(streamId);
-      this.streamOrder = this.streamOrder.filter((id) => id !== streamId);
+      this.queue.remove(streamId);
       this.emit('error', err instanceof Error ? err : new Error(String(err)));
     }
   }
 
-  private resetStreamTimeout(stream: ActiveTtsStream): void {
-    clearTimeout(stream.timeoutHandle);
-    stream.timeoutHandle = setTimeout(() => {
-      const stale = this.activeStreams.get(stream.streamId);
-      if (stale) {
-        stale.ended = true;
-        this.flushOrderedStreams();
-      }
-    }, 15_000);
-  }
-
-  private handleServerMessage(msg: SonioxTtsResponseMessage): void {
+  private handleServerMessage(msg: {
+    stream_id?: string;
+    audio?: string;
+    audio_end?: boolean;
+    terminated?: boolean;
+    error_code?: number;
+    error_message?: string;
+    error_type?: string;
+  }): void {
     if (msg.error_message || msg.error_code || msg.error_type) {
       const ws = this.ws;
       const timedOut = msg.error_code === 408 || msg.error_type === 'request_timeout';
-      // A stream ID scopes the failure to that clause, even if it already expired locally.
-      const stream = msg.stream_id ? this.activeStreams.get(msg.stream_id) : undefined;
-      if (stream) {
-        stream.ended = true;
-        this.flushOrderedStreams();
+      if (msg.stream_id) {
+        this.queue.markEnded(msg.stream_id);
       }
       if (timedOut) {
         if (!msg.stream_id) {
@@ -470,84 +374,7 @@ export class SonioxTtsClient extends EventEmitter {
         : null;
     const ended = msg.audio_end === true || msg.terminated === true;
 
-    this.handleStreamChunk(streamId, pcm, ended);
-  }
-
-  private handleStreamChunk(streamId: string, pcm: Buffer | null, ended: boolean): void {
-    const stream = this.activeStreams.get(streamId);
-    if (!stream) return;
-
-    this.resetStreamTimeout(stream);
-
-    if (pcm && pcm.length > 0) {
-      let processed: Buffer | null = pcm;
-      if (!stream.voiceStarted) {
-        const lead = trimLeadingSilencePcm16(processed);
-        stream.voiceStarted = lead.voiceStarted;
-        processed = lead.out;
-      }
-      if (processed && processed.length > 0 && ended) {
-        processed = trimTrailingSilencePcm16(processed);
-      }
-      if (processed && processed.length > 0) {
-        if (stream.firstAudioReceivedWallMs === undefined) {
-          stream.firstAudioReceivedWallMs = Date.now();
-        }
-        stream.bufferedChunks.push(processed);
-      }
-    }
-    if (ended) {
-      stream.ended = true;
-    }
-
-    this.flushOrderedStreams();
-  }
-
-  private flushOrderedStreams(): void {
-    while (this.streamOrder.length > 0) {
-      const headId = this.streamOrder[0];
-      const head = this.activeStreams.get(headId);
-      if (!head) {
-        this.streamOrder.shift();
-        continue;
-      }
-
-      while (head.bufferedChunks.length > 0) {
-        const chunk = head.bufferedChunks.shift()!;
-        const isFirstChunk = !head.firstEmitted;
-        let latencyMs: number | undefined;
-        if (isFirstChunk) {
-          head.firstEmitted = true;
-          if (typeof head.onsetWallMs === 'number') {
-            // Measure true STT+TTS latency at chunk arrival (never double-count FIFO head-of-line wait!)
-            const recvWallMs = head.firstAudioReceivedWallMs ?? Date.now();
-            const elapsed = Math.max(0, recvWallMs - head.onsetWallMs);
-            if (elapsed >= 350 && elapsed <= 8000) {
-              latencyMs = elapsed;
-            }
-          }
-        }
-        const evt: TranslatedAudioEvent = {
-          pcm24k: chunk,
-          direction: head.direction,
-          streamId: head.streamId,
-          isFirstChunk,
-          text: isFirstChunk ? head.text : undefined,
-          latencyMs,
-        };
-        this.emit('audio', evt);
-      }
-
-      if (head.ended) {
-        clearTimeout(head.timeoutHandle);
-        this.activeStreams.delete(headId);
-        this.streamOrder.shift();
-        continue;
-      }
-
-      // Head stream is still receiving chunks; keep subsequent pipelined streams buffered in order
-      break;
-    }
+    this.queue.pushChunk(streamId, pcm, ended);
   }
 
   private startKeepalive(): void {
@@ -576,11 +403,7 @@ export class SonioxTtsClient extends EventEmitter {
   }
 
   private clearActiveStreams(): void {
-    for (const s of this.activeStreams.values()) {
-      clearTimeout(s.timeoutHandle);
-    }
-    this.activeStreams.clear();
-    this.streamOrder = [];
+    this.queue.clear();
   }
 
   private closeForReconnect(reason: string): void {

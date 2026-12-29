@@ -1,4 +1,4 @@
-use crate::config::{clamp_tts_speed, SupportedLanguage, FRAME_BYTES};
+use crate::config::{clamp_tts_speed, SupportedLanguage, TranslationTerm, FRAME_BYTES};
 use crate::share::protocol::{socket_url, ServerCredentials, PERSONAL_PATH};
 use crate::soniox::types::{
     HandshakeTelemetry, PipelineEvent, PoolStatusEvent, TranscriptEvent, TranslatedAudioEvent,
@@ -20,6 +20,7 @@ pub struct RemoteRuntimeControls {
     pub tts_speed: f64,
     pub multi_speaker_voices: bool,
     pub speed_override: Option<f64>,
+    pub translation_terms: Vec<TranslationTerm>,
 }
 
 struct RemoteInner {
@@ -124,7 +125,12 @@ impl RemoteTranslationPipeline {
         g.send_json(serde_json::json!({ "type": "configure", "speedOverride": val }));
     }
 
-    pub fn update_config(&self, tts_speed: Option<f64>, multi_speaker_voices: Option<bool>) {
+    pub fn update_config(
+        &self,
+        tts_speed: Option<f64>,
+        multi_speaker_voices: Option<bool>,
+        translation_terms: Option<Vec<TranslationTerm>>,
+    ) {
         let mut g = self.inner.lock();
         let mut patch = serde_json::Map::new();
         patch.insert("type".to_string(), serde_json::Value::String("configure".to_string()));
@@ -142,6 +148,13 @@ impl RemoteTranslationPipeline {
             if m != g.controls.multi_speaker_voices {
                 g.controls.multi_speaker_voices = m;
                 patch.insert("multiSpeakerVoices".to_string(), serde_json::json!(m));
+                any = true;
+            }
+        }
+        if let Some(terms) = translation_terms {
+            if terms != g.controls.translation_terms {
+                g.controls.translation_terms = terms.clone();
+                patch.insert("translationTerms".to_string(), serde_json::json!(terms));
                 any = true;
             }
         }
@@ -227,6 +240,9 @@ impl RemoteTranslationPipeline {
             });
             if let Some(ov) = g.controls.speed_override {
                 payload["speedOverride"] = serde_json::json!(ov);
+            }
+            if !g.controls.translation_terms.is_empty() {
+                payload["translationTerms"] = serde_json::json!(g.controls.translation_terms);
             }
             g.emit_status("connecting");
             (url, payload)

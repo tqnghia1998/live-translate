@@ -1,16 +1,16 @@
 use crate::audio::speaker_pitch::{SpeakerGender, SpeakerVoiceAssigner};
 use crate::config::{
-    clamp_tts_speed, SupportedLanguage, RECONNECT_BASE_MS, RECONNECT_MAX_MS,
+    clamp_inworld_tts_speed, clamp_tts_speed, normalize_inworld_model, SupportedLanguage,
+    TtsProvider, INWORLD_FEMALE_VOICES, INWORLD_MALE_VOICES, RECONNECT_BASE_MS, RECONNECT_MAX_MS,
 };
 use crate::soniox::stt_client::{
     append_rolling_context, connect_soniox_stt, SonioxSttHandle, SttConnectOptions, SttEvent,
 };
-use crate::soniox::tts_client::{
-    connect_soniox_tts, SonioxTtsHandle, TtsConnectOptions, TtsEvent, VoiceResolver,
-};
+use crate::soniox::tts_client::VoiceResolver;
 use crate::soniox::types::{
     HandshakeTelemetry, PipelineEvent, PoolStatusEvent, SonioxEndpointConfig,
 };
+use crate::tts::{connect_tts, TtsClientHandle, TtsEvent, TtsFactoryParams};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -32,7 +32,7 @@ struct PipelineInner {
     stt_seq: u64,
     tts_seq: u64,
     stt: Option<SonioxSttHandle>,
-    tts: Option<SonioxTtsHandle>,
+    tts: Option<TtsClientHandle>,
     last_telemetry: Option<HandshakeTelemetry>,
     speaker_assigner: Arc<Mutex<SpeakerVoiceAssigner>>,
     pending_speech_onset_ms: Option<f64>,
@@ -51,8 +51,32 @@ struct PipelineInner {
 
 impl PipelineInner {
     fn effective_speed(&self) -> f64 {
-        self.runtime_speed_override
-            .unwrap_or(self.config.tts_speed)
+        let raw = self.runtime_speed_override.unwrap_or(self.config.tts_speed);
+        if let Some(tts) = &self.tts {
+            tts.capabilities().clamp_speed(raw)
+        } else {
+            match self.config.tts_provider {
+                TtsProvider::Inworld => clamp_inworld_tts_speed(raw),
+                TtsProvider::Soniox => clamp_tts_speed(raw),
+            }
+        }
+    }
+
+    fn region_label(&self) -> String {
+        match self.config.tts_provider {
+            TtsProvider::Soniox => "soniox:stt-v6+tts-v2".to_string(),
+            TtsProvider::Inworld => format!(
+                "soniox:stt-v6+{}",
+                normalize_inworld_model(&self.config.inworld_model)
+            ),
+        }
+    }
+
+    fn tts_provider_display_name(&self) -> &'static str {
+        match self.config.tts_provider {
+            TtsProvider::Soniox => "Soniox",
+            TtsProvider::Inworld => "Inworld",
+        }
     }
 
     fn reset_stt_clock_state(&mut self) {
@@ -89,7 +113,7 @@ impl PipelineInner {
                 self.last_telemetry
                     .as_ref()
                     .map(|t| t.region_label.clone())
-                    .unwrap_or_else(|| "soniox:stt-v6+tts-v2".to_string()),
+                    .unwrap_or_else(|| self.region_label()),
             ),
             handshake_ms: self.last_telemetry.as_ref().map(|t| t.handshake_ms),
             message,
@@ -188,7 +212,16 @@ impl SonioxTranslationPipeline {
 
     pub fn set_runtime_speed_override(&self, speed: Option<f64>) {
         let mut g = self.inner.lock();
-        g.runtime_speed_override = speed.filter(|v| v.is_finite()).map(clamp_tts_speed);
+        g.runtime_speed_override = speed.filter(|v| v.is_finite()).map(|v| {
+            if let Some(tts) = &g.tts {
+                tts.capabilities().clamp_speed(v)
+            } else {
+                match g.config.tts_provider {
+                    TtsProvider::Inworld => clamp_inworld_tts_speed(v),
+                    TtsProvider::Soniox => clamp_tts_speed(v),
+                }
+            }
+        });
         let eff = g.effective_speed();
         if let Some(tts) = &g.tts {
             tts.set_speed(eff);
@@ -308,9 +341,10 @@ impl SonioxTranslationPipeline {
         };
 
         let total_ready_ms = start.elapsed().as_millis().max(1) as u64;
+        let region_label = self.inner.lock().region_label();
         let telemetry = HandshakeTelemetry {
             provider: "soniox".to_string(),
-            region_label: "soniox:stt-v6+tts-v2".to_string(),
+            region_label,
             stt_handshake_ms: stt_ms,
             tts_handshake_ms: tts_ms,
             handshake_ms: stt_ms.max(tts_ms),
@@ -357,17 +391,42 @@ impl SonioxTranslationPipeline {
         new_cfg: SonioxEndpointConfig,
         speed_explicit: bool,
     ) -> Result<(), String> {
-        let (started, key_changed, stt_changed) = {
+        let (started, stt_needs_swap, tts_needs_swap) = {
             let mut g = self.inner.lock();
             let prev_key = g.config.api_key.trim().to_string();
             let prev_multi = g.config.multi_speaker_voices;
             let prev_terms = g.config.translation_terms.clone();
+            let prev_tts_provider = g.config.tts_provider;
+            let prev_inworld_key = g.config.inworld_api_key.trim().to_string();
+            let prev_inworld_model = normalize_inworld_model(&g.config.inworld_model);
+            let prev_inworld_voice = g
+                .config
+                .inworld_voice_id
+                .as_deref()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
 
             g.config = new_cfg;
             let next_key = g.config.api_key.trim().to_string();
             let key_changed = !next_key.is_empty() && next_key != prev_key;
             let multi_changed = g.config.multi_speaker_voices != prev_multi;
             let terms_changed = g.config.translation_terms != prev_terms;
+            let next_inworld_key = g.config.inworld_api_key.trim().to_string();
+            let next_inworld_model = normalize_inworld_model(&g.config.inworld_model);
+            let next_inworld_voice = g
+                .config
+                .inworld_voice_id
+                .as_deref()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+
+            let tts_provider_changed = g.config.tts_provider != prev_tts_provider;
+            let inworld_changed = g.config.tts_provider == TtsProvider::Inworld
+                && (next_inworld_key != prev_inworld_key
+                    || next_inworld_model != prev_inworld_model
+                    || next_inworld_voice != prev_inworld_voice);
+            let soniox_tts_key_changed =
+                g.config.tts_provider == TtsProvider::Soniox && key_changed;
 
             if multi_changed {
                 let mut sa = g.speaker_assigner.lock();
@@ -383,18 +442,37 @@ impl SonioxTranslationPipeline {
                     tts.set_speed(s);
                 }
             }
-            (g.started, key_changed, multi_changed || terms_changed)
+            (
+                g.started,
+                key_changed || multi_changed || terms_changed,
+                tts_provider_changed || inworld_changed || soniox_tts_key_changed,
+            )
         };
 
         if !started {
             return Ok(());
         }
-        if key_changed {
+        if stt_needs_swap && tts_needs_swap {
             let epoch = self.inner.lock().lifecycle_epoch;
-            let _ = tokio::try_join!(self.open_stt(epoch), self.open_tts(epoch))?;
-            self.inner.lock().emit_status("connected", None);
-        } else if stt_changed {
+            let (_, tts_ms) = tokio::try_join!(self.open_stt(epoch), self.open_tts(epoch))?;
+            let mut g = self.inner.lock();
+            let region_label = g.region_label();
+            let updated_telemetry = if let Some(ref mut t) = g.last_telemetry {
+                t.region_label = region_label;
+                t.tts_handshake_ms = tts_ms;
+                t.handshake_ms = t.stt_handshake_ms.max(tts_ms);
+                Some(t.clone())
+            } else {
+                None
+            };
+            if let Some(telem) = updated_telemetry {
+                let _ = g.event_tx.send(PipelineEvent::Telemetry(telem));
+            }
+            g.emit_status("connected", None);
+        } else if stt_needs_swap {
             self.hot_swap_stt().await?;
+        } else if tts_needs_swap {
+            self.hot_swap_tts().await?;
         }
         Ok(())
     }
@@ -436,6 +514,31 @@ impl SonioxTranslationPipeline {
             tts.clear_pending_buffer();
         }
         let state = if g.tts.as_ref().is_some_and(|t| t.is_ready()) {
+            "connected"
+        } else {
+            "reconnecting"
+        };
+        g.emit_status(state, None);
+        Ok(())
+    }
+
+    async fn hot_swap_tts(&self) -> Result<(), String> {
+        let epoch = self.inner.lock().lifecycle_epoch;
+        let tts_ms = self.open_tts(epoch).await?;
+        let mut g = self.inner.lock();
+        let region_label = g.region_label();
+        let updated_telemetry = if let Some(ref mut t) = g.last_telemetry {
+            t.region_label = region_label;
+            t.tts_handshake_ms = tts_ms;
+            t.handshake_ms = t.stt_handshake_ms.max(tts_ms);
+            Some(t.clone())
+        } else {
+            None
+        };
+        if let Some(telem) = updated_telemetry {
+            let _ = g.event_tx.send(PipelineEvent::Telemetry(telem));
+        }
+        let state = if g.stt.as_ref().is_some_and(|s| s.is_ready()) {
             "connected"
         } else {
             "reconnecting"
@@ -636,32 +739,62 @@ impl SonioxTranslationPipeline {
     }
 
     async fn open_tts(&self, epoch: u64) -> Result<u64, String> {
-        let (seq, opts) = {
+        let (seq, params) = {
             let mut g = self.inner.lock();
             g.tts_seq += 1;
             let seq = g.tts_seq;
             let assigner = g.speaker_assigner.clone();
-            let resolver: VoiceResolver = Arc::new(move |speaker_id, lang| {
-                let slot = assigner.lock().resolve_slot(Some(speaker_id))?;
-                let pool = match slot.gender {
-                    SpeakerGender::Female => lang.female_voices(),
-                    SpeakerGender::Male => lang.male_voices(),
-                };
-                Some(pool[slot.index % pool.len()].to_string())
-            });
-            let opts = TtsConnectOptions {
-                api_key: g.config.api_key.clone(),
+            let provider = g.config.tts_provider;
+            let inworld_override = g
+                .config
+                .inworld_voice_id
+                .as_deref()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            let resolver: VoiceResolver = match provider {
+                TtsProvider::Soniox => Arc::new(move |speaker_id, lang| {
+                    let slot = assigner.lock().resolve_slot(Some(speaker_id))?;
+                    let pool = match slot.gender {
+                        SpeakerGender::Female => lang.female_voices(),
+                        SpeakerGender::Male => lang.male_voices(),
+                    };
+                    Some(pool[slot.index % pool.len()].to_string())
+                }),
+                TtsProvider::Inworld => {
+                    let pinned = inworld_override.clone();
+                    Arc::new(move |speaker_id, _lang| {
+                        let slot = assigner.lock().resolve_slot(Some(speaker_id))?;
+                        if slot.index == 0 {
+                            if let Some(ref custom) = pinned {
+                                return Some(custom.clone());
+                            }
+                        }
+                        let pool = match slot.gender {
+                            SpeakerGender::Female => INWORLD_FEMALE_VOICES,
+                            SpeakerGender::Male => INWORLD_MALE_VOICES,
+                        };
+                        Some(pool[slot.index % pool.len()].to_string())
+                    })
+                }
+            };
+            let params = TtsFactoryParams {
+                provider,
+                soniox_api_key: g.config.api_key.clone(),
+                soniox_model: g.config.tts_model.clone(),
+                soniox_ws_url: g.config.tts_ws_url.clone(),
+                inworld_api_key: g.config.inworld_api_key.clone(),
+                inworld_model: g.config.inworld_model.clone(),
+                inworld_ws_url: g.config.inworld_ws_url.clone(),
+                inworld_voice_id: inworld_override,
                 initial_language: g.target_language,
                 speed: g.effective_speed(),
-                model: g.config.tts_model.clone(),
-                ws_url: g.config.tts_ws_url.clone(),
                 voice_resolver: Some(resolver),
             };
-            (seq, opts)
+            (seq, params)
         };
 
         let (tx, mut rx) = mpsc::unbounded_channel::<TtsEvent>();
-        let (handle, handshake_ms, _) = connect_soniox_tts(opts, tx).await?;
+        let (handle, handshake_ms, _) = connect_tts(params, tx).await?;
 
         {
             let mut g = self.inner.lock();
@@ -695,6 +828,9 @@ impl SonioxTranslationPipeline {
                                 g.last_audio_out_at_ms = now;
                             }
                             let _ = g.event_tx.send(PipelineEvent::Audio(audio));
+                        }
+                        TtsEvent::Usage(u) => {
+                            let _ = g.event_tx.send(PipelineEvent::TtsUsage(u));
                         }
                         TtsEvent::IdleTimeout(_) => {
                             g.tts_reconnect_attempts = 0;
@@ -773,9 +909,13 @@ impl SonioxTranslationPipeline {
             g.tts_reconnect_attempts += 1;
             let shift = (g.tts_reconnect_attempts - 1).min(5);
             let d = (RECONNECT_BASE_MS.saturating_mul(1 << shift)).min(RECONNECT_MAX_MS);
+            let provider_name = g.tts_provider_display_name();
             g.emit_status(
                 "reconnecting",
-                Some(format!("Reconnecting Soniox TTS in {}s...", (d / 1000).max(1))),
+                Some(format!(
+                    "Reconnecting {provider_name} TTS in {}s...",
+                    (d / 1000).max(1)
+                )),
             );
             d
         };

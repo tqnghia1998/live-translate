@@ -8,11 +8,12 @@ use crate::audio::vad::SilenceGate;
 use crate::audio::vocal_separator::{AiVocalSeparator, VocalSeparatorEvent};
 use crate::config::{
     canonical_tab_key, clamp_tts_speed, clean_tab_url, detect_hardware_tier,
-    is_supported_browser_bundle_id, is_valid_soniox_api_key, load_persisted_settings,
-    normalize_translation_terms, save_persisted_settings, usage_stats_path, CapturePreferences,
-    PersistedSettings, RememberedApp, SupportedLanguage, TranslationTerm, BROWSER_CHROME_BUNDLE_ID,
-    BROWSER_EDGE_BUNDLE_ID, DEFAULT_TTS_SPEED, MAX_TRANSLATION_TERMS, STT_MODEL, STT_WS_URL,
-    TTS_MODEL, TTS_WS_URL,
+    is_supported_browser_bundle_id, is_valid_inworld_api_key, is_valid_soniox_api_key,
+    load_persisted_settings, normalize_inworld_model, normalize_translation_terms,
+    save_persisted_settings, usage_stats_path, CapturePreferences, PersistedSettings,
+    RememberedApp, SupportedLanguage, TranslationTerm, TtsProvider, BROWSER_CHROME_BUNDLE_ID,
+    BROWSER_EDGE_BUNDLE_ID, DEFAULT_TTS_SPEED, INWORLD_TTS_WS_URL, MAX_TRANSLATION_TERMS,
+    STT_MODEL, STT_WS_URL, TTS_MODEL, TTS_WS_URL,
 };
 use crate::media_channel::MediaBroadcaster;
 use crate::overlay::{
@@ -87,6 +88,9 @@ pub struct TranslatorStateSnapshot {
     pub multi_speaker_voices: bool,
     pub translation_terms: Vec<TranslationTerm>,
     pub has_api_key: bool,
+    pub tts_provider: TtsProvider,
+    pub has_inworld_api_key: bool,
+    pub inworld_model: String,
     pub server_origin: String,
     pub use_server: bool,
     pub engine_mode: String, // "local" | "server" | "room"
@@ -256,6 +260,11 @@ impl CoreState {
     pub fn soniox_endpoint_config(&self) -> SonioxEndpointConfig {
         SonioxEndpointConfig {
             api_key: self.settings.api_key.clone(),
+            tts_provider: self.settings.tts_provider,
+            inworld_api_key: self.settings.inworld_api_key.clone(),
+            inworld_model: normalize_inworld_model(&self.settings.inworld_model),
+            inworld_ws_url: INWORLD_TTS_WS_URL.to_string(),
+            inworld_voice_id: None,
             tts_speed: clamp_tts_speed(self.settings.tts_speed),
             multi_speaker_voices: self.settings.multi_speaker_voices,
             translation_terms: normalize_translation_terms(
@@ -273,11 +282,23 @@ impl CoreState {
         is_valid_soniox_api_key(&self.settings.api_key)
     }
 
+    pub fn has_valid_inworld_key(&self) -> bool {
+        is_valid_inworld_api_key(&self.settings.inworld_api_key)
+    }
+
     pub fn has_personal_credentials(&self) -> bool {
         match self.engine_mode.as_str() {
             "room" => self.configured_room_invite.is_some(),
             "server" => self.server_credentials.is_some(),
-            _ => self.has_valid_soniox_key(),
+            _ => {
+                if !self.has_valid_soniox_key() {
+                    return false;
+                }
+                match self.settings.tts_provider {
+                    TtsProvider::Soniox => true,
+                    TtsProvider::Inworld => self.has_valid_inworld_key(),
+                }
+            }
         }
     }
 
@@ -285,7 +306,10 @@ impl CoreState {
         match self.engine_mode.as_str() {
             "room" => "Shared audio".to_string(),
             "server" => "Translation server".to_string(),
-            _ => "Soniox".to_string(),
+            _ => match self.settings.tts_provider {
+                TtsProvider::Soniox => "Soniox".to_string(),
+                TtsProvider::Inworld => "Soniox + Inworld".to_string(),
+            },
         }
     }
 
@@ -351,6 +375,9 @@ impl CoreState {
                 MAX_TRANSLATION_TERMS,
             ),
             has_api_key: self.has_valid_soniox_key(),
+            tts_provider: self.settings.tts_provider,
+            has_inworld_api_key: self.has_valid_inworld_key(),
+            inworld_model: normalize_inworld_model(&self.settings.inworld_model),
             server_origin: self
                 .server_credentials
                 .as_ref()
@@ -504,11 +531,17 @@ impl AppState {
             }),
         );
 
+        let mut usage_tracker = UsageTracker::new(Some(usage_stats_path()));
+        {
+            let g = core.lock();
+            usage_tracker.set_tts_engine(g.settings.tts_provider, &g.settings.inworld_model);
+        }
+
         let state = Self {
             app: app.clone(),
             core,
             media: MediaBroadcaster::new(),
-            usage: Arc::new(Mutex::new(UsageTracker::new(Some(usage_stats_path())))),
+            usage: Arc::new(Mutex::new(usage_tracker)),
             process_tap: Arc::new(tokio::sync::Mutex::new(ProcessTap::new())),
             vocal_separator,
             native_video: Arc::new(NativeWindowCapture::new()),
@@ -850,7 +883,11 @@ impl AppState {
             };
             if is_remote {
                 if let ActivePipeline::Remote(ref rp) = p {
-                    rp.update_config(Some(cfg.tts_speed), Some(cfg.multi_speaker_voices));
+                    rp.update_config(
+                        Some(cfg.tts_speed),
+                        Some(cfg.multi_speaker_voices),
+                        Some(cfg.translation_terms),
+                    );
                 }
             } else if let ActivePipeline::Local(ref lp) = p {
                 let _ = lp.update_config(cfg, false).await;
@@ -874,6 +911,10 @@ impl AppState {
                         tts_speed: g.settings.tts_speed,
                         multi_speaker_voices: g.settings.multi_speaker_voices,
                         speed_override: None,
+                        translation_terms: normalize_translation_terms(
+                            &g.settings.translation_terms,
+                            MAX_TRANSLATION_TERMS,
+                        ),
                     },
                     event_tx,
                 ))
@@ -923,6 +964,13 @@ impl AppState {
                                 evt.latency_ms,
                                 &evt.pcm24k,
                             );
+                        }
+                    }
+                    PipelineEvent::TtsUsage(usage_evt) => {
+                        if !is_remote && usage_evt.provider == TtsProvider::Inworld {
+                            st.usage
+                                .lock()
+                                .record_inworld_chars(usage_evt.chars, &usage_evt.model);
                         }
                     }
                     PipelineEvent::InputTranscript(evt) => {
@@ -1222,7 +1270,7 @@ impl AppState {
             let mut g = self.core.lock();
             g.selected_pid = Some(pid);
             g.selected_app_name = Some(app_name);
-            g.engine_mode == "local" && g.has_valid_soniox_key() && !g.running && !self.rooms.is_joined()
+            g.engine_mode == "local" && g.has_personal_credentials() && !g.running && !self.rooms.is_joined()
         };
         self.broadcast_state();
         if !should_prewarm {

@@ -1,8 +1,9 @@
 use crate::audio::app_discovery::AppInfo;
 use crate::audio::playback::{PlaybackSettings, SoundMode};
 use crate::config::{
-    clamp_tts_speed, is_supported_browser_bundle_id, normalize_translation_terms, RememberedApp,
-    SupportedLanguage, TranslationTerm, MAX_TRANSLATION_TERMS,
+    clamp_tts_speed, is_supported_browser_bundle_id, normalize_inworld_model,
+    normalize_translation_terms, RememberedApp, SupportedLanguage, TranslationTerm, TtsProvider,
+    MAX_TRANSLATION_TERMS,
 };
 use crate::overlay::STICKY_WINDOW_LABEL;
 use crate::share::desktop_rooms::RoomSnapshot;
@@ -125,6 +126,9 @@ pub struct StartTranslationParams {
 #[serde(rename_all = "camelCase")]
 pub struct SetCredentialsParams {
     pub api_key: Option<String>,
+    pub tts_provider: Option<TtsProvider>,
+    pub inworld_api_key: Option<String>,
+    pub inworld_model: Option<String>,
     pub tts_speed: Option<f64>,
     pub translation_terms: Option<Vec<TranslationTerm>>,
 }
@@ -233,7 +237,7 @@ pub async fn set_translation_server(
             "local".to_string()
         };
         g.save_settings_now();
-        if !params.enabled && !g.running && g.has_valid_soniox_key() {
+        if !params.enabled && !g.running && g.has_personal_credentials() {
             g.selected_pid
                 .zip(g.selected_app_name.clone())
         } else {
@@ -315,16 +319,19 @@ pub async fn rooms_create(
     state: State<'_, AppState>,
     language: SupportedLanguage,
 ) -> Result<RoomSnapshot, String> {
-    let creds = {
+    let (creds, terms) = {
         let g = state.core.lock();
         if g.running || g.starting_personal {
             return Err("Stop translation before creating a room.".to_string());
         }
-        g.server_credentials
+        let creds = g
+            .server_credentials
             .clone()
-            .ok_or("Configure translation server access first.")?
+            .ok_or("Configure translation server access first.")?;
+        let terms = normalize_translation_terms(&g.settings.translation_terms, MAX_TRANSLATION_TERMS);
+        (creds, terms)
     };
-    state.rooms.create(creds, vec![language]).await?;
+    state.rooms.create(creds, vec![language], terms).await?;
     {
         let mut g = state.core.lock();
         g.target_language = language;
@@ -758,7 +765,7 @@ pub async fn set_multi_speaker_voices(
                 }
             }
             ActivePipeline::Remote(rp) => {
-                rp.update_config(None, Some(enabled));
+                rp.update_config(None, Some(enabled), None);
             }
         }
     }
@@ -771,16 +778,33 @@ pub async fn set_credentials(
     state: State<'_, AppState>,
     params: SetCredentialsParams,
 ) -> Result<CredentialsResult, String> {
-    let (pipe_opt, cfg, speed_explicit, prewarm_target, res) = {
+    let (pipe_opt, cfg, speed_explicit, prewarm_target, res, usage_engine) = {
         let mut g = state.core.lock();
         let prev_key = g.settings.api_key.trim().to_string();
         let prev_terms = g.settings.translation_terms.clone();
+        let prev_provider = g.settings.tts_provider;
+        let prev_inworld_key = g.settings.inworld_api_key.trim().to_string();
+        let prev_inworld_model = normalize_inworld_model(&g.settings.inworld_model);
         let mut speed_explicit = false;
 
         if let Some(k) = params.api_key {
             let trimmed = k.trim();
             if !trimmed.is_empty() {
                 g.settings.api_key = trimmed.to_string();
+            }
+        }
+        if let Some(provider) = params.tts_provider {
+            g.settings.tts_provider = provider;
+        }
+        if let Some(k) = params.inworld_api_key {
+            let trimmed = k.trim();
+            if !trimmed.is_empty() {
+                g.settings.inworld_api_key = trimmed.to_string();
+            }
+        }
+        if let Some(model) = params.inworld_model {
+            if !model.trim().is_empty() {
+                g.settings.inworld_model = normalize_inworld_model(&model);
             }
         }
         if let Some(sp) = params.tts_speed {
@@ -794,15 +818,18 @@ pub async fn set_credentials(
                 normalize_translation_terms(&terms, MAX_TRANSLATION_TERMS);
         }
 
-        let key_changed =
-            g.settings.api_key.trim() != prev_key || g.settings.translation_terms != prev_terms;
+        let key_changed = g.settings.api_key.trim() != prev_key
+            || g.settings.translation_terms != prev_terms
+            || g.settings.tts_provider != prev_provider
+            || g.settings.inworld_api_key.trim() != prev_inworld_key
+            || normalize_inworld_model(&g.settings.inworld_model) != prev_inworld_model;
         g.save_settings_now();
 
         let prewarm_target = if g.pipeline.is_none()
             && !g.running
             && g.engine_mode == "local"
             && key_changed
-            && g.has_valid_soniox_key()
+            && g.has_personal_credentials()
         {
             g.selected_pid.zip(g.selected_app_name.clone())
         } else {
@@ -813,14 +840,21 @@ pub async fn set_credentials(
             has_credentials: g.has_personal_credentials(),
             provider_label: g.provider_label(),
         };
+        let usage_engine = (g.settings.tts_provider, g.settings.inworld_model.clone());
         (
             g.pipeline.clone(),
             g.soniox_endpoint_config(),
             speed_explicit,
             prewarm_target,
             res,
+            usage_engine,
         )
     };
+
+    state
+        .usage
+        .lock()
+        .set_tts_engine(usage_engine.0, &usage_engine.1);
 
     if let Some(p) = pipe_opt {
         match p {
@@ -833,6 +867,7 @@ pub async fn set_credentials(
                 rp.update_config(
                     if speed_explicit { Some(cfg.tts_speed) } else { None },
                     Some(cfg.multi_speaker_voices),
+                    Some(cfg.translation_terms),
                 );
             }
         }

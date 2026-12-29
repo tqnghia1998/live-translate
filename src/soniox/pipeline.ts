@@ -1,23 +1,29 @@
 import { EventEmitter } from 'node:events';
 import { SpeakerVoiceAssigner, SpeakerVoiceSlot } from '../audio/speakerPitch';
 import {
+  clampInworldTtsSpeed,
   clampTtsSpeed,
   DEFAULT_TARGET_LANGUAGE,
+  INWORLD_CONFIG,
+  INWORLD_VOICE_POOLS,
   isSupportedLanguage,
+  normalizeInworldModel,
   normalizeTranslationTerms,
+  normalizeTtsProvider,
   SONIOX_CONFIG,
   SONIOX_VOICE_POOLS,
   SupportedLanguage,
 } from '../config/constants';
+import { createTtsClient } from '../tts/factory';
+import type { TtsClientLike, TtsUsageEvent } from '../tts/types';
 import { appendRollingContext, SonioxSttClient, WebSocketFactory } from './sttClient';
-import { SonioxTtsClient, SonioxTtsClientOptions } from './ttsClient';
+import { SonioxTtsClientOptions } from './ttsClient';
 import {
   ConnectionState,
   HandshakeTelemetry,
   PoolStatusEvent,
   SameLangWindowEvent,
   SonioxEndpointConfig,
-  SonioxLanguageCode,
   SpeakerSegmentEvent,
   TranscriptEvent,
   TranslatedAudioEvent,
@@ -25,21 +31,7 @@ import {
   TranslationPipelineLike,
 } from './types';
 
-export interface TtsClientLike extends EventEmitter {
-  isReady(): boolean;
-  connect(): Promise<{ handshakeMs: number; tcpNoDelayApplied?: boolean }>;
-  sendTextChunk(
-    text: string,
-    language?: SonioxLanguageCode,
-    onsetWallMs?: number,
-    speaker?: string
-  ): boolean;
-  flushPendingBuffer(): void;
-  clearPendingBuffer?(): void;
-  setSpeed?(speed: number): void;
-  stopSpeaking(): void;
-  close(): void;
-}
+export type { TtsClientLike };
 
 export type TtsClientFactory = (options: SonioxTtsClientOptions) => TtsClientLike;
 
@@ -77,6 +69,7 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
   private pendingConnect: Promise<HandshakeTelemetry> | null = null;
   private startupSettingsSwap: {
     sttChanged: boolean;
+    ttsChanged: boolean;
     sonioxKeyChanged: boolean;
     done: Promise<void>;
   } | null = null;
@@ -107,6 +100,11 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     this.ttsEnabled = options.ttsEnabled ?? true;
     this.config = {
       apiKey: options.apiKey,
+      ttsProvider: normalizeTtsProvider(options.ttsProvider),
+      inworldApiKey: options.inworldApiKey,
+      inworldModel: normalizeInworldModel(options.inworldModel),
+      inworldWsUrl: options.inworldWsUrl || INWORLD_CONFIG.TTS_WS_URL,
+      inworldVoiceId: options.inworldVoiceId?.trim() || undefined,
       ttsSpeed: options.ttsSpeed ?? SONIOX_CONFIG.DEFAULT_TTS_SPEED,
       multiSpeakerVoices: options.multiSpeakerVoices ?? true,
       translationTerms: normalizeTranslationTerms(options.translationTerms),
@@ -166,10 +164,23 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     const prevKey = (this.config.apiKey || '').trim();
     const prevMultiSpeaker = this.isMultiSpeakerEnabled();
     const prevTermsKey = JSON.stringify(normalizeTranslationTerms(this.config.translationTerms));
+    const prevTtsProvider = normalizeTtsProvider(this.config.ttsProvider);
+    const prevInworldKey = (this.config.inworldApiKey || '').trim();
+    const prevInworldModel = normalizeInworldModel(this.config.inworldModel);
+    const prevInworldVoice = (this.config.inworldVoiceId || '').trim();
 
     this.config = {
       ...this.config,
       ...patch,
+      ...(patch.ttsProvider !== undefined
+        ? { ttsProvider: normalizeTtsProvider(patch.ttsProvider) }
+        : {}),
+      ...(patch.inworldModel !== undefined
+        ? { inworldModel: normalizeInworldModel(patch.inworldModel) }
+        : {}),
+      ...(patch.inworldVoiceId !== undefined
+        ? { inworldVoiceId: patch.inworldVoiceId?.trim() || undefined }
+        : {}),
       ...(patch.translationTerms !== undefined
         ? { translationTerms: normalizeTranslationTerms(patch.translationTerms) }
         : {}),
@@ -178,10 +189,21 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     const nextKey = (this.config.apiKey || '').trim();
     const nextMultiSpeaker = this.isMultiSpeakerEnabled();
     const nextTermsKey = JSON.stringify(normalizeTranslationTerms(this.config.translationTerms));
+    const nextTtsProvider = normalizeTtsProvider(this.config.ttsProvider);
+    const nextInworldKey = (this.config.inworldApiKey || '').trim();
+    const nextInworldModel = normalizeInworldModel(this.config.inworldModel);
+    const nextInworldVoice = (this.config.inworldVoiceId || '').trim();
 
     const sonioxKeyChanged = Boolean(nextKey) && nextKey !== prevKey;
     const multiSpeakerChanged = nextMultiSpeaker !== prevMultiSpeaker;
     const translationTermsChanged = nextTermsKey !== prevTermsKey;
+    const ttsProviderChanged = nextTtsProvider !== prevTtsProvider;
+    const inworldChanged =
+      nextTtsProvider === 'inworld' &&
+      (nextInworldKey !== prevInworldKey ||
+        nextInworldModel !== prevInworldModel ||
+        nextInworldVoice !== prevInworldVoice);
+    const sonioxTtsKeyChanged = nextTtsProvider === 'soniox' && sonioxKeyChanged;
 
     if (multiSpeakerChanged) {
       this.speakerAssigner.setEnabled(nextMultiSpeaker);
@@ -197,23 +219,30 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     }
 
     if (this.started) {
-      const sttChanged = multiSpeakerChanged || translationTermsChanged;
-      if (!sonioxKeyChanged && !sttChanged) return;
+      const sttChanged = sonioxKeyChanged || multiSpeakerChanged || translationTermsChanged;
+      const ttsChanged = ttsProviderChanged || inworldChanged || sonioxTtsKeyChanged;
+      if (!sttChanged && !ttsChanged) return;
 
       if (this.pendingConnect) {
         if (this.startupSettingsSwap) {
           this.startupSettingsSwap.sttChanged ||= sttChanged;
+          this.startupSettingsSwap.ttsChanged ||= ttsChanged;
           this.startupSettingsSwap.sonioxKeyChanged ||= sonioxKeyChanged;
           return this.startupSettingsSwap.done;
         }
         const epoch = this.lifecycleEpoch;
         const swap = {
           sttChanged,
+          ttsChanged,
           sonioxKeyChanged,
           done: this.pendingConnect.then(async () => {
             if (this.startupSettingsSwap === swap) this.startupSettingsSwap = null;
             if (epoch !== this.lifecycleEpoch || !this.started) return;
-            await this.applyConnectionSettings(swap.sonioxKeyChanged, swap.sttChanged);
+            await this.applyConnectionSettings(
+              swap.sonioxKeyChanged,
+              swap.sttChanged,
+              swap.ttsChanged
+            );
           }, () => {
             if (this.startupSettingsSwap === swap) this.startupSettingsSwap = null;
             // The settings are saved; the next Start will use them after a failed startup.
@@ -222,20 +251,25 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
         this.startupSettingsSwap = swap;
         return swap.done;
       }
-      await this.applyConnectionSettings(sonioxKeyChanged, sttChanged);
+      await this.applyConnectionSettings(sonioxKeyChanged, sttChanged, ttsChanged);
     }
   }
 
   private async applyConnectionSettings(
-    sonioxKeyChanged: boolean,
+    _sonioxKeyChanged: boolean,
     sttChanged: boolean,
+    ttsChanged: boolean,
   ): Promise<void> {
-    if (sonioxKeyChanged) {
+    if (sttChanged && ttsChanged) {
       await this.hotSwapBothClients();
       return;
     }
     if (sttChanged) {
       await this.hotSwapSttClient();
+      return;
+    }
+    if (ttsChanged) {
+      await this.hotSwapTtsClient();
     }
   }
 
@@ -257,8 +291,18 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
    * (used to smoothly drain >1.1s live playout backlogs with 0ms interruption).
    */
   setRuntimeSpeedOverride(speed: number | null): void {
+    const clampForActive = (v: number): number => {
+      const caps = this.ttsClient?.capabilities;
+      if (caps) {
+        if (!caps.supportsSpeed) return 1.0;
+        return Number(Math.max(caps.minSpeed, Math.min(caps.maxSpeed, v)).toFixed(2));
+      }
+      return normalizeTtsProvider(this.config.ttsProvider) === 'inworld'
+        ? clampInworldTtsSpeed(v)
+        : clampTtsSpeed(v);
+    };
     this.runtimeSpeedOverride =
-      typeof speed === 'number' && Number.isFinite(speed) ? clampTtsSpeed(speed) : null;
+      typeof speed === 'number' && Number.isFinite(speed) ? clampForActive(speed) : null;
     const effective =
       this.runtimeSpeedOverride ?? this.config.ttsSpeed ?? SONIOX_CONFIG.DEFAULT_TTS_SPEED;
     this.ttsClient?.setSpeed?.(effective);
@@ -476,6 +520,7 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
   private createTtsClient(): TtsClientLike {
     const effectiveSpeed =
       this.runtimeSpeedOverride ?? this.config.ttsSpeed ?? SONIOX_CONFIG.DEFAULT_TTS_SPEED;
+    const provider = normalizeTtsProvider(this.config.ttsProvider);
 
     if (this.customTtsClientFactory) {
       return this.customTtsClientFactory({
@@ -489,21 +534,76 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
       });
     }
 
-    return new SonioxTtsClient({
+    const voiceResolver =
+      provider === 'inworld'
+        ? (speakerId: string) => {
+            const slot = this.speakerAssigner.resolveSlot(speakerId);
+            if (!slot) return undefined;
+            if (slot.index === 0 && this.config.inworldVoiceId) {
+              return this.config.inworldVoiceId;
+            }
+            const pool = INWORLD_VOICE_POOLS[slot.gender];
+            return pool[slot.index % pool.length];
+          }
+        : (speakerId: string, lang: SupportedLanguage) => {
+            const slot = this.speakerAssigner.resolveSlot(speakerId);
+            if (!slot) return undefined;
+            const pool = SONIOX_VOICE_POOLS[lang]?.[slot.gender] ?? SONIOX_VOICE_POOLS.en[slot.gender];
+            return pool[slot.index % pool.length];
+          };
+
+    return createTtsClient({
+      provider,
       apiKey: this.config.apiKey,
+      inworldApiKey: this.config.inworldApiKey,
+      inworldModel: this.config.inworldModel,
+      inworldWsUrl: this.config.inworldWsUrl,
+      inworldVoiceId: this.config.inworldVoiceId,
       initialLanguage: this.targetLanguage,
       speed: effectiveSpeed,
       model: this.config.ttsModel,
-      voiceResolver: (speakerId, lang) => {
-        const slot = this.speakerAssigner.resolveSlot(speakerId);
-        if (!slot) return undefined;
-        const pool = SONIOX_VOICE_POOLS[lang]?.[slot.gender] ?? SONIOX_VOICE_POOLS.en[slot.gender];
-        return pool[slot.index % pool.length];
-      },
+      voiceResolver,
       wsUrl: this.config.ttsWsUrl,
       keepaliveIntervalMs: this.keepaliveIntervalMs,
       wsFactory: this.wsFactory,
     });
+  }
+
+  private async hotSwapTtsClient(): Promise<void> {
+    const epoch = this.lifecycleEpoch;
+    const seq = ++this.ttsSeq;
+    this.clearTtsReconnectTimer();
+
+    const { client: nextTts, handshakeMs } = await this.connectTts();
+    if (!this.isCurrentTtsAttempt(epoch, seq)) {
+      nextTts.removeAllListeners();
+      nextTts.stopSpeaking();
+      nextTts.close();
+      return;
+    }
+
+    const prevTts = this.ttsClient;
+    this.attachTtsEvents(nextTts);
+    this.ttsClient = nextTts;
+    this.ttsReconnectAttempts = 0;
+
+    if (prevTts) {
+      prevTts.removeAllListeners();
+      prevTts.stopSpeaking();
+      prevTts.close();
+    }
+
+    if (this.lastTelemetry) {
+      this.lastTelemetry = {
+        ...this.lastTelemetry,
+        regionLabel: this.getRegionLabel(),
+        ttsHandshakeMs: handshakeMs,
+        handshakeMs: Math.max(this.lastTelemetry.sttHandshakeMs, handshakeMs),
+      };
+      this.emit('telemetry', this.lastTelemetry);
+    }
+
+    this.emitStatus(this.sttClient?.isReady() ? 'connected' : 'reconnecting');
   }
 
   private isCurrentTtsAttempt(epoch: number, seq: number): boolean {
@@ -602,10 +702,20 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
       prevTts.removeAllListeners();
       prevTts.close();
     }
+    if (this.lastTelemetry) {
+      this.lastTelemetry = {
+        ...this.lastTelemetry,
+        regionLabel: this.getRegionLabel(),
+      };
+      this.emit('telemetry', this.lastTelemetry);
+    }
     this.emitStatus('connected');
   }
 
   private getRegionLabel(): string {
+    if (normalizeTtsProvider(this.config.ttsProvider) === 'inworld') {
+      return `soniox:stt-v6+${normalizeInworldModel(this.config.inworldModel)}`;
+    }
     return 'soniox:stt-v6+tts-v2';
   }
 
@@ -892,6 +1002,12 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
       this.emit('audio', { ...evt, latencyMs });
     });
 
+    client.on('usage', (evt: TtsUsageEvent) => {
+      if (this.ttsClient === client) {
+        this.emit('ttsUsage', evt);
+      }
+    });
+
     client.on('idleTimeout', () => {
       if (this.ttsClient === client) {
         this.ttsReconnectAttempts = 0;
@@ -966,7 +1082,12 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     this.ttsReconnectTimer = setTimeout(() => {
       if (this.isCurrentTtsAttempt(epoch, seq)) this.reconnectTts(epoch);
     }, delay);
-    this.emitStatus('reconnecting', `Reconnecting Soniox TTS in ${Math.round(delay / 1000)}s...`);
+    const providerLabel =
+      normalizeTtsProvider(this.config.ttsProvider) === 'inworld' ? 'Inworld' : 'Soniox';
+    this.emitStatus(
+      'reconnecting',
+      `Reconnecting ${providerLabel} TTS in ${Math.round(delay / 1000)}s...`
+    );
   }
 
   private reconnectTts(epoch: number): void {

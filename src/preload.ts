@@ -1,8 +1,10 @@
 import type { AppInfo } from './audio/appDiscovery';
 import type { PlaybackSettings } from './audio/playback';
 import type {
+  InworldTtsModel,
   SupportedLanguage,
   TranslationTerm,
+  TtsProviderId,
 } from './config/constants';
 import type {
   CapturePreferences,
@@ -58,6 +60,9 @@ export interface TranslatorStateSnapshot {
   multiSpeakerVoices: boolean;
   translationTerms: TranslationTerm[];
   hasApiKey: boolean;
+  ttsProvider?: TtsProviderId;
+  hasInworldApiKey?: boolean;
+  inworldModel?: InworldTtsModel;
   serverOrigin: string;
   useServer: boolean;
   engineMode: EngineMode;
@@ -207,6 +212,9 @@ export interface TranslatorAPI {
   setBacklogSpeedBoost(boost: boolean): void;
   setCredentials(params: {
     apiKey?: string;
+    ttsProvider?: TtsProviderId;
+    inworldApiKey?: string;
+    inworldModel?: InworldTtsModel;
     ttsSpeed?: number;
     translationTerms?: TranslationTerm[];
   }): Promise<{ hasCredentials: boolean; providerLabel: string }>;

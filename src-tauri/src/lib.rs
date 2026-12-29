@@ -6,6 +6,7 @@ pub mod overlay;
 pub mod share;
 pub mod soniox;
 pub mod state;
+pub mod tts;
 pub mod usage;
 pub mod video;
 

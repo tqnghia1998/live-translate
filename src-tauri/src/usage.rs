@@ -1,4 +1,7 @@
-use crate::config::write_private_file;
+use crate::config::{
+    normalize_inworld_model, write_private_file, TtsProvider, INWORLD_DEFAULT_TTS_MODEL,
+    INWORLD_TTS_MODEL_STANDARD,
+};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -6,6 +9,11 @@ use std::path::PathBuf;
 
 pub const STT_TRANSLATION_USD_PER_HOUR: f64 = 0.18;
 pub const TTS_USD_PER_HOUR: f64 = 0.70;
+pub const INWORLD_FLASH_USD_PER_MILLION_CHARS: f64 = 15.0;
+pub const INWORLD_STANDARD_USD_PER_MILLION_CHARS: f64 = 25.0;
+/// Approx live EN speaking throughput (~54k chars/hr) for estimated hourly display.
+pub const INWORLD_FLASH_APPROX_USD_PER_HOUR: f64 = 0.81;
+pub const INWORLD_STANDARD_APPROX_USD_PER_HOUR: f64 = 1.35;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -14,6 +22,12 @@ pub struct UsageBucket {
     pub input_audio_sec: f64,
     #[serde(default)]
     pub output_audio_sec: f64,
+    #[serde(default)]
+    pub inworld_output_audio_sec: f64,
+    #[serde(default)]
+    pub inworld_flash_chars: u64,
+    #[serde(default)]
+    pub inworld_standard_chars: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,16 +70,23 @@ fn local_date_key() -> String {
 
 fn compute_view(bucket: &UsageBucket) -> UsageBucketView {
     let stt_usd = (bucket.input_audio_sec / 3600.0) * STT_TRANSLATION_USD_PER_HOUR;
-    let tts_usd = (bucket.output_audio_sec / 3600.0) * TTS_USD_PER_HOUR;
+    let soniox_output_sec = (bucket.output_audio_sec - bucket.inworld_output_audio_sec).max(0.0);
+    let soniox_tts_usd = (soniox_output_sec / 3600.0) * TTS_USD_PER_HOUR;
+    let inworld_tts_usd = (bucket.inworld_flash_chars as f64 / 1_000_000.0)
+        * INWORLD_FLASH_USD_PER_MILLION_CHARS
+        + (bucket.inworld_standard_chars as f64 / 1_000_000.0)
+            * INWORLD_STANDARD_USD_PER_MILLION_CHARS;
     UsageBucketView {
         input_audio_sec: bucket.input_audio_sec,
         output_audio_sec: bucket.output_audio_sec,
-        estimated_cost_usd: stt_usd + tts_usd,
+        estimated_cost_usd: stt_usd + soniox_tts_usd + inworld_tts_usd,
     }
 }
 
 pub struct UsageTracker {
     persist_path: Option<PathBuf>,
+    active_tts_provider: TtsProvider,
+    active_inworld_model: String,
     session: UsageBucket,
     today: UsageBucket,
     all_time: UsageBucket,
@@ -78,6 +99,8 @@ impl UsageTracker {
         let today_key = local_date_key();
         let mut tracker = Self {
             persist_path,
+            active_tts_provider: TtsProvider::Soniox,
+            active_inworld_model: INWORLD_DEFAULT_TTS_MODEL.to_string(),
             session: UsageBucket::default(),
             today: UsageBucket::default(),
             all_time: UsageBucket::default(),
@@ -86,6 +109,11 @@ impl UsageTracker {
         };
         tracker.load_from_disk();
         tracker
+    }
+
+    pub fn set_tts_engine(&mut self, provider: TtsProvider, inworld_model: &str) {
+        self.active_tts_provider = provider;
+        self.active_inworld_model = normalize_inworld_model(inworld_model);
     }
 
     fn ensure_today_current(&mut self) {
@@ -118,6 +146,28 @@ impl UsageTracker {
         self.session.output_audio_sec += sec;
         self.today.output_audio_sec += sec;
         self.all_time.output_audio_sec += sec;
+        if self.active_tts_provider == TtsProvider::Inworld {
+            self.session.inworld_output_audio_sec += sec;
+            self.today.inworld_output_audio_sec += sec;
+            self.all_time.inworld_output_audio_sec += sec;
+        }
+        self.dirty = true;
+    }
+
+    pub fn record_inworld_chars(&mut self, chars: u64, model: &str) {
+        if chars == 0 {
+            return;
+        }
+        self.ensure_today_current();
+        if normalize_inworld_model(model) == INWORLD_TTS_MODEL_STANDARD {
+            self.session.inworld_standard_chars += chars;
+            self.today.inworld_standard_chars += chars;
+            self.all_time.inworld_standard_chars += chars;
+        } else {
+            self.session.inworld_flash_chars += chars;
+            self.today.inworld_flash_chars += chars;
+            self.all_time.inworld_flash_chars += chars;
+        }
         self.dirty = true;
     }
 
@@ -137,6 +187,16 @@ impl UsageTracker {
 
     pub fn snapshot(&mut self) -> UsageSnapshot {
         self.ensure_today_current();
+        let tts_per_hour_usd = match self.active_tts_provider {
+            TtsProvider::Soniox => TTS_USD_PER_HOUR,
+            TtsProvider::Inworld => {
+                if self.active_inworld_model == INWORLD_TTS_MODEL_STANDARD {
+                    INWORLD_STANDARD_APPROX_USD_PER_HOUR
+                } else {
+                    INWORLD_FLASH_APPROX_USD_PER_HOUR
+                }
+            }
+        };
         UsageSnapshot {
             session: compute_view(&self.session),
             today: compute_view(&self.today),
@@ -144,8 +204,8 @@ impl UsageTracker {
             today_key: self.today_key.clone(),
             rates: UsageRates {
                 stt_per_hour_usd: STT_TRANSLATION_USD_PER_HOUR,
-                tts_per_hour_usd: TTS_USD_PER_HOUR,
-                approx_usd_per_min: (STT_TRANSLATION_USD_PER_HOUR + TTS_USD_PER_HOUR) / 60.0,
+                tts_per_hour_usd,
+                approx_usd_per_min: (STT_TRANSLATION_USD_PER_HOUR + tts_per_hour_usd) / 60.0,
             },
         }
     }
@@ -183,11 +243,17 @@ impl UsageTracker {
         self.all_time = UsageBucket {
             input_audio_sec: sanitize(parsed.all_time.input_audio_sec),
             output_audio_sec: sanitize(parsed.all_time.output_audio_sec),
+            inworld_output_audio_sec: sanitize(parsed.all_time.inworld_output_audio_sec),
+            inworld_flash_chars: parsed.all_time.inworld_flash_chars,
+            inworld_standard_chars: parsed.all_time.inworld_standard_chars,
         };
         if parsed.today_key == self.today_key {
             self.today = UsageBucket {
                 input_audio_sec: sanitize(parsed.today.input_audio_sec),
                 output_audio_sec: sanitize(parsed.today.output_audio_sec),
+                inworld_output_audio_sec: sanitize(parsed.today.inworld_output_audio_sec),
+                inworld_flash_chars: parsed.today.inworld_flash_chars,
+                inworld_standard_chars: parsed.today.inworld_standard_chars,
             };
         }
     }
@@ -204,5 +270,17 @@ mod tests {
         tracker.record_output_audio_bytes(48_000 * 3600); // 1 hr TTS
         let snap = tracker.snapshot();
         assert!((snap.session.estimated_cost_usd - 0.88).abs() < 1e-6);
+    }
+
+    #[test]
+    fn computes_inworld_char_costs_without_double_billing_soniox_tts() {
+        let mut tracker = UsageTracker::new(None);
+        tracker.set_tts_engine(TtsProvider::Inworld, "inworld-tts-2-flash");
+        tracker.record_input_audio_bytes(32_000 * 3600); // 1 hr Soniox STT ($0.18)
+        tracker.record_output_audio_bytes(48_000 * 3600); // 1 hr Inworld PCM (tracked for duration, $0 Soniox TTS)
+        tracker.record_inworld_chars(100_000, "inworld-tts-2-flash"); // 0.1M chars * $15 = $1.50
+        let snap = tracker.snapshot();
+        assert!((snap.session.output_audio_sec - 3600.0).abs() < 1e-3);
+        assert!((snap.session.estimated_cost_usd - 1.68).abs() < 1e-6);
     }
 }

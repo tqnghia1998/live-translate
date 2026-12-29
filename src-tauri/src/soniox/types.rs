@@ -1,4 +1,5 @@
-use crate::config::{SupportedLanguage, TranslationTerm};
+use crate::config::{SupportedLanguage, TranslationTerm, TtsProvider};
+use crate::tts::TtsUsageEvent;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +90,11 @@ pub struct PoolStatusEvent {
 #[derive(Debug, Clone)]
 pub struct SonioxEndpointConfig {
     pub api_key: String,
+    pub tts_provider: TtsProvider,
+    pub inworld_api_key: String,
+    pub inworld_model: String,
+    pub inworld_ws_url: String,
+    pub inworld_voice_id: Option<String>,
     pub tts_speed: f64,
     pub multi_speaker_voices: bool,
     pub translation_terms: Vec<TranslationTerm>,
@@ -104,6 +110,7 @@ pub enum PipelineEvent {
     InputTranscript(TranscriptEvent),
     OutputTranscript(TranscriptEvent),
     Audio(TranslatedAudioEvent),
+    TtsUsage(TtsUsageEvent),
     SameLangWindow { start_wall_ms: f64, end_wall_ms: f64 },
     Telemetry(HandshakeTelemetry),
     Status(PoolStatusEvent),
