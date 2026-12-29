@@ -692,7 +692,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
               <Box>
                 <Text size="1" color="gray">
                   Estimated from <Code size="1">stt-rt-v6</Code> (~$0.18/hr) +{' '}
-                  <Code size="1">tts-rt-v2</Code> (~$0.60/hr).
+                  <Code size="1">tts-rt-v2</Code> (~$0.70/hr).
                 </Text>
               </Box>
 

@@ -4,11 +4,11 @@ import path from 'node:path';
 /**
  * Soniox Real-Time STT Translation + TTS pricing benchmark:
  * - STT Real-Time Translation (`stt-rt-v6`): ~$0.18 / audio hour ($0.003 / min)
- * - TTS Real-Time (`tts-rt-v2`): ~$0.60 / output audio hour (~$0.010 / min)
+ * - TTS Real-Time (`tts-rt-v2`): ~$0.70 / output audio hour (~$0.0117 / min)
  */
 export const SONIOX_PRICING = {
   STT_TRANSLATION_USD_PER_HOUR: 0.18,
-  TTS_USD_PER_HOUR: 0.6,
+  TTS_USD_PER_HOUR: 0.7,
 } as const;
 
 export interface UsageBucket {

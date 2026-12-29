@@ -38,7 +38,7 @@ Captures audio directly from any selected application (Zoom, Chrome, VLC, Teams,
    - `LiveLipSyncMath` continuously aligns video delay to `(audio tap + paired speech-to-TTS + playout wait + output HW latency) − (video display + decode + measured residual bias)` with a `35 ms` deadband and smooth non-stalling slewing, displaying live `Aud` sync offset + FPS directly in the header.
 
 6. **Local Usage & Cost Tracking:**
-   - Tracks Session, Today, and All-Time Soniox STT (`~$0.18/hr`) + TTS (`~$0.60/hr`) audio and persists counters in Electron `userData` (`soniox-usage-stats.json`, `0o600`).
+   - Tracks Session, Today, and All-Time Soniox STT (`~$0.18/hr`) + TTS (`~$0.70/hr`) audio and persists counters in Electron `userData` (`soniox-usage-stats.json`, `0o600`).
 
 For module boundaries, binary/NDJSON helper protocols, and IPC details, see [docs/architecture.md](docs/architecture.md).
 
