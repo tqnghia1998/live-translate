@@ -110,7 +110,7 @@ export const Stage: React.FC<StageProps> = ({ controller, snapshot, onOpenPicker
   const running = Boolean(state?.running);
   const paused = Boolean(state?.paused);
   const targetLangName = LANG_DISPLAY_NAMES[state?.targetLanguage ?? 'en'];
-  const bgmOn = state?.playback.removeVoiceOnly !== false;
+  const bgmOn = Boolean(state?.playback.removeVoiceOnly);
   const busy = startStopPending !== null || pausePending !== null;
 
   const handleHeroPrimary = async () => {

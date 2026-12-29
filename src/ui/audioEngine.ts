@@ -498,6 +498,13 @@ export class WebAudioPlaybackEngine {
     this.flushOriginalAudio();
   }
 
+  flushBgmOnly(): void {
+    this.bgmByteRemainder = new Uint8Array(0);
+    this.pendingBgmChunks = [];
+    this.bgTargetGain = 0;
+    this.bgWorkletNode?.port.postMessage({ type: 'flushBgm' });
+  }
+
   flushOriginalAudio(): void {
     this.bgmByteRemainder = new Uint8Array(0);
     this.rawByteRemainder = new Uint8Array(0);

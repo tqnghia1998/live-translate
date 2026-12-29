@@ -110,13 +110,21 @@ export const App: React.FC<AppProps> = ({ controller }) => {
               <Flex direction="column" align="center" gap="3" style={{ maxWidth: 420, textAlign: 'center' }}>
                 {!paused && <Spinner size="3" />}
                 <Text size="3" weight="medium">
-                  {paused ? 'Translation paused' : 'Waiting for browser video player…'}
+                  {paused
+                    ? 'Translation paused'
+                    : controller.isZoomApp(snapshot.selectedApp)
+                      ? 'Waiting for Zoom window…'
+                      : 'Waiting for browser video player…'}
                 </Text>
                 <Text size="2" color="gray">
                   {paused
-                    ? 'Original audio restored. Stick to Video stays armed for your browser player.'
+                    ? controller.isZoomApp(snapshot.selectedApp)
+                      ? 'Original audio restored. Stick to Video stays armed for your Zoom window.'
+                      : 'Original audio restored. Stick to Video stays armed for your browser player.'
                     : snapshot.stageMessage ||
-                      'Bring your Chrome or Edge video tab into view to attach the Stick to Video overlay.'}
+                      (controller.isZoomApp(snapshot.selectedApp)
+                        ? 'Bring your Zoom meeting or shared screen window into view to attach the Stick to Video overlay.'
+                        : 'Bring your Chrome or Edge video tab into view to attach the Stick to Video overlay.')}
                 </Text>
                 <Flex align="center" gap="2" mt="1">
                   {paused && (

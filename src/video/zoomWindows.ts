@@ -60,13 +60,29 @@ export function pickZoomSharedScreenWindow(windows: readonly AppWindowInfo[]): A
 }
 
 export function sortZoomWindowsForMenu(windows: readonly AppWindowInfo[]): AppWindowInfo[] {
+  const eligible = windows.filter(
+    (w) => w.width >= 240 && w.height >= 160 && !isZoomLobbyOrUtilityTitle(w.title)
+  );
+  const titled = eligible.filter((w) => w.title.trim().length > 0);
+  const untitledLarge = eligible.filter(
+    (w) => !w.title.trim() && w.width >= 480 && w.height >= 300
+  );
+  // Ignore a lone untitled window (typically the Zoom Workplace lobby when macOS titles are
+  // unavailable), while keeping multiple large untitled windows so dual-monitor/share stages
+  // remain selectable.
+  const menuWindows =
+    titled.length > 0
+      ? [...titled, ...untitledLarge]
+      : untitledLarge.length >= 2
+        ? untitledLarge
+        : [];
+
   const rank = (w: AppWindowInfo): number => {
     if (isExplicitZoomShareTitle(w.title)) return 0;
     if (isZoomMeetingTitle(w.title)) return 1;
-    if (!isZoomLobbyOrUtilityTitle(w.title)) return 2;
-    return 3;
+    return 2;
   };
-  return [...windows].sort((a, b) => {
+  return menuWindows.sort((a, b) => {
     const diff = rank(a) - rank(b);
     if (diff !== 0) return diff;
     return windowArea(b) - windowArea(a);

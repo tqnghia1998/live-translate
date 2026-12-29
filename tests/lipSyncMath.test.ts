@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { LiveLipSyncMath } from '../src/ui/lipSyncMath';
+import {
+  AUDIO_SYNC_OFFSET_MAX_MS,
+  AUDIO_SYNC_OFFSET_MIN_MS,
+  formatAudioSyncOffset,
+  LiveLipSyncMath,
+} from '../src/ui/lipSyncMath';
 
 describe('LiveLipSyncMath (Shared Production & E2E Lip-Sync Controller)', () => {
   it('preserves learned Soniox prior across resetForNewRun', () => {
@@ -108,5 +113,41 @@ describe('LiveLipSyncMath (Shared Production & E2E Lip-Sync Controller)', () => 
     const afterBias = math.getBreakdown(2000, true);
     expect(afterBias.visualBiasMs).toBeGreaterThan(30);
     expect(afterBias.targetQueueDelayMs).toBeLessThan(beforeBias - 25);
+  });
+
+  it('compensates built-in source A/V skew via audioSyncOffsetMs and slews quickly on manual adjustment', () => {
+    const math = new LiveLipSyncMath();
+    for (let i = 0; i < 4; i++) {
+      math.recordTranslationLatency(2400);
+      math.recordAudioPlayoutQueue(90, 15, 80, 2400);
+    }
+    const base = math.getBreakdown();
+    expect(base.audioSyncOffsetMs).toBe(0);
+    expect(formatAudioSyncOffset(0)).toBe('0.0s');
+
+    // Source audio is 1.0s late (e.g. Zoom screen share) -> user shifts audio earlier (-1000ms)
+    // which adds +1000ms to video delay and zeroes avDeltaMs once video catches up.
+    expect(math.setAudioSyncOffsetMs(-1000)).toBe(-1000);
+    expect(formatAudioSyncOffset(-1000)).toBe('-1.0s');
+    const shiftedEarly = math.getBreakdown(base.targetQueueDelayMs + 1000);
+    expect(shiftedEarly.targetQueueDelayMs).toBe(base.targetQueueDelayMs + 1000);
+    expect(Math.abs(shiftedEarly.avDeltaMs)).toBeLessThanOrEqual(5);
+
+    // Manual adjustment triggers fast slew (>500ms/s) so user feels sync changes immediately
+    const stepped = math.stepAutoDelay(base.targetQueueDelayMs, 500, false, true);
+    expect(stepped - base.targetQueueDelayMs).toBeGreaterThanOrEqual(400);
+
+    // Source audio is 0.5s early -> user shifts audio later (+500ms), reducing video delay by 500ms
+    expect(math.setAudioSyncOffsetMs(500)).toBe(500);
+    expect(formatAudioSyncOffset(500)).toBe('+0.5s');
+    const shiftedLate = math.getBreakdown(base.targetQueueDelayMs - 500);
+    expect(shiftedLate.targetQueueDelayMs).toBe(base.targetQueueDelayMs - 500);
+
+    // Clamps to [-2000, +2000]ms and preserves across resetForNewRun (same-app pause/resume)
+    expect(math.setAudioSyncOffsetMs(-9999)).toBe(AUDIO_SYNC_OFFSET_MIN_MS);
+    expect(math.setAudioSyncOffsetMs(9999)).toBe(AUDIO_SYNC_OFFSET_MAX_MS);
+    math.setAudioSyncOffsetMs(-800);
+    math.resetForNewRun(true);
+    expect(math.getAudioSyncOffsetMs()).toBe(-800);
   });
 });

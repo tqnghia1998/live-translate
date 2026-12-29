@@ -20,11 +20,17 @@ import {
   TextArea,
   TextField,
 } from '@radix-ui/themes';
-import { ChevronDown, ChevronRight, ExternalLink, RotateCcw, Server, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, ExternalLink, Minus, Plus, RotateCcw, Server, X } from 'lucide-react';
 import {
   formatTranslationTermsText,
   parseTranslationTermsText,
 } from '../../config/constants';
+import {
+  AUDIO_SYNC_OFFSET_MAX_MS,
+  AUDIO_SYNC_OFFSET_MIN_MS,
+  AUDIO_SYNC_OFFSET_STEP_MS,
+  formatAudioSyncOffset,
+} from '../lipSyncMath';
 import type { MediaController, UISnapshot } from '../mediaController';
 
 interface SettingsDialogProps {
@@ -63,7 +69,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   focusApiKeySeq,
   focusServerSeq = 0,
 }) => {
-  const { state, usage, viewMode, captionsEnabled, preferredBgmVolumePct } = snapshot;
+  const { state, usage, viewMode, captionsEnabled, preferredBgmVolumePct, audioSyncOffsetMs } = snapshot;
 
   const [engineSource, setEngineSource] = useState<'local' | 'server'>('local');
   const [serverOrigin, setServerOrigin] = useState('');
@@ -325,11 +331,11 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                       }
                     }}
                   >
-                    <SegmentedControl.Item value="bgm" style={{ cursor: 'pointer' }}>
-                      Keep BGM
-                    </SegmentedControl.Item>
                     <SegmentedControl.Item value="mute" style={{ cursor: 'pointer' }}>
                       Mute
+                    </SegmentedControl.Item>
+                    <SegmentedControl.Item value="bgm" style={{ cursor: 'pointer' }}>
+                      Keep BGM
                     </SegmentedControl.Item>
                   </SegmentedControl.Root>
                 </Flex>
@@ -392,10 +398,70 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                 </Flex>
                 <Text size="1" color="gray">
                   {viewMode === 'sticky'
-                    ? 'Pins a click-through video overlay onto Chrome/Edge players with hover controls inside the video.'
+                    ? 'Pins a click-through video overlay onto Chrome/Edge players or Zoom windows with hover controls inside the video.'
                     : viewMode === 'cinema'
                       ? 'Shows lip-synced delayed video inside the Live Translator window.'
                       : 'Compact audio and captions view without delayed video relay.'}
+                </Text>
+              </Flex>
+
+              <Flex direction="column" gap="2" style={{ opacity: viewMode === 'audio' ? 0.45 : 1 }}>
+                <Flex align="center" justify="between" gap="3">
+                  <Flex align="center" gap="2">
+                    <Text size="2" weight="medium">
+                      Audio Timing
+                    </Text>
+                    <Badge
+                      size="1"
+                      variant="soft"
+                      color={audioSyncOffsetMs !== 0 ? 'teal' : 'gray'}
+                      className="tabular-nums"
+                    >
+                      {formatAudioSyncOffset(audioSyncOffsetMs)}
+                    </Badge>
+                  </Flex>
+                  <Flex align="center" gap="1">
+                    <Button
+                      type="button"
+                      size="1"
+                      variant="soft"
+                      color="gray"
+                      aria-label="Click if Audio comes late"
+                      title="Click if Audio comes late"
+                      disabled={viewMode === 'audio' || audioSyncOffsetMs <= AUDIO_SYNC_OFFSET_MIN_MS}
+                      onClick={() => controller.adjustAudioSyncOffsetMs(-AUDIO_SYNC_OFFSET_STEP_MS)}
+                      style={{ cursor: 'pointer', minWidth: 28, padding: '0 6px' }}
+                    >
+                      <Minus size={13} strokeWidth={2} aria-hidden="true" />
+                    </Button>
+                    <Button
+                      type="button"
+                      size="1"
+                      variant="soft"
+                      color="gray"
+                      disabled={viewMode === 'audio' || audioSyncOffsetMs === 0}
+                      onClick={() => controller.resetAudioSyncOffset()}
+                      style={{ cursor: 'pointer' }}
+                    >
+                      Reset
+                    </Button>
+                    <Button
+                      type="button"
+                      size="1"
+                      variant="soft"
+                      color="gray"
+                      aria-label="Click if Audio comes early"
+                      title="Click if Audio comes early"
+                      disabled={viewMode === 'audio' || audioSyncOffsetMs >= AUDIO_SYNC_OFFSET_MAX_MS}
+                      onClick={() => controller.adjustAudioSyncOffsetMs(AUDIO_SYNC_OFFSET_STEP_MS)}
+                      style={{ cursor: 'pointer', minWidth: 28, padding: '0 6px' }}
+                    >
+                      <Plus size={13} strokeWidth={2} aria-hidden="true" />
+                    </Button>
+                  </Flex>
+                </Flex>
+                <Text size="1" color="gray">
+                  Original sound already out of sync with video? Use − if audio is late, + if audio is early.
                 </Text>
               </Flex>
 

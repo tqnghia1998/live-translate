@@ -35,6 +35,8 @@ export interface OverlayLayoutPayload {
   topBarVisible: boolean;
   floatingBarOnly: boolean;
   isFullscreen: boolean;
+  windowAttached?: boolean;
+  contentCropped?: boolean;
 }
 
 export interface TranslatorStateSnapshot {
@@ -127,6 +129,13 @@ export interface NativeVideoFramePayload {
   capturedAtMs: number;
 }
 
+export interface NativeContentRectPayload {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
 export interface TranslatorAPI {
   setTranslationServer(params: ServerCredentials & { enabled: boolean }): Promise<void>;
   rooms: {
@@ -161,6 +170,7 @@ export interface TranslatorAPI {
     pid: number;
     windowId?: number;
     requireWindow?: boolean;
+    detectContentRect?: boolean;
   }): Promise<NativeVideoMetaPayload>;
   stopNativeVideo(): Promise<void>;
   ensureBrowserBridge(params?: { browser?: SupportedBrowserBundleId }): Promise<YoutubeTabState>;
@@ -215,6 +225,7 @@ export interface TranslatorAPI {
     cb: (info: { outputHwLatencyMs: number; outputTransport: string; outputDeviceName: string }) => void
   ): () => void;
   onNativeVideoFrame(cb: (frame: NativeVideoFramePayload) => void): () => void;
+  onNativeContentRect(cb: (rect: NativeContentRectPayload | null) => void): () => void;
   onLockedWindowClosed(cb: (windowId: number) => void): () => void;
   onYoutubeFrame(cb: (event: { runId: number; frame: NativeVideoFramePayload }) => void): () => void;
   onYoutubeStatus(cb: (event: { runId: number; status: YoutubeVideoStatus }) => void): () => void;
@@ -290,6 +301,7 @@ const api: TranslatorAPI = {
   onTelemetry: (cb) => subscribe('translator:telemetry', cb),
   onOutputRoute: (cb) => subscribe('audio:outputRoute', cb),
   onNativeVideoFrame: (cb) => subscribe('video:nativeFrame', cb),
+  onNativeContentRect: (cb) => subscribe('video:nativeContentRect', cb),
   onLockedWindowClosed: (cb) => subscribe('video:windowClosed', cb),
   onYoutubeFrame: (cb) => subscribe('video:youtubeFrame', cb),
   onYoutubeStatus: (cb) => subscribe('video:youtubeStatus', cb),

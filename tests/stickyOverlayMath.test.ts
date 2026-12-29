@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   computeFloatingBarBounds,
+  computeNativeBottomPeekPx,
+  computeNativeWindowStickyLayout,
   computeStickyOverlayLayout,
   HOVER_PEEK_BOTTOM_PX,
   isCursorInBottomPeekZone,
   isCursorInTopBarZone,
+  WINDOW_TITLEBAR_INSET_PX,
+  ZOOM_HOVER_PEEK_BOTTOM_PX,
 } from '../src/video/stickyOverlayMath';
 import type { TrackedWindowInfo } from '../src/video/windowCapture';
 import type { BrowserVideoGeometry } from '../src/video/youtubeCapture';
@@ -286,5 +290,252 @@ describe('computeStickyOverlayLayout', () => {
 
     // No tracked window on screen -> hidden
     expect(computeFloatingBarBounds([], null)).toBeNull();
+  });
+
+  it('supports custom topInsetPx for Zoom native-window fallback pill placement', () => {
+    const tracked: TrackedWindowInfo[] = [
+      { windowId: 501, x: 100, y: 60, width: 1280, height: 800, occluders: [] },
+    ];
+    const pill = computeFloatingBarBounds(tracked, null, false, 40);
+    expect(pill).toEqual({
+      bounds: { x: 450, y: 100, width: 580, height: 44 },
+      isFullscreen: false,
+    });
+  });
+});
+
+describe('computeNativeWindowStickyLayout (Zoom macOS Stick to Video)', () => {
+  const nonNotchDisplay = {
+    bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+    workArea: { x: 0, y: 25, width: 1920, height: 995 },
+  };
+  const notchDisplay = {
+    bounds: { x: 0, y: 0, width: 1512, height: 982 },
+    workArea: { x: 0, y: 38, width: 1512, height: 880 },
+  };
+
+  it('attaches below the 28px macOS titlebar with exact proportional top crop in windowed mode', () => {
+    const tracked: TrackedWindowInfo[] = [
+      { windowId: 401, x: 100, y: 60, width: 1280, height: 800, occluders: [] },
+    ];
+    const layout = computeNativeWindowStickyLayout({
+      trackedWindows: tracked,
+      targetWindowId: 401,
+      display: nonNotchDisplay,
+      hoverPeeking: false,
+    });
+    expect(layout.visible).toBe(true);
+    expect(layout.occluded).toBe(false);
+    expect(layout.isFullscreen).toBe(false);
+    expect(layout.bounds).toEqual({
+      x: 100,
+      y: 60 + WINDOW_TITLEBAR_INSET_PX,
+      width: 1280,
+      height: 800 - WINDOW_TITLEBAR_INSET_PX,
+    });
+    expect(layout.fullVisibleBounds).toEqual(layout.bounds);
+    expect(layout.crop.left).toBe(0);
+    expect(layout.crop.right).toBe(0);
+    expect(layout.crop.top).toBeCloseTo(WINDOW_TITLEBAR_INSET_PX / 800, 5);
+    expect(layout.crop.bottom).toBe(0);
+  });
+
+  it('shrinks bottom by 64px on hover-peek so Zoom meeting toolbar stays clickable without squish', () => {
+    const tracked: TrackedWindowInfo[] = [
+      { windowId: 401, x: 100, y: 60, width: 1280, height: 800, occluders: [] },
+    ];
+    const layout = computeNativeWindowStickyLayout({
+      trackedWindows: tracked,
+      targetWindowId: 401,
+      display: nonNotchDisplay,
+      hoverPeeking: true,
+    });
+    expect(layout.visible).toBe(true);
+    expect(layout.hoverPeeking).toBe(true);
+    expect(layout.bounds).toEqual({
+      x: 100,
+      y: 60 + WINDOW_TITLEBAR_INSET_PX,
+      width: 1280,
+      height: 800 - WINDOW_TITLEBAR_INSET_PX - ZOOM_HOVER_PEEK_BOTTOM_PX,
+    });
+    expect(layout.fullVisibleBounds).toEqual({
+      x: 100,
+      y: 60 + WINDOW_TITLEBAR_INSET_PX,
+      width: 1280,
+      height: 800 - WINDOW_TITLEBAR_INSET_PX,
+    });
+    expect(layout.crop.top).toBeCloseTo(WINDOW_TITLEBAR_INSET_PX / 800, 5);
+    expect(layout.crop.bottom).toBeCloseTo(ZOOM_HOVER_PEEK_BOTTOM_PX / 800, 5);
+  });
+
+  it('covers the full window with zero titlebar crop in non-notch and notched native fullscreen', () => {
+    const fsNonNotch = computeNativeWindowStickyLayout({
+      trackedWindows: [{ windowId: 402, x: 0, y: 0, width: 1920, height: 1080, occluders: [] }],
+      targetWindowId: 402,
+      display: nonNotchDisplay,
+      hoverPeeking: false,
+    });
+    expect(fsNonNotch.visible).toBe(true);
+    expect(fsNonNotch.isFullscreen).toBe(true);
+    expect(fsNonNotch.bounds).toEqual({ x: 0, y: 0, width: 1920, height: 1080 });
+    expect(fsNonNotch.crop).toEqual({ left: 0, top: 0, right: 0, bottom: 0 });
+
+    const fsNotch = computeNativeWindowStickyLayout({
+      trackedWindows: [{ windowId: 403, x: 0, y: 38, width: 1512, height: 944, occluders: [] }],
+      targetWindowId: 403,
+      display: notchDisplay,
+      hoverPeeking: false,
+    });
+    expect(fsNotch.visible).toBe(true);
+    expect(fsNotch.isFullscreen).toBe(true);
+    expect(fsNotch.bounds).toEqual({ x: 0, y: 38, width: 1512, height: 944 });
+    expect(fsNotch.crop).toEqual({ left: 0, top: 0, right: 0, bottom: 0 });
+
+    // Maximized windowed Zoom on non-notch display with auto-hidden Dock keeps titlebar inset
+    const nonNotchHiddenDock = {
+      bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+      workArea: { x: 0, y: 25, width: 1920, height: 1055 },
+    };
+    const maximizedWindowed = computeNativeWindowStickyLayout({
+      trackedWindows: [{ windowId: 404, x: 0, y: 25, width: 1920, height: 1055, occluders: [] }],
+      targetWindowId: 404,
+      display: nonNotchHiddenDock,
+      hoverPeeking: false,
+    });
+    expect(maximizedWindowed.isFullscreen).toBe(false);
+    expect(maximizedWindowed.bounds?.y).toBe(25 + WINDOW_TITLEBAR_INSET_PX);
+    expect(maximizedWindowed.crop.top).toBeCloseTo(WINDOW_TITLEBAR_INSET_PX / 1055, 5);
+  });
+
+  it('hides when occluded by >= 10% (e.g. popped-out Zoom Chat or another app) and stays visible for tiny toolbars', () => {
+    // 200x40 floating toolbar over 1280x772 content area = 0.8% -> stays visible
+    const tinyOcc = computeNativeWindowStickyLayout({
+      trackedWindows: [
+        {
+          windowId: 401,
+          x: 100,
+          y: 60,
+          width: 1280,
+          height: 800,
+          occluders: [{ x: 600, y: 100, width: 200, height: 40 }],
+        },
+      ],
+      targetWindowId: 401,
+      display: nonNotchDisplay,
+      hoverPeeking: false,
+    });
+    expect(tinyOcc.visible).toBe(true);
+
+    // 400x500 Zoom Chat / Finder window covering ~20% -> occluded and hidden
+    const bigOcc = computeNativeWindowStickyLayout({
+      trackedWindows: [
+        {
+          windowId: 401,
+          x: 100,
+          y: 60,
+          width: 1280,
+          height: 800,
+          occluders: [{ x: 800, y: 150, width: 400, height: 500 }],
+        },
+      ],
+      targetWindowId: 401,
+      display: nonNotchDisplay,
+      hoverPeeking: false,
+    });
+    expect(bigOcc.visible).toBe(false);
+    expect(bigOcc.occluded).toBe(true);
+  });
+
+  it('matches only the exact targetWindowId and hides cleanly when that window closes', () => {
+    const otherZoomWindow: TrackedWindowInfo[] = [
+      { windowId: 999, x: 100, y: 60, width: 1280, height: 800, occluders: [] },
+    ];
+    expect(
+      computeNativeWindowStickyLayout({
+        trackedWindows: otherZoomWindow,
+        targetWindowId: 401,
+        display: nonNotchDisplay,
+        hoverPeeking: false,
+      }).visible,
+    ).toBe(false);
+
+    expect(
+      computeNativeWindowStickyLayout({
+        trackedWindows: [],
+        targetWindowId: 401,
+        display: nonNotchDisplay,
+        hoverPeeking: false,
+      }).visible,
+    ).toBe(false);
+  });
+
+  it('crops strictly to detected shared screen + speaker panel and leaves Zoom Chat, top bar, and bottom controls uncovered', () => {
+    // Matches real 2056x1203 Zoom window with docked right Chat sidebar (right=0.824) and letterboxed share (top=0.238..bottom=0.824)
+    const tracked: TrackedWindowInfo[] = [
+      {
+        windowId: 14498,
+        x: 0,
+        y: 39,
+        width: 2056,
+        height: 1203,
+        // Occluder ONLY overlaps the docked Chat sidebar on the right -> stage stays visible!
+        occluders: [{ x: 1720, y: 100, width: 320, height: 900 }],
+      },
+    ];
+    const contentRect = { left: 0, top: 0.238, right: 0.824, bottom: 0.824 };
+
+    // Bottom edge is ~212px above Zoom's bottom toolbar -> no bottom hover-peek needed
+    expect(computeNativeBottomPeekPx(1203, contentRect)).toBe(0);
+
+    const layout = computeNativeWindowStickyLayout({
+      trackedWindows: tracked,
+      targetWindowId: 14498,
+      display: {
+        bounds: { x: 0, y: 0, width: 2056, height: 1329 },
+        workArea: { x: 0, y: 39, width: 2056, height: 1203 },
+      },
+      hoverPeeking: true,
+      contentRect,
+    });
+    expect(layout.visible).toBe(true);
+    expect(layout.occluded).toBe(false);
+    expect(layout.hoverPeeking).toBe(false);
+    expect(layout.bounds).toEqual({
+      x: 0,
+      y: Math.round(39 + 0.238 * 1203),
+      width: Math.round(0.824 * 2056),
+      height: Math.round((0.824 - 0.238) * 1203),
+    });
+    expect(layout.crop.left).toBeCloseTo(0, 4);
+    expect(layout.crop.top).toBeCloseTo(0.238, 4);
+    expect(layout.crop.right).toBeCloseTo(1 - 0.824, 4);
+    expect(layout.crop.bottom).toBeCloseTo(1 - 0.824, 4);
+
+    // When contentRect extends near the bottom of Zoom (only 24px gap below), hover-peek shrinks only the 40px overlap
+    const tallContentRect = { left: 0, top: 0.05, right: 0.824, bottom: 0.98 }; // 24px gap below 1203px window
+    const expectedOverlap = Math.round(ZOOM_HOVER_PEEK_BOTTOM_PX - 0.02 * 1203);
+    expect(computeNativeBottomPeekPx(1203, tallContentRect)).toBe(expectedOverlap);
+
+    const tallPeek = computeNativeWindowStickyLayout({
+      trackedWindows: tracked,
+      targetWindowId: 14498,
+      display: nonNotchDisplay,
+      hoverPeeking: true,
+      contentRect: tallContentRect,
+    });
+    expect(tallPeek.visible).toBe(true);
+    expect(tallPeek.hoverPeeking).toBe(true);
+    expect(tallPeek.bounds!.height).toBe(tallPeek.fullVisibleBounds!.height - expectedOverlap);
+
+    // Windowed titlebar inset floor still applies even if contentRect.top === 0
+    const flushTop = computeNativeWindowStickyLayout({
+      trackedWindows: [{ windowId: 401, x: 100, y: 60, width: 1280, height: 800, occluders: [] }],
+      targetWindowId: 401,
+      display: nonNotchDisplay,
+      hoverPeeking: false,
+      contentRect: { left: 0, top: 0, right: 0.8, bottom: 0.9 },
+    });
+    expect(flushTop.bounds?.y).toBe(60 + WINDOW_TITLEBAR_INSET_PX);
+    expect(flushTop.crop.top).toBeCloseTo(WINDOW_TITLEBAR_INSET_PX / 800, 5);
   });
 });

@@ -167,6 +167,22 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
           ? snapshot.zoomWindowsSnapshot.sharedScreenWindowId
           : null;
       const isZoomSelected = selectedApp?.pid === app.pid;
+      const isSharedSelected =
+        isZoomSelected &&
+        snapshot.zoomPreset === 'shared-screen' &&
+        snapshot.selectedZoomWindowId === null;
+      const isWholeSelected =
+        isZoomSelected &&
+        snapshot.zoomPreset === 'window' &&
+        snapshot.selectedZoomWindowId === null;
+      const detectedShareWin =
+        shareId !== null ? wins.find((w) => w.windowId === shareId) ?? null : null;
+      // Only show individual meeting windows when there are multiple choices (e.g. dual-monitor
+      // or pop-out share), an unrecognized non-lobby window, or an explicitly pinned window.
+      const showWindowList =
+        wins.length > 1 ||
+        (wins.length === 1 && wins[0].windowId !== shareId) ||
+        (isZoomSelected && snapshot.selectedZoomWindowId !== null && wins.length > 0);
 
       return (
         <Flex direction="column" style={{ flex: '1 1 auto', minWidth: 260 }}>
@@ -191,10 +207,11 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
               <button
                 type="button"
                 className="source-row"
-                data-selected={
-                  isZoomSelected &&
-                  snapshot.zoomPreset === 'shared-screen' &&
-                  snapshot.selectedZoomWindowId === null
+                data-selected={isSharedSelected}
+                title={
+                  detectedShareWin?.title.trim()
+                    ? `Shared Screen — ${detectedShareWin.title.trim()}`
+                    : 'Automatically captures the active Zoom meeting or shared screen'
                 }
                 onClick={() => {
                   onOpenChange(false);
@@ -203,7 +220,9 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
               >
                 <MonitorPlay size={15} strokeWidth={1.75} aria-hidden="true" style={{ flexShrink: 0 }} />
                 <span className="source-row-label">Shared Screen</span>
-                {shareId !== null ? (
+                {isSharedSelected ? (
+                  <Check size={14} strokeWidth={2} aria-hidden="true" style={{ flexShrink: 0 }} />
+                ) : shareId !== null ? (
                   <span className="live-dot" title="Shared screen detected" />
                 ) : (
                   <Text size="1" color="gray" style={{ flexShrink: 0 }}>
@@ -215,11 +234,7 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
               <button
                 type="button"
                 className="source-row"
-                data-selected={
-                  isZoomSelected &&
-                  snapshot.zoomPreset === 'window' &&
-                  snapshot.selectedZoomWindowId === null
-                }
+                data-selected={isWholeSelected}
                 onClick={() => {
                   onOpenChange(false);
                   void controller.chooseZoomSource(app, 'window', null);
@@ -227,49 +242,50 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
               >
                 <Monitor size={15} strokeWidth={1.75} aria-hidden="true" style={{ flexShrink: 0 }} />
                 <span className="source-row-label">Whole Window</span>
+                {isWholeSelected && (
+                  <Check size={14} strokeWidth={2} aria-hidden="true" style={{ flexShrink: 0 }} />
+                )}
               </button>
 
-              <Separator size="4" my="1" />
-              <Box px="2" py="1">
-                <Text size="1" weight="medium" color="gray">
-                  Zoom Windows
-                </Text>
-              </Box>
+              {showWindowList && (
+                <>
+                  <Separator size="4" my="1" />
+                  <Box px="2" py="1">
+                    <Text size="1" weight="medium" color="gray">
+                      Meeting Windows
+                    </Text>
+                  </Box>
 
-              {wins.length === 0 ? (
-                <Box px="2" py="3">
-                  <Text size="1" color="gray" align="center" as="p">
-                    Join a Zoom meeting or open a shared screen window to select it directly.
-                  </Text>
-                </Box>
-              ) : (
-                wins.map((win) => {
-                  const isWinSelected =
-                    isZoomSelected && snapshot.selectedZoomWindowId === win.windowId;
-                  const title = win.title.trim() || `Zoom Window (${win.width}×${win.height})`;
-                  return (
-                    <button
-                      key={win.windowId}
-                      type="button"
-                      className="source-row"
-                      data-selected={isWinSelected}
-                      title={`${title} — ${win.width}×${win.height}`}
-                      onClick={() => {
-                        onOpenChange(false);
-                        void controller.chooseZoomSource(app, 'shared-screen', win.windowId);
-                      }}
-                    >
-                      <span className="source-row-label">{title}</span>
-                      {win.windowId === shareId ? (
-                        <span className="live-dot" title="Detected shared screen" />
-                      ) : (
-                        <Text size="1" color="gray" className="tabular-nums" style={{ flexShrink: 0 }}>
-                          {win.width}×{win.height}
-                        </Text>
-                      )}
-                    </button>
-                  );
-                })
+                  {wins.map((win) => {
+                    const isWinSelected =
+                      isZoomSelected && snapshot.selectedZoomWindowId === win.windowId;
+                    const title = win.title.trim() || `Zoom Window (${win.width}×${win.height})`;
+                    return (
+                      <button
+                        key={win.windowId}
+                        type="button"
+                        className="source-row"
+                        data-selected={isWinSelected}
+                        title={`${title} — ${win.width}×${win.height}`}
+                        onClick={() => {
+                          onOpenChange(false);
+                          void controller.chooseZoomSource(app, 'shared-screen', win.windowId);
+                        }}
+                      >
+                        <span className="source-row-label">{title}</span>
+                        {isWinSelected ? (
+                          <Check size={14} strokeWidth={2} aria-hidden="true" style={{ flexShrink: 0 }} />
+                        ) : win.windowId === shareId ? (
+                          <span className="live-dot" title="Detected shared screen" />
+                        ) : (
+                          <Text size="1" color="gray" className="tabular-nums" style={{ flexShrink: 0 }}>
+                            {win.width}×{win.height}
+                          </Text>
+                        )}
+                      </button>
+                    );
+                  })}
+                </>
               )}
           </div>
         </Flex>

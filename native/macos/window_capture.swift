@@ -265,6 +265,421 @@ final class AnnexBH264Encoder: @unchecked Sendable {
     }
 }
 
+// MARK: - Zoom Stage Content Region Detector (Shared Screen + Speaker Panel Only)
+
+private struct NormalizedContentRect {
+    let left: Double
+    let top: Double
+    let right: Double
+    let bottom: Double
+
+    func approxEquals(_ other: NormalizedContentRect, tol: Double) -> Bool {
+        return abs(left - other.left) <= tol
+            && abs(top - other.top) <= tol
+            && abs(right - other.right) <= tol
+            && abs(bottom - other.bottom) <= tol
+    }
+}
+
+/// Detects the active video stage rectangle (shared screen + speaker panel) inside a Zoom window,
+/// excluding the top tab/title bar, any docked right sidebar (Chat / Participants / Notes / Apps),
+/// and Zoom's floating top/bottom meeting control bars. Operates directly on the NV12 Y-plane.
+private final class ZoomStageContentDetector {
+    private var lastSampleMs: Int64 = 0
+    private var lastFrameW: Int = 0
+    private var lastFrameH: Int = 0
+    private var stableRect: NormalizedContentRect? = nil
+    private var stableSidebarRight: Double = 1.0
+    private var pendingRect: NormalizedContentRect? = nil
+    private var pendingCount: Int = 0
+    private var lastEmitted: NormalizedContentRect? = nil
+
+    @inline(__always)
+    private static func videoYToLuma(_ y: UInt8) -> Int {
+        if y <= 16 { return 0 }
+        if y >= 235 { return 255 }
+        return (Int(y) - 16) * 255 / 219
+    }
+
+    func reset() {
+        lastSampleMs = 0
+        stableRect = nil
+        stableSidebarRight = 1.0
+        pendingRect = nil
+        pendingCount = 0
+        lastEmitted = nil
+    }
+
+    func inspect(pixelBuffer: CVPixelBuffer, nowMs: Int64, pointWidth: Double) -> NormalizedContentRect? {
+        guard nowMs - lastSampleMs >= 250 else { return nil }
+        lastSampleMs = nowMs
+
+        guard CVPixelBufferGetPlaneCount(pixelBuffer) >= 1 else { return nil }
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        guard let baseRaw = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else { return nil }
+        let srcW = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+        let srcH = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+        let bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+        guard srcW >= 160, srcH >= 90, bytesPerRow >= srcW else { return nil }
+
+        if srcW != lastFrameW || srcH != lastFrameH {
+            lastFrameW = srcW
+            lastFrameH = srcH
+            reset()
+            lastSampleMs = nowMs
+        }
+
+        let ptr = baseRaw.assumingMemoryBound(to: UInt8.self)
+        @inline(__always)
+        func lumaAt(_ sx: Int, _ sy: Int) -> Int {
+            let cx = max(0, min(srcW - 1, sx))
+            let cy = max(0, min(srcH - 1, sy))
+            return Self.videoYToLuma(ptr[cy * bytesPerRow + cx])
+        }
+
+        let gw = 240
+        let gh = 135
+        var grid = [UInt8](repeating: 0, count: gw * gh)
+        for gy in 0..<gh {
+            let sy = (gy * srcH) / gh
+            let rowOff = sy * bytesPerRow
+            let dstOff = gy * gw
+            for gx in 0..<gw {
+                let sx = (gx * srcW) / gw
+                grid[dstOff + gx] = UInt8(Self.videoYToLuma(ptr[rowOff + sx]))
+            }
+        }
+        @inline(__always)
+        func gpx(_ x: Int, _ y: Int) -> Int { Int(grid[y * gw + x]) }
+
+        // 1. Detect top chrome bar (macOS titlebar + Zoom meeting tab strip) transitioning into dark stage
+        let maxTopRows = max(2, Int(Double(gh) * 0.10))
+        var stageTop = 0
+        var sawChrome = false
+        var blackStreak = 0
+        let topXStart = Int(Double(gw) * 0.05)
+        let topXEnd = Int(Double(gw) * 0.60)
+        for y in 0..<maxTopRows {
+            var vals: [Int] = []
+            vals.reserveCapacity(topXEnd - topXStart)
+            for x in topXStart..<topXEnd { vals.append(gpx(x, y)) }
+            vals.sort()
+            let p25 = vals[vals.count / 4]
+            let isChromeRow = (p25 >= 16 && p25 <= 60) || p25 >= 210
+            if isChromeRow {
+                sawChrome = true
+                blackStreak = 0
+            } else if sawChrome && p25 <= 14 {
+                blackStreak += 1
+                if blackStreak >= 2 {
+                    stageTop = y - 1
+                    break
+                }
+            } else {
+                sawChrome = false
+                blackStreak = 0
+            }
+        }
+
+        // 2. Detect docked right sidebar (Chat / Participants / Notes / Apps)
+        var stageRight = gw
+        let sideYStart = min(gh - 2, stageTop + 2)
+        let sideYEnd = max(sideYStart + 1, gh - 2)
+        let sideRows = sideYEnd - sideYStart
+        var edgeSamples: [Int] = []
+        let edgeStartX = max(0, gw - max(3, gw / 35))
+        edgeSamples.reserveCapacity((gw - edgeStartX) * sideRows)
+        for x in edgeStartX..<gw {
+            for y in sideYStart..<sideYEnd { edgeSamples.append(gpx(x, y)) }
+        }
+        edgeSamples.sort()
+        let edgeBg = edgeSamples.isEmpty ? 0 : edgeSamples[edgeSamples.count / 2]
+        let edgeNonBlack = Double(edgeSamples.filter { $0 >= 20 }.count) / Double(max(1, edgeSamples.count))
+        let edgeBgMatch = Double(edgeSamples.filter { abs($0 - edgeBg) <= 8 }.count) / Double(max(1, edgeSamples.count))
+
+        if edgeBg >= 22 && edgeNonBlack >= 0.90 && edgeBgMatch >= 0.55 {
+            let minSidebarX = Int(Double(gw) * 0.50)
+            var leftEdge = gw
+            for x in stride(from: gw - 1, through: minSidebarX, by: -1) {
+                var nonBlack = 0
+                var bgMatch = 0
+                for y in sideYStart..<sideYEnd {
+                    let v = gpx(x, y)
+                    if v >= 20 { nonBlack += 1 }
+                    if abs(v - edgeBg) <= 10 { bgMatch += 1 }
+                }
+                let nbFrac = Double(nonBlack) / Double(sideRows)
+                let bgFrac = Double(bgMatch) / Double(sideRows)
+                if nbFrac >= 0.88 && bgFrac >= 0.38 {
+                    leftEdge = x
+                } else {
+                    break
+                }
+            }
+            let sidebarFrac = Double(gw - leftEdge) / Double(gw)
+            let sidebarPt = sidebarFrac * pointWidth
+            // Verify a genuine dark stage/gutter immediately left of the sidebar seam
+            // (eliminates false positives on full-bleed white PowerPoint slides)
+            var hasStageGutter = false
+            for gx in max(0, leftEdge - 3)..<leftEdge {
+                var darkRows = 0
+                for y in sideYStart..<sideYEnd {
+                    if gpx(gx, y) <= 18 { darkRows += 1 }
+                }
+                if Double(darkRows) / Double(sideRows) >= 0.35 {
+                    hasStageGutter = true
+                    break
+                }
+            }
+            if hasStageGutter && sidebarFrac >= 0.10 && sidebarFrac <= 0.45
+                && (pointWidth <= 0 || (sidebarPt >= 210 && sidebarPt <= 580))
+            {
+                stageRight = leftEdge
+            }
+        }
+
+        // Refine stageRight at 2px resolution on the Y-plane
+        let cellW = max(1, (srcW + gw - 1) / gw)
+        let cellH = max(1, (srcH + gh - 1) / gh)
+        var stageRightPx = stageRight >= gw ? srcW : (stageRight * srcW) / gw
+        let stageTopPx = (stageTop * srcH) / gh
+        if stageRight < gw {
+            let searchLo = max(0, stageRightPx - cellW * 2)
+            let searchHi = min(srcW - 1, stageRightPx + cellW * 2)
+            let fineStepY = max(4, (srcH - stageTopPx) / 60)
+            var refined = stageRightPx
+            for sx in stride(from: searchHi, through: searchLo, by: -2) {
+                var nonBlack = 0
+                var bgMatch = 0
+                var samples = 0
+                for sy in stride(from: stageTopPx + 4, to: srcH - 4, by: fineStepY) {
+                    let v = lumaAt(sx, sy)
+                    if v >= 20 { nonBlack += 1 }
+                    if abs(v - edgeBg) <= 10 { bgMatch += 1 }
+                    samples += 1
+                }
+                if samples > 0
+                    && Double(nonBlack) / Double(samples) >= 0.88
+                    && Double(bgMatch) / Double(samples) >= 0.38
+                {
+                    refined = sx
+                } else {
+                    break
+                }
+            }
+            stageRightPx = refined
+        }
+
+        // 3. Detect active vertical video bands inside stage [0..<stageRight, stageTop..<gh]
+        let minActiveCols = max(3, Int(Double(stageRight) * 0.03))
+        var rowActive = [Bool](repeating: false, count: gh)
+        for y in stageTop..<gh {
+            var active = 0
+            for x in 0..<stageRight {
+                if gpx(x, y) > 16 { active += 1 }
+            }
+            rowActive[y] = active >= minActiveCols
+        }
+
+        let maxGap = max(2, Int(Double(gh) * 0.02))
+        var bands: [(Int, Int)] = []
+        var scanY = stageTop
+        while scanY < gh {
+            if !rowActive[scanY] { scanY += 1; continue }
+            let start = scanY
+            var end = scanY
+            var gap = 0
+            scanY += 1
+            while scanY < gh {
+                if rowActive[scanY] { end = scanY; gap = 0 }
+                else { gap += 1; if gap > maxGap { break } }
+                scanY += 1
+            }
+            bands.append((start, end))
+        }
+
+        // Exclude thin floating Zoom top banner ("You are viewing...") and bottom meeting toolbar
+        // when separated by black stage from the main shared-screen/speaker video band.
+        let maxBandH = bands.map { $0.1 - $0.0 + 1 }.max() ?? 0
+        let filteredBands = bands.filter { b in
+            let bh = b.1 - b.0 + 1
+            if bands.count > 1 && bh < maxBandH {
+                let nearTop = (b.0 - stageTop) <= max(3, Int(Double(gh) * 0.04))
+                let nearBot = (gh - 1 - b.1) <= max(3, Int(Double(gh) * 0.04))
+                if nearTop && Double(bh) < Double(gh) * 0.065 { return false }
+                if nearBot && Double(bh) < Double(gh) * 0.085 { return false }
+            }
+            return bh >= max(3, Int(Double(gh) * 0.04))
+        }
+        let kept = filteredBands.isEmpty ? bands : filteredBands
+
+        let candidate: NormalizedContentRect
+        let sidebarRightNorm = Double(stageRightPx) / Double(srcW)
+
+        if kept.isEmpty {
+            // Almost completely black frame (e.g. fade-to-black): hold previous stable content box!
+            if let prev = stableRect {
+                candidate = NormalizedContentRect(
+                    left: max(0.0, min(prev.left, sidebarRightNorm - 0.15)),
+                    top: prev.top,
+                    right: min(prev.right, sidebarRightNorm),
+                    bottom: prev.bottom
+                )
+            } else {
+                candidate = NormalizedContentRect(
+                    left: 0,
+                    top: Double(stageTopPx) / Double(srcH),
+                    right: sidebarRightNorm,
+                    bottom: 1.0
+                )
+            }
+        } else {
+            let coarseTop = kept.map(\.0).min() ?? stageTop
+            let coarseBot = (kept.map(\.1).max() ?? (gh - 1)) + 1
+
+            let cRows = max(1, coarseBot - coarseTop)
+            let minActiveRows = max(2, Int(Double(cRows) * 0.03))
+            var coarseLeft = 0
+            for x in 0..<stageRight {
+                var active = 0
+                for yy in coarseTop..<coarseBot { if gpx(x, yy) > 16 { active += 1 } }
+                if active >= minActiveRows { coarseLeft = x; break }
+            }
+            var coarseRight = stageRight
+            for x in stride(from: stageRight - 1, through: coarseLeft, by: -1) {
+                var active = 0
+                for yy in coarseTop..<coarseBot { if gpx(x, yy) > 16 { active += 1 } }
+                if active >= minActiveRows { coarseRight = x + 1; break }
+            }
+
+            // Refine vertical and horizontal edges at 2px resolution on the Y-plane
+            let fineStepX = max(4, stageRightPx / 80)
+            let minFineCols = max(3, Int(Double(max(1, stageRightPx / fineStepX)) * 0.03))
+            func rowHasContent(_ sy: Int) -> Bool {
+                var active = 0
+                for sx in stride(from: 0, to: stageRightPx, by: fineStepX) {
+                    if lumaAt(sx, sy) > 16 { active += 1 }
+                }
+                return active >= minFineCols
+            }
+
+            var topPx = (coarseTop * srcH) / gh
+            let topLo = max(stageTopPx, topPx - cellH * 2)
+            let topHi = min(srcH - 1, topPx + cellH * 2)
+            for sy in stride(from: topLo, through: topHi, by: 2) {
+                if rowHasContent(sy) { topPx = sy; break }
+            }
+
+            var botPx = min(srcH, (coarseBot * srcH) / gh)
+            let botLo = max(topPx + 2, botPx - cellH * 2)
+            let botHi = min(srcH - 1, botPx + cellH * 2)
+            for sy in stride(from: botHi, through: botLo, by: -2) {
+                if rowHasContent(sy) { botPx = min(srcH, sy + 2); break }
+            }
+
+            let fineStepY = max(4, max(1, botPx - topPx) / 60)
+            let minFineRows = max(2, Int(Double(max(1, (botPx - topPx) / fineStepY)) * 0.03))
+            func colHasContent(_ sx: Int) -> Bool {
+                var active = 0
+                for sy in stride(from: topPx, to: botPx, by: fineStepY) {
+                    if lumaAt(sx, sy) > 16 { active += 1 }
+                }
+                return active >= minFineRows
+            }
+
+            var leftPx = (coarseLeft * srcW) / gw
+            let leftLo = max(0, leftPx - cellW * 2)
+            let leftHi = min(stageRightPx - 1, leftPx + cellW * 2)
+            for sx in stride(from: leftLo, through: leftHi, by: 2) {
+                if colHasContent(sx) { leftPx = sx; break }
+            }
+
+            var rightPx = min(stageRightPx, (coarseRight * srcW) / gw)
+            let rightLo = max(leftPx + 2, rightPx - cellW * 2)
+            let rightHi = min(stageRightPx - 1, rightPx + cellW * 2)
+            for sx in stride(from: rightHi, through: rightLo, by: -2) {
+                if colHasContent(sx) { rightPx = min(stageRightPx, sx + 2); break }
+            }
+
+            // Snap nearly-flush horizontal edges cleanly to left window edge / right sidebar seam
+            if Double(leftPx) / Double(srcW) <= 0.02 { leftPx = 0 }
+            if Double(stageRightPx - rightPx) / Double(srcW) <= 0.025 { rightPx = stageRightPx }
+
+            let candW = Double(rightPx - leftPx) / Double(srcW)
+            let candH = Double(botPx - topPx) / Double(srcH)
+            if candW < 0.15 || candH < 0.12 {
+                // Dark/transient frame -> keep previous stable rect
+                if let prev = stableRect {
+                    candidate = NormalizedContentRect(
+                        left: max(0.0, min(prev.left, sidebarRightNorm - 0.15)),
+                        top: prev.top,
+                        right: min(prev.right, sidebarRightNorm),
+                        bottom: prev.bottom
+                    )
+                } else {
+                    candidate = NormalizedContentRect(
+                        left: 0,
+                        top: Double(stageTopPx) / Double(srcH),
+                        right: sidebarRightNorm,
+                        bottom: 1.0
+                    )
+                }
+            } else {
+                candidate = NormalizedContentRect(
+                    left: Double(leftPx) / Double(srcW),
+                    top: Double(topPx) / Double(srcH),
+                    right: Double(rightPx) / Double(srcW),
+                    bottom: Double(botPx) / Double(srcH)
+                )
+            }
+        }
+
+        // 4. Temporal hysteresis: respond fast to sidebar toggle or expansion; hold shrinks for ~1.5s
+        //    so dark video transitions never bounce the overlay.
+        guard let current = stableRect else {
+            stableRect = candidate
+            stableSidebarRight = sidebarRightNorm
+            lastEmitted = candidate
+            return candidate
+        }
+
+        if candidate.approxEquals(current, tol: 0.008) {
+            pendingRect = nil
+            pendingCount = 0
+            return nil
+        }
+
+        let sidebarChanged = abs(sidebarRightNorm - stableSidebarRight) >= 0.03
+        let expanding = candidate.left < current.left - 0.008
+            || candidate.top < current.top - 0.008
+            || candidate.right > current.right + 0.008
+            || candidate.bottom > current.bottom + 0.008
+        let neededSamples = (sidebarChanged || expanding) ? 2 : 6
+
+        if let pending = pendingRect, candidate.approxEquals(pending, tol: 0.015) {
+            pendingCount += 1
+        } else {
+            pendingRect = candidate
+            pendingCount = 1
+        }
+
+        if pendingCount >= neededSamples {
+            stableRect = candidate
+            stableSidebarRight = sidebarRightNorm
+            pendingRect = nil
+            pendingCount = 0
+            if let emitted = lastEmitted, candidate.approxEquals(emitted, tol: 0.004) {
+                return nil
+            }
+            lastEmitted = candidate
+            return candidate
+        }
+        return nil
+    }
+}
+
 // MARK: - ScreenCaptureKit Cursor-Free Window Streamer
 
 @available(macOS 12.3, *)
@@ -275,6 +690,8 @@ final class WindowCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
     private let maxOutWidth: Double
     private let maxOutHeight: Double
     private let requireWindow: Bool
+    private let detectContentRect: Bool
+    private let contentDetector = ZoomStageContentDetector()
 
     private var stream: SCStream?
     private var encoder: AnnexBH264Encoder?
@@ -282,17 +699,27 @@ final class WindowCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
     private var activeWindowId: CGWindowID = 0
     private var currentOutW: Int32 = 0
     private var currentOutH: Int32 = 0
+    private var currentPointWidth: Double = 0
     private var lastResizeCheckMs: Int64 = 0
     private var isReconfiguring = false
     private var stopped = false
 
-    fileprivate init(targetPid: pid_t, targetWindowId: CGWindowID?, fps: Int32, maxWidth: Int32, maxHeight: Int32, requireWindow: Bool) {
+    fileprivate init(
+        targetPid: pid_t,
+        targetWindowId: CGWindowID?,
+        fps: Int32,
+        maxWidth: Int32,
+        maxHeight: Int32,
+        requireWindow: Bool,
+        detectContentRect: Bool
+    ) {
         self.targetPid = targetPid
         self.targetWindowId = targetWindowId
         self.targetFps = fps
         self.maxOutWidth = Double(max(640, min(3840, maxWidth)))
         self.maxOutHeight = Double(max(360, min(2160, maxHeight)))
         self.requireWindow = requireWindow
+        self.detectContentRect = detectContentRect
     }
 
     private static func displayScaleForRect(_ frame: CGRect) -> Double {
@@ -402,6 +829,7 @@ final class WindowCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
 
         self.activeWindowId = window.windowID
         let initialBounds = Self.queryWindowBounds(window.windowID) ?? window.frame
+        self.currentPointWidth = Double(initialBounds.width)
         let displayScale = Self.displayScaleForRect(initialBounds)
         let effectiveFps = min(targetFps, Self.displayMaxFpsForRect(initialBounds))
         let (outW, outH) = Self.computeOutputSize(
@@ -446,6 +874,7 @@ final class WindowCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
         if !isReconfiguring, activeWindowId != 0, capturedEpochMs - lastResizeCheckMs >= 1200 {
             lastResizeCheckMs = capturedEpochMs
             if let rect = Self.queryWindowBounds(activeWindowId) {
+                self.currentPointWidth = Double(rect.width)
                 let displayScale = Self.displayScaleForRect(rect)
                 let (wantW, wantH) = Self.computeOutputSize(
                     pointWidth: Double(rect.width),
@@ -494,6 +923,23 @@ final class WindowCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
         let pbW = Int32(CVPixelBufferGetWidth(pixelBuffer))
         let pbH = Int32(CVPixelBufferGetHeight(pixelBuffer))
         guard pbW == currentOutW, pbH == currentOutH, let activeEnc = encoder else { return }
+
+        if detectContentRect,
+           let rect = contentDetector.inspect(
+               pixelBuffer: pixelBuffer,
+               nowMs: capturedEpochMs,
+               pointWidth: currentPointWidth
+           )
+        {
+            emitEvent([
+                "type": "content_rect",
+                "left": (rect.left * 10000.0).rounded() / 10000.0,
+                "top": (rect.top * 10000.0).rounded() / 10000.0,
+                "right": (rect.right * 10000.0).rounded() / 10000.0,
+                "bottom": (rect.bottom * 10000.0).rounded() / 10000.0,
+            ])
+        }
+
         activeEnc.encode(pixelBuffer: pixelBuffer, pts: pts, capturedEpochMs: capturedEpochMs)
     }
 
@@ -712,6 +1158,7 @@ struct WindowCaptureCLI {
         }
 
         let requireWindow = args.contains("--require-window")
+        let detectContentRect = args.contains("--detect-content-rect")
         if requireWindow && winId == nil {
             emitEvent(["type": "error", "message": "Strict window capture requires --window-id."])
             Darwin.exit(1)
@@ -754,7 +1201,8 @@ struct WindowCaptureCLI {
             fps: fps,
             maxWidth: maxWidth,
             maxHeight: maxHeight,
-            requireWindow: requireWindow
+            requireWindow: requireWindow,
+            detectContentRect: detectContentRect
         )
 
         let cleanupAndExit: @Sendable () -> Void = {

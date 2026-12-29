@@ -41,10 +41,26 @@ describe('Zoom shared screen window selection', () => {
     expect(pickZoomSharedScreenWindow([lobby, settings, chat])).toBeNull();
   });
 
-  it('sorts Zoom windows with shared screens first, meeting windows next, and lobby last', () => {
+  it('filters out Zoom Workplace lobby/utility windows and sorts shared screens before meetings', () => {
     const lobby = win(1, 'Zoom Workplace', 1920, 1080);
+    const chat = win(4, 'Meeting Chat', 420, 680);
+    const tiny = win(5, 'Zoom Meeting', 180, 100);
     const meeting = win(2, 'Zoom Meeting', 1280, 720);
     const share = win(3, 'Screen Share', 1280, 720);
-    expect(sortZoomWindowsForMenu([lobby, meeting, share]).map((w) => w.windowId)).toEqual([3, 2, 1]);
+    expect(sortZoomWindowsForMenu([lobby, chat, tiny, meeting, share]).map((w) => w.windowId)).toEqual([
+      3, 2,
+    ]);
+  });
+
+  it('hides a lone untitled window but keeps multiple large untitled windows', () => {
+    const loneUntitled = win(30, '', 1440, 900);
+    expect(sortZoomWindowsForMenu([loneUntitled])).toEqual([]);
+
+    const stage = win(31, '', 1600, 900);
+    const gallery = win(32, '', 1200, 800);
+    const smallOverlay = win(33, '', 300, 200);
+    expect(sortZoomWindowsForMenu([smallOverlay, gallery, stage]).map((w) => w.windowId)).toEqual([
+      31, 32,
+    ]);
   });
 });

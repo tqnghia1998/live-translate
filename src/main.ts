@@ -14,7 +14,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isNativeBinaryAvailable } from './audio/appDiscovery';
-import { PlaybackController } from './audio/playback';
+import { PlaybackController, readBgmVolume, readSoundMode } from './audio/playback';
 import { ProcessAudioTap, ProcessTap, TapFormat } from './audio/processTap';
 import { AudioResampler } from './audio/resampler';
 import { SilenceGate } from './audio/vad';
@@ -60,6 +60,7 @@ import { parseServerBaseUrl, TOKEN_PATTERN, type ServerCredentials, type Speakin
 import { RemoteTranslationPipeline } from './share/remotePipeline';
 import {
   listAppWindows,
+  type NativeContentRect,
   NativeVideoFrame,
   NativeWindowCapture,
   NativeWindowTracker,
@@ -68,10 +69,15 @@ import {
 } from './video/windowCapture';
 import {
   computeFloatingBarBounds,
+  computeNativeBottomPeekPx,
+  computeNativeWindowStickyLayout,
   computeStickyOverlayLayout,
+  detectNativeWindowFullscreen,
   FULL_CROP,
+  HOVER_PEEK_BOTTOM_PX,
   isCursorInBottomPeekZone,
   isCursorInTopBarZone,
+  ZOOM_HOVER_PEEK_BOTTOM_PX,
   type NormalizedCrop,
 } from './video/stickyOverlayMath';
 import { pickZoomSharedScreenWindow, sortZoomWindowsForMenu } from './video/zoomWindows';
@@ -94,6 +100,10 @@ let cinemaBounds: { x?: number; y?: number; width: number; height: number } | nu
 
 const nativeWindowTracker = new NativeWindowTracker();
 let latestBrowserGeometry: BrowserVideoGeometry | null = null;
+let activeNativeCapturePid: number | null = null;
+let activeNativeCaptureWindowId: number | null = null;
+let latestNativeContentRect: NativeContentRect | null = null;
+let lastTrackedTargetKey = '';
 let latestTrackedWindows: TrackedWindowInfo[] | null = null;
 let lastOverlayBounds: ScreenBox | null = null;
 let lastFullVisibleBounds: ScreenBox | null = null;
@@ -130,6 +140,7 @@ let serverCredentials: ServerCredentials | undefined;
 let useServer = false;
 let startingPersonal = false;
 let capturePreferences = readCapturePreferences(undefined);
+let pendingSettingsSaveTimer: ReturnType<typeof setTimeout> | null = null;
 
 function loadSavedSettings(): void {
   try {
@@ -141,6 +152,8 @@ function loadSavedSettings(): void {
       serverCredentials?: unknown;
       useServer?: unknown;
       capturePreferences?: unknown;
+      soundMode?: unknown;
+      bgmVolume?: unknown;
     };
     if (!sonioxConfig.apiKey && typeof saved.apiKey === 'string' && saved.apiKey.trim()) {
       sonioxConfig.apiKey = saved.apiKey.trim();
@@ -167,12 +180,20 @@ function loadSavedSettings(): void {
       } catch { /* Ignore invalid settings. */ }
     }
     capturePreferences = readCapturePreferences(saved.capturePreferences);
+    playbackController.restoreSoundPreference(
+      readSoundMode(saved.soundMode),
+      readBgmVolume(saved.bgmVolume)
+    );
   } catch {
     // Ignore corrupted settings file
   }
 }
 
 function saveSettings(): void {
+  if (pendingSettingsSaveTimer) {
+    clearTimeout(pendingSettingsSaveTimer);
+    pendingSettingsSaveTimer = null;
+  }
   try {
     const file = getSettingsFilePath();
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -188,6 +209,8 @@ function saveSettings(): void {
           serverCredentials,
           useServer,
           capturePreferences,
+          soundMode: playbackController.getSoundMode(),
+          bgmVolume: playbackController.getPreferredBgmVolume(),
         },
         null,
         2
@@ -197,6 +220,14 @@ function saveSettings(): void {
   } catch (err) {
     console.warn('[Settings] Failed to persist settings:', err);
   }
+}
+
+function scheduleSaveSettings(delayMs = 300): void {
+  if (pendingSettingsSaveTimer) clearTimeout(pendingSettingsSaveTimer);
+  pendingSettingsSaveTimer = setTimeout(() => {
+    pendingSettingsSaveTimer = null;
+    saveSettings();
+  }, delayMs);
 }
 
 function rememberCapture(update: {
@@ -567,12 +598,20 @@ function startStickyCursorPoll(): void {
       }
     }
 
-    // 2. Bottom 56px hover -> peek YouTube's real play/seek/fullscreen bar underneath
-    // (Skip while paused because the overlay canvas is already transparent and click-through.)
+    // 2. Bottom hover strip -> peek underlying player / Zoom meeting toolbar controls
+    // (Skip while paused because the overlay canvas is already transparent and click-through,
+    // and skip for cropped Zoom stages whose bottom edge already clears Zoom's bottom toolbar.)
+    let peekPx = HOVER_PEEK_BOTTOM_PX;
+    if (isNativeWindowStickyActive()) {
+      const activeWin = latestTrackedWindows?.find((w) => w.windowId === activeNativeCaptureWindowId);
+      peekPx = activeWin
+        ? computeNativeBottomPeekPx(activeWin.height, latestNativeContentRect, ZOOM_HOVER_PEEK_BOTTOM_PX)
+        : ZOOM_HOVER_PEEK_BOTTOM_PX;
+    }
     const inBottomZone =
       !isPaused &&
       !inTopZone &&
-      isCursorInBottomPeekZone(cursor, lastFullVisibleBounds, stickyHoverPeeking);
+      isCursorInBottomPeekZone(cursor, lastFullVisibleBounds, stickyHoverPeeking, peekPx);
     if (inBottomZone) {
       stickyPeekOutsideSinceMs = 0;
       if (!stickyHoverPeeking) {
@@ -601,6 +640,29 @@ function startStickyCursorPoll(): void {
   }, 80);
 }
 
+function isNativeWindowStickyActive(): boolean {
+  return (
+    activeNativeCapturePid !== null &&
+    activeNativeCapturePid === selectedPid &&
+    activeNativeCaptureWindowId !== null
+  );
+}
+
+function setNativeContentRect(rect: NativeContentRect | null): void {
+  const prev = latestNativeContentRect;
+  const same =
+    prev === rect ||
+    (prev !== null &&
+      rect !== null &&
+      prev.left === rect.left &&
+      prev.top === rect.top &&
+      prev.right === rect.right &&
+      prev.bottom === rect.bottom);
+  if (same) return;
+  latestNativeContentRect = rect;
+  sendToUI('video:nativeContentRect', rect);
+}
+
 function emitOverlayLayoutToUI(payload: {
   visible: boolean;
   occluded: boolean;
@@ -609,6 +671,8 @@ function emitOverlayLayoutToUI(payload: {
   topBarVisible: boolean;
   floatingBarOnly: boolean;
   isFullscreen: boolean;
+  windowAttached?: boolean;
+  contentCropped?: boolean;
 }): void {
   const json = JSON.stringify(payload);
   if (json === lastOverlayLayoutJson) return;
@@ -618,26 +682,51 @@ function emitOverlayLayoutToUI(payload: {
 
 function updateStickyOverlay(): void {
   const shouldTrack = viewMode === 'sticky' && isRunning;
-  const layout = shouldTrack
-    ? computeStickyOverlayLayout({
-        browserGeometry: latestBrowserGeometry,
-        trackedWindows: process.platform === 'darwin' ? latestTrackedWindows : null,
-        hoverPeeking: isPaused ? false : stickyHoverPeeking,
-      })
-    : {
-        visible: false,
-        occluded: false,
-        bounds: null,
-        fullVisibleBounds: null,
-        crop: FULL_CROP,
-        isFullscreen: false,
-        hoverPeeking: false,
-      };
+  const nativeSticky = shouldTrack && isNativeWindowStickyActive();
+  let layout;
+  if (!shouldTrack) {
+    layout = {
+      visible: false,
+      occluded: false,
+      bounds: null,
+      fullVisibleBounds: null,
+      crop: FULL_CROP,
+      isFullscreen: false,
+      hoverPeeking: false,
+    };
+  } else if (nativeSticky) {
+    const trackedList = process.platform === 'darwin' ? latestTrackedWindows : null;
+    const matchedWin = trackedList?.find((w) => w.windowId === activeNativeCaptureWindowId) ?? null;
+    const matchedDisplay = matchedWin
+      ? screen.getDisplayMatching({
+          x: matchedWin.x,
+          y: matchedWin.y,
+          width: matchedWin.width,
+          height: matchedWin.height,
+        })
+      : null;
+    layout = computeNativeWindowStickyLayout({
+      trackedWindows: trackedList,
+      targetWindowId: activeNativeCaptureWindowId,
+      display: matchedDisplay
+        ? { bounds: matchedDisplay.bounds, workArea: matchedDisplay.workArea }
+        : null,
+      hoverPeeking: isPaused ? false : stickyHoverPeeking,
+      contentRect: latestNativeContentRect,
+      peekBottomPx: ZOOM_HOVER_PEEK_BOTTOM_PX,
+    });
+  } else {
+    layout = computeStickyOverlayLayout({
+      browserGeometry: latestBrowserGeometry,
+      trackedWindows: process.platform === 'darwin' ? latestTrackedWindows : null,
+      hoverPeeking: isPaused ? false : stickyHoverPeeking,
+    });
+  }
 
   // Fallback compact floating toolbar: if Sticky already hid mainWindow and the user switches tabs
-  // (e.g. opens a YouTube Short in a new tab) or scrolls past the video while Chrome is still visible,
-  // keep a sleek interactive HUD pill anchored at the top-center of Chrome so controls never disappear.
-  // Use a 450ms grace delay after the last visible video frame so brief Resume / SPA tab re-injections
+  // (e.g. opens a YouTube Short in a new tab), scrolls past a browser video, or a Zoom shared screen
+  // ends while the meeting window stays visible, keep an interactive HUD pill anchored at top-center
+  // so controls never disappear. Use a 450ms grace delay so brief Resume / SPA / share transitions
   // never flash the pill needlessly.
   if (layout.visible) {
     lastVideoVisibleAtMs = Date.now();
@@ -662,15 +751,32 @@ function updateStickyOverlay(): void {
     floatingFallbackTimer = null;
   }
 
-  const browserFullscreen = Boolean(
+  const trackedForFallback = process.platform === 'darwin' ? latestTrackedWindows : null;
+  let fallbackFullscreen = Boolean(
     latestBrowserGeometry?.isFullscreen || latestBrowserGeometry?.windowState === 'fullscreen',
   );
+  if (!latestBrowserGeometry && trackedForFallback && trackedForFallback.length > 0) {
+    const largest = trackedForFallback.reduce((best, cur) =>
+      cur.width * cur.height > best.width * best.height ? cur : best,
+    );
+    const disp = screen.getDisplayMatching({
+      x: largest.x,
+      y: largest.y,
+      width: largest.width,
+      height: largest.height,
+    });
+    fallbackFullscreen = detectNativeWindowFullscreen(largest, {
+      bounds: disp.bounds,
+      workArea: disp.workArea,
+    }).isFullscreen;
+  }
   const floatingFallback =
     fallbackEligible && msSinceVideo >= 450
       ? computeFloatingBarBounds(
-          process.platform === 'darwin' ? latestTrackedWindows : null,
+          trackedForFallback,
           latestBrowserGeometry?.windowBounds ?? null,
-          browserFullscreen,
+          fallbackFullscreen,
+          latestBrowserGeometry ? 92 : 40,
         )
       : null;
 
@@ -725,6 +831,16 @@ function updateStickyOverlay(): void {
     }
   }
 
+  const contentCropped = Boolean(
+    nativeSticky &&
+      layout.visible &&
+      latestNativeContentRect &&
+      (latestNativeContentRect.left > 0.01 ||
+        latestNativeContentRect.top > 0.05 ||
+        latestNativeContentRect.right < 0.99 ||
+        latestNativeContentRect.bottom < 0.99),
+  );
+
   emitOverlayLayoutToUI({
     visible: effectiveVisible,
     occluded: layout.occluded,
@@ -733,13 +849,27 @@ function updateStickyOverlay(): void {
     topBarVisible,
     floatingBarOnly,
     isFullscreen: effectiveFullscreen,
+    windowAttached: nativeSticky && layout.visible && !layout.isFullscreen,
+    contentCropped,
   });
 }
 
 function syncStickyOverlayTracking(): void {
   if (viewMode === 'sticky' && isRunning && selectedPid && selectedPid > 0) {
+    const trackWindowId = isNativeWindowStickyActive()
+      ? (activeNativeCaptureWindowId ?? undefined)
+      : undefined;
+    const nextKey = `${selectedPid}:${trackWindowId ?? ''}`;
+    if (nextKey !== lastTrackedTargetKey) {
+      lastTrackedTargetKey = nextKey;
+      latestTrackedWindows = null;
+    }
     if (process.platform === 'darwin') {
-      nativeWindowTracker.start(selectedPid, { ignorePid: process.pid, intervalMs: 33 });
+      nativeWindowTracker.start(selectedPid, {
+        windowId: trackWindowId,
+        ignorePid: process.pid,
+        intervalMs: 33,
+      });
     }
     stickyIntroUntilMs = Date.now() + 2500;
     startStickyCursorPoll();
@@ -751,6 +881,7 @@ function syncStickyOverlayTracking(): void {
 
 function stopStickyOverlayTracking(destroyOverlay = false): void {
   nativeWindowTracker.stop();
+  lastTrackedTargetKey = '';
   latestTrackedWindows = null;
   lastFullVisibleBounds = null;
   hasShownOverlayThisRun = false;
@@ -777,6 +908,8 @@ function stopStickyOverlayTracking(destroyOverlay = false): void {
     topBarVisible: false,
     floatingBarOnly: false,
     isFullscreen: false,
+    windowAttached: false,
+    contentCropped: false,
   });
 }
 
@@ -1198,6 +1331,9 @@ async function switchActiveApp(params: { pid: number; appName: string }): Promis
     youtubeCapture.stopTab();
     youtubeCapture.setAcceptFrames(false);
     latestBrowserGeometry = null;
+    activeNativeCapturePid = null;
+    activeNativeCaptureWindowId = null;
+    setNativeContentRect(null);
     latestTrackedWindows = null;
     syncStickyOverlayTracking();
     broadcastState();
@@ -1236,6 +1372,9 @@ async function switchActiveApp(params: { pid: number; appName: string }): Promis
       return;
     }
     latestBrowserGeometry = null;
+    activeNativeCapturePid = null;
+    activeNativeCaptureWindowId = null;
+    setNativeContentRect(null);
     latestTrackedWindows = null;
     syncStickyOverlayTracking();
     broadcastState();
@@ -1376,6 +1515,9 @@ async function stopPipeline(closeSockets = true): Promise<void> {
   isRunning = false;
   isPaused = false;
   latestBrowserGeometry = null;
+  activeNativeCapturePid = null;
+  activeNativeCaptureWindowId = null;
+  setNativeContentRect(null);
   stopStickyOverlayTracking(false);
   if (viewMode === 'sticky') {
     applyViewMode('cinema');
@@ -1854,6 +1996,9 @@ function registerIpcHandlers(): void {
       if (typeof params.tabId === 'number' && Number.isSafeInteger(params.tabId) && params.tabId > 0) {
         youtubeCapture.selectTab(params.tabId, browser);
       }
+      activeNativeCapturePid = null;
+      activeNativeCaptureWindowId = null;
+      setNativeContentRect(null);
       syncStickyOverlayTracking();
       return enrichBrowserTabs(youtubeCapture.getTabState(browser));
     },
@@ -1893,23 +2038,40 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'video:startNative',
-    async (_e, params: { pid: number; windowId?: number; requireWindow?: boolean }) => {
+    async (
+      _e,
+      params: { pid: number; windowId?: number; requireWindow?: boolean; detectContentRect?: boolean }
+    ) => {
       const seq = sessionSeq;
       const pSeq = pauseSeq;
       if (!isRunning || isPaused) {
         throw new Error('The translation source is no longer active.');
       }
       nativeVideoCapture.removeAllListeners('frame');
+      nativeVideoCapture.removeAllListeners('contentRect');
       nativeVideoCapture.removeAllListeners('error');
       nativeVideoCapture.removeAllListeners('close');
+      setNativeContentRect(null);
 
-      if (params.requireWindow && typeof params.windowId === 'number' && params.windowId > 0) {
-        nativeVideoCapture.once('close', () => {
-          if (isRunning && !isPaused && seq === sessionSeq && pSeq === pauseSeq) {
+      nativeVideoCapture.once('close', () => {
+        if (seq === sessionSeq && pSeq === pauseSeq) {
+          activeNativeCapturePid = null;
+          activeNativeCaptureWindowId = null;
+          setNativeContentRect(null);
+          if (viewMode === 'sticky' && isRunning && !isPaused) {
+            syncStickyOverlayTracking();
+          }
+          if (
+            isRunning &&
+            !isPaused &&
+            params.requireWindow &&
+            typeof params.windowId === 'number' &&
+            params.windowId > 0
+          ) {
             sendToUI('video:windowClosed', params.windowId);
           }
-        });
-      }
+        }
+      });
 
       nativeVideoCapture.on('frame', (frame: NativeVideoFrame) => {
         if (!isRunning || isPaused || seq !== sessionSeq || pSeq !== pauseSeq) return;
@@ -1919,6 +2081,14 @@ function registerIpcHandlers(): void {
           isKeyFrame: frame.isKeyFrame,
           capturedAtMs: frame.capturedAtMs,
         });
+      });
+
+      nativeVideoCapture.on('contentRect', (rect: NativeContentRect) => {
+        if (!isRunning || isPaused || seq !== sessionSeq || pSeq !== pauseSeq) return;
+        setNativeContentRect(rect);
+        if (viewMode === 'sticky') {
+          updateStickyOverlay();
+        }
       });
 
       nativeVideoCapture.on('error', (err: Error) => {
@@ -1931,10 +2101,17 @@ function registerIpcHandlers(): void {
         ...videoLimits(),
         windowId: params.windowId,
         requireWindow: params.requireWindow,
+        detectContentRect: params.detectContentRect,
       });
       if (!isRunning || isPaused || seq !== sessionSeq || pSeq !== pauseSeq) {
         await nativeVideoCapture.stopCapture();
         throw new Error('Native video start cancelled.');
+      }
+      latestBrowserGeometry = null;
+      activeNativeCapturePid = params.pid;
+      activeNativeCaptureWindowId = meta.windowId > 0 ? meta.windowId : null;
+      if (viewMode === 'sticky') {
+        syncStickyOverlayTracking();
       }
       return meta;
     }
@@ -1942,6 +2119,14 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('video:stopNative', async () => {
     await nativeVideoCapture.stopCapture();
+    if (!isPaused) {
+      activeNativeCapturePid = null;
+      activeNativeCaptureWindowId = null;
+      setNativeContentRect(null);
+      if (viewMode === 'sticky' && isRunning) {
+        syncStickyOverlayTracking();
+      }
+    }
   });
 
   ipcMain.handle('window:setSyncMode', (_e, enabled: boolean) => {
@@ -2024,6 +2209,7 @@ function registerIpcHandlers(): void {
     'audio:setSoundMode',
     async (_e, mode: 'mute' | 'bgm', bgmVolume?: number) => {
       const settings = playbackController.setSoundMode(mode, bgmVolume);
+      saveSettings();
       syncNativeMuteFromPlayback();
       broadcastState();
       if (settings.removeVoiceOnly) {
@@ -2044,6 +2230,7 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('audio:setOriginalMuted', (_e, muted: boolean) => {
     const settings = playbackController.setOriginalMuted(muted);
+    saveSettings();
     if (!settings.removeVoiceOnly) {
       if (isRunning) {
         vocalSeparator.reset();
@@ -2059,6 +2246,7 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('audio:setRemoveVoiceOnly', async (_e, enabled: boolean) => {
     const settings = playbackController.setRemoveVoiceOnly(enabled);
+    saveSettings();
     syncNativeMuteFromPlayback();
     broadcastState();
     if (enabled) {
@@ -2078,6 +2266,7 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('audio:setOriginalVolume', (_e, volume: number) => {
     const settings = playbackController.setOriginalVolume(volume);
+    scheduleSaveSettings();
     syncNativeMuteFromPlayback();
     broadcastState();
     return settings;
@@ -2086,6 +2275,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('audio:setPlayTranslatedVoice', (_e, enabled: boolean) => {
     const settings = playbackController.setPlayTranslatedVoice(enabled);
     pipeline?.setTtsEnabled(enabled);
+    syncCinemaOriginalVoice();
     if (!enabled) {
       sendToUI('audio:interrupted');
     }
@@ -2199,6 +2389,7 @@ function registerShortcuts(): void {
     const current = playbackController.getSettings();
     if (current.originalMuted) {
       playbackController.setSoundMode('bgm');
+      saveSettings();
       syncNativeMuteFromPlayback();
       broadcastState();
       if (!isPaused) {
@@ -2207,6 +2398,7 @@ function registerShortcuts(): void {
       }
     } else {
       playbackController.setSoundMode('mute');
+      saveSettings();
       if (isRunning) {
         vocalSeparator.reset();
         vocalSeparator.scheduleIdleUnload(30_000);
@@ -2355,6 +2547,9 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  if (pendingSettingsSaveTimer) {
+    saveSettings();
+  }
   emergencyFailSafeCleanup();
 });
 

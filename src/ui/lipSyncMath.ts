@@ -1,9 +1,22 @@
+export const AUDIO_SYNC_OFFSET_MIN_MS = -2000;
+export const AUDIO_SYNC_OFFSET_MAX_MS = 2000;
+export const AUDIO_SYNC_OFFSET_STEP_MS = 500;
+export const MAX_VIDEO_QUEUE_DELAY_MS = 6500;
+
+export function formatAudioSyncOffset(ms: number): string {
+  const rounded = Math.round(ms);
+  if (rounded === 0) return '0.0s';
+  const sign = rounded > 0 ? '+' : '-';
+  return `${sign}${(Math.abs(rounded) / 1000).toFixed(1)}s`;
+}
+
 export interface LipSyncBreakdown {
   translationMs: number;
   playoutMs: number;
   livePlayoutWaitMs: number;
   liveQueueMs: number;
   hwOutMs: number;
+  audioSyncOffsetMs: number;
   totalAudioMs: number;
   liveAudioDelayMs: number;
   liveVisualDelayMs: number;
@@ -32,6 +45,7 @@ export class LiveLipSyncMath {
   private readonly maxSlewMsPerSec = 140;
   private readonly largeDriftMaxSlewMsPerSec = 260;
   private readonly warmupMaxSlewMsPerSec = 420;
+  private readonly manualOffsetMaxSlewMsPerSec = 900;
   private readonly warmupDurationMs = 12_000;
 
   // Paired exact per-phrase end-to-end audio delay: (tap + synthLatency + clampedPrePushWait + hwOut)
@@ -39,6 +53,8 @@ export class LiveLipSyncMath {
   private latencyWindow: number[] = [];
   private smoothedAudioMsEma: number | null = null;
   private priorTranslationLatencyMs = 2450;
+  private audioSyncOffsetMs = 0;
+  private manualOffsetBurstUntilPerf = 0;
   private liveQueueMs = 0;
   private lastPlayoutWaitMs = 80;
   private webAudioHwMs = 0;
@@ -74,6 +90,26 @@ export class LiveLipSyncMath {
     this.lastPlayoutWaitMs = 80;
     this.visualBiasMsEma = 0;
     this.visualDelayMsEma = null;
+  }
+
+  getAudioSyncOffsetMs(): number {
+    return this.audioSyncOffsetMs;
+  }
+
+  /**
+   * Manual source A/V skew compensation in ms (negative = shift audio earlier by delaying video
+   * more, e.g. -1000ms for a Zoom screen share whose audio arrives 1s late; positive = shift audio
+   * later by delaying video less).
+   */
+  setAudioSyncOffsetMs(ms: number): number {
+    const clamped = Number.isFinite(ms)
+      ? Math.max(AUDIO_SYNC_OFFSET_MIN_MS, Math.min(AUDIO_SYNC_OFFSET_MAX_MS, Math.round(ms)))
+      : 0;
+    if (clamped !== this.audioSyncOffsetMs) {
+      this.audioSyncOffsetMs = clamped;
+      this.manualOffsetBurstUntilPerf = performance.now() + 2500;
+    }
+    return this.audioSyncOffsetMs;
   }
 
   recordOutputRoute(info: {
@@ -198,7 +234,7 @@ export class LiveLipSyncMath {
     poppedTargetDelayMs?: number,
     decodeLeadAbsorbed = true
   ): void {
-    if (!Number.isFinite(ms) || ms < 0 || ms > 6000) return;
+    if (!Number.isFinite(ms) || ms < 0 || ms > 8000) return;
     this.visualDelayMsEma =
       this.visualDelayMsEma === null ? ms : this.visualDelayMsEma * 0.75 + ms * 0.25;
     if (typeof poppedTargetDelayMs === 'number' && Number.isFinite(poppedTargetDelayMs)) {
@@ -258,19 +294,23 @@ export class LiveLipSyncMath {
       this.videoDisplayOverheadMs + (decodeLeadAbsorbed ? 0 : decodeMs) + visualBiasMs;
     const targetQueueDelayMs = Math.max(
       0,
-      Math.min(4500, Math.round(totalAudioMs - totalVideoOverheadMs))
+      Math.min(
+        MAX_VIDEO_QUEUE_DELAY_MS,
+        Math.round(totalAudioMs - this.audioSyncOffsetMs - totalVideoOverheadMs)
+      )
     );
     const liveVisualDelayMs =
       this.visualDelayMsEma !== null
         ? Math.round(this.visualDelayMsEma)
         : Math.round((currentQueueDelayMs ?? targetQueueDelayMs) + totalVideoOverheadMs);
-    const avDeltaMs = liveAudioDelayMs - liveVisualDelayMs;
+    const avDeltaMs = liveAudioDelayMs - this.audioSyncOffsetMs - liveVisualDelayMs;
     return {
       translationMs,
       playoutMs,
       livePlayoutWaitMs,
       liveQueueMs,
       hwOutMs,
+      audioSyncOffsetMs: this.audioSyncOffsetMs,
       totalAudioMs,
       liveAudioDelayMs,
       liveVisualDelayMs,
@@ -305,14 +345,17 @@ export class LiveLipSyncMath {
     const err = target - currentDelayMs;
     const absErr = Math.abs(err);
     if (absErr < this.deadbandMs) return currentDelayMs;
-    const inWarmup = performance.now() - this.runStartedAtPerf < this.warmupDurationMs;
-    const slewCap =
-      inWarmup && absErr > 120
+    const nowPerf = performance.now();
+    const inManualBurst = nowPerf < this.manualOffsetBurstUntilPerf;
+    const inWarmup = nowPerf - this.runStartedAtPerf < this.warmupDurationMs;
+    const slewCap = inManualBurst
+      ? this.manualOffsetMaxSlewMsPerSec
+      : inWarmup && absErr > 120
         ? this.warmupMaxSlewMsPerSec
         : absErr > 350
           ? this.largeDriftMaxSlewMsPerSec
           : this.maxSlewMsPerSec;
-    const gain = inWarmup ? 0.85 : 0.65;
+    const gain = inManualBurst ? 1.5 : inWarmup ? 0.85 : 0.65;
     const slew = Math.min(slewCap, Math.max(this.minSlewMsPerSec, absErr * gain));
     const maxStep = Math.max(1, (slew * Math.max(0, dtMs)) / 1000);
     return absErr <= maxStep ? target : currentDelayMs + Math.sign(err) * maxStep;

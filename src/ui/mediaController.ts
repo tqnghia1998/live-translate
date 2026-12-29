@@ -10,6 +10,7 @@ import type { Speaking } from '../share/protocol';
 import type {
   BgmAudioPayload,
   BrowserTabState,
+  NativeContentRectPayload,
   NativeVideoFramePayload,
   OverlayLayoutPayload,
   RawPassthroughAudioPayload,
@@ -25,7 +26,12 @@ import type {
   ZoomPreset,
   ZoomWindowsSnapshot,
 } from '../preload';
-import { LiveLipSyncMath } from './lipSyncMath';
+import {
+  formatAudioSyncOffset,
+  LiveLipSyncMath,
+  MAX_VIDEO_QUEUE_DELAY_MS,
+  type LipSyncBreakdown,
+} from './lipSyncMath';
 import { WebAudioPlaybackEngine } from './audioEngine';
 import { RoomAudioPlayer } from './roomAudio';
 
@@ -110,6 +116,7 @@ export interface UISnapshot {
   roomState: RoomSnapshot | null;
   roomCaption: string;
   preferredBgmVolumePct: number;
+  audioSyncOffsetMs: number;
   toast: ToastMessage | null;
   needsCredentialsPrompt: { target: 'settings' | 'rooms'; seq: number } | null;
 }
@@ -123,13 +130,13 @@ interface QueuedEncodedPacket {
 class EncodedDelayQueue {
   private queue: QueuedEncodedPacket[] = [];
   private delayMs = 1550;
-  private readonly maxBufferMs = 4800;
+  private readonly maxBufferMs = 7000;
 
   getDelayMs(): number {
     return this.delayMs;
   }
   setDelayMs(ms: number): void {
-    this.delayMs = Math.max(0, Math.min(4500, ms));
+    this.delayMs = Math.max(0, Math.min(MAX_VIDEO_QUEUE_DELAY_MS, ms));
   }
   clear(): void {
     this.queue = [];
@@ -353,6 +360,7 @@ export class MediaController {
     floatingBarOnly: false,
     isFullscreen: false,
   };
+  private nativeContentRect: NativeContentRectPayload | null = null;
   private captionsEnabled = true;
   private preferredBgmVolumePct = 100;
   private pickerOpen = false;
@@ -514,6 +522,7 @@ export class MediaController {
       roomState: this.roomState,
       roomCaption: this.roomCaption,
       preferredBgmVolumePct: this.preferredBgmVolumePct,
+      audioSyncOffsetMs: this.lipSyncMath.getAudioSyncOffsetMs(),
       toast: this.toast,
       needsCredentialsPrompt: this.needsCredentialsPrompt,
     };
@@ -559,10 +568,23 @@ export class MediaController {
     if (!this.videoCanvas || !this.videoCtx) return;
     const srcW = frame.displayWidth;
     const srcH = frame.displayHeight;
+    const contentCrop =
+      this.viewMode === 'cinema' &&
+      this.nativeVideoActive &&
+      this.nativeContentRect &&
+      this.nativeContentRect.right - this.nativeContentRect.left >= 0.1 &&
+      this.nativeContentRect.bottom - this.nativeContentRect.top >= 0.1
+        ? {
+            left: this.nativeContentRect.left,
+            top: this.nativeContentRect.top,
+            right: 1 - this.nativeContentRect.right,
+            bottom: 1 - this.nativeContentRect.bottom,
+          }
+        : null;
     const crop =
       this.viewMode === 'sticky'
         ? this.overlayLayout.crop
-        : { left: 0, top: 0, right: 0, bottom: 0 };
+        : (contentCrop ?? { left: 0, top: 0, right: 0, bottom: 0 });
     const sx = Math.max(0, Math.min(srcW - 1, Math.round(crop.left * srcW)));
     const sy = Math.max(0, Math.min(srcH - 1, Math.round(crop.top * srcH)));
     const sw = Math.max(1, Math.min(srcW - sx, Math.round((1 - crop.left - crop.right) * srcW)));
@@ -599,6 +621,10 @@ export class MediaController {
 
   isZoomApp(app: AppInfo | null): boolean {
     return this.state?.platform === 'darwin' && app?.bundleId === ZOOM_BUNDLE_ID;
+  }
+
+  appSupportsSticky(app: AppInfo | null): boolean {
+    return this.browserBundleForApp(app) !== null || this.isZoomApp(app);
   }
 
   appHasSubmenu(app: AppInfo | null): boolean {
@@ -877,6 +903,9 @@ export class MediaController {
       return;
     }
 
+    // Reset any manual source-skew offset when switching to a different app
+    this.lipSyncMath.setAudioSyncOffsetMs(0);
+
     this.videoPreset = this.appSupportsPresets(app)
       ? this.viewMode === 'sticky'
         ? 'player'
@@ -887,7 +916,7 @@ export class MediaController {
     }
     this.syncBrowserBridgeAvailability();
 
-    if (this.viewMode === 'sticky' && !this.browserBundleForApp(app)) {
+    if (this.viewMode === 'sticky' && !this.appSupportsSticky(app)) {
       await this.setViewMode('cinema');
     }
 
@@ -976,10 +1005,6 @@ export class MediaController {
     void this.api
       .rememberCapture({ zoomPreset: preset })
       .catch(() => this.showToast('warn', 'Could not remember the Zoom video source.'));
-
-    if (this.viewMode === 'sticky') {
-      await this.setViewMode('cinema');
-    }
 
     if (switchingApp) {
       await this.selectApp(zoomApp, true);
@@ -1105,6 +1130,28 @@ export class MediaController {
     }
   }
 
+  setAudioSyncOffsetMs(ms: number): void {
+    this.lipSyncMath.setAudioSyncOffsetMs(ms);
+    const b = this.lipSyncMath.getBreakdown(this.delayQueue.getDelayMs());
+    if (this.cinemaOpen) {
+      if (!this.hasRenderedFirstFrame) {
+        this.updateDelayTarget(b.targetQueueDelayMs);
+      } else {
+        this.audioEngine.setBackgroundDelayMs(this.computeBackgroundDelayMs(b));
+      }
+    }
+    this.updateSyncStatusTooltip();
+    this.emitChange();
+  }
+
+  adjustAudioSyncOffsetMs(deltaMs: number): void {
+    this.setAudioSyncOffsetMs(this.lipSyncMath.getAudioSyncOffsetMs() + deltaMs);
+  }
+
+  resetAudioSyncOffset(): void {
+    this.setAudioSyncOffsetMs(0);
+  }
+
   setCaptionsEnabled(enabled: boolean): void {
     this.captionsEnabled = enabled;
     this.emitChange();
@@ -1120,10 +1167,10 @@ export class MediaController {
         this.showToast('info', 'Stick to Video is currently available on macOS.');
         return;
       }
-      if (!this.selectedApp || !this.browserBundleForApp(this.selectedApp)) {
+      if (!this.appSupportsSticky(this.selectedApp)) {
         this.showToast(
           'info',
-          'Select a Chrome or Edge browser tab first to use Stick to Video.',
+          'Select a Chrome, Edge, or Zoom source first to use Stick to Video.',
         );
         return;
       }
@@ -1158,9 +1205,7 @@ export class MediaController {
     if (this.cinemaOpen && (!prevCinema || switchedToPlayerPreset)) {
       const b = this.lipSyncMath.getBreakdown();
       this.updateDelayTarget(b.targetQueueDelayMs);
-      this.audioEngine.setBackgroundDelayMs(
-        Math.max(25, b.liveVisualDelayMs - 25 - this.audioEngine.getBgmHardwareOutputLatencyMs())
-      );
+      this.audioEngine.setBackgroundDelayMs(this.computeBackgroundDelayMs(b));
       if (this.state?.running && !this.state?.paused && this.selectedApp) {
         await this.syncVideoToApp(this.selectedApp, true);
       } else if (!this.state?.paused) {
@@ -1417,24 +1462,12 @@ export class MediaController {
         }
       }),
       this.api.onRawAudio((payload: RawPassthroughAudioPayload) => {
-        if (
-          this.cinemaOpen &&
-          this.state?.running &&
-          !this.state.paused &&
-          this.state.playback.removeVoiceOnly &&
-          !this.state.playback.originalMuted
-        ) {
+        if (this.state?.running && !this.state.paused && this.shouldPlayCinemaOriginalVoice()) {
           this.audioEngine.playRawPcmForPassthrough(payload);
         }
       }),
       this.api.onRawPassWindow((payload: RawPassWindowPayload) => {
-        if (
-          this.cinemaOpen &&
-          this.state?.running &&
-          !this.state.paused &&
-          this.state.playback.removeVoiceOnly &&
-          !this.state.playback.originalMuted
-        ) {
+        if (this.state?.running && !this.state.paused && this.shouldPlayCinemaOriginalVoice()) {
           this.audioEngine.addRawPassWindow(payload);
         }
       }),
@@ -1463,6 +1496,16 @@ export class MediaController {
       this.api.onNativeVideoFrame((frame) => {
         if (this.youtubeRun === null) this.enqueueAnnexBFrame(frame);
       }),
+      ...(typeof this.api.onNativeContentRect === 'function'
+        ? [
+            this.api.onNativeContentRect((rect) => {
+              this.nativeContentRect = rect;
+              if (this.viewMode === 'cinema' && this.lastRenderedFrame) {
+                this.drawFrameToCanvas(this.lastRenderedFrame);
+              }
+            }),
+          ]
+        : []),
       this.api.rooms.onState((snap) => {
         this.roomState = snap;
         this.emitChange();
@@ -1479,10 +1522,10 @@ export class MediaController {
 
     if (snapshot.viewMode && snapshot.viewMode !== this.viewMode) {
       const prevCinema = this.cinemaOpen;
-      if (snapshot.viewMode === 'sticky' && (!this.selectedApp || !this.browserBundleForApp(this.selectedApp))) {
-        // Hotkey pressed on a non-browser app -> revert cleanly to previous mode (cinema or audio)
+      if (snapshot.viewMode === 'sticky' && !this.appSupportsSticky(this.selectedApp)) {
+        // Hotkey pressed on a non-sticky app -> revert cleanly to previous mode (cinema or audio)
         const revertMode: ViewMode = this.viewMode === 'audio' ? 'audio' : 'cinema';
-        this.showToast('info', 'Select a Chrome or Edge browser tab first to use Stick to Video.');
+        this.showToast('info', 'Select a Chrome, Edge, or Zoom source first to use Stick to Video.');
         void this.api.setViewMode?.(revertMode);
       } else {
         this.viewMode = snapshot.viewMode;
@@ -1527,6 +1570,8 @@ export class MediaController {
         window.clearTimeout(id);
       }
       this.translatedCue.pendingTimers.clear();
+    } else if (prevPlayVoice !== false && snapshot.playback.playTranslatedVoice === false) {
+      this.audioEngine.clearCinemaOriginalVoice();
     }
 
     if (
@@ -1554,7 +1599,7 @@ export class MediaController {
         ? snapshot.playback.originalVolume
         : 0;
     if (prevBgm && bgGain === 0) {
-      this.audioEngine.flushOriginalAudio();
+      this.audioEngine.flushBgmOnly();
     }
     this.audioEngine.setBackgroundGain(bgGain);
 
@@ -1599,12 +1644,22 @@ export class MediaController {
     this.emitChange();
   }
 
+  private computeBackgroundDelayMs(b: LipSyncBreakdown): number {
+    // b.liveVisualDelayMs includes `-b.audioSyncOffsetMs` to compensate for source A/V skew;
+    // add `+b.audioSyncOffsetMs` back so BGM & same-language original voice align with TTS & lips.
+    return Math.max(
+      25,
+      b.liveVisualDelayMs +
+        b.audioSyncOffsetMs -
+        25 -
+        this.audioEngine.getBgmHardwareOutputLatencyMs()
+    );
+  }
+
   private primeCinemaAudioDelay(): void {
     const b = this.lipSyncMath.getBreakdown();
     this.updateDelayTarget(b.targetQueueDelayMs);
-    this.audioEngine.setBackgroundDelayMs(
-      Math.max(25, b.liveVisualDelayMs - 25 - this.audioEngine.getBgmHardwareOutputLatencyMs())
-    );
+    this.audioEngine.setBackgroundDelayMs(this.computeBackgroundDelayMs(b));
   }
 
   private clearBacklogSpeedBoost(): void {
@@ -1733,9 +1788,14 @@ export class MediaController {
         typeof sourceCapturedAtMs === 'number'
           ? Math.max(
               0,
-              Math.min(4500, Math.round(sourceCapturedAtMs + b.liveVisualDelayMs - Date.now() - 80))
+              Math.min(
+                MAX_VIDEO_QUEUE_DELAY_MS,
+                Math.round(
+                  sourceCapturedAtMs + b.liveVisualDelayMs + b.audioSyncOffsetMs - Date.now() - 80
+                )
+              )
             )
-          : Math.max(0, Math.min(2500, Math.round(b.liveVisualDelayMs - b.translationMs)));
+          : Math.max(0, Math.min(2500, Math.round(b.liveVisualDelayMs + b.audioSyncOffsetMs - b.translationMs)));
       if (delayMs > 25) {
         const id = window.setTimeout(() => {
           track.pendingTimers.delete(id);
@@ -1854,6 +1914,13 @@ export class MediaController {
     }
   }
 
+  private shouldPlayCinemaOriginalVoice(): boolean {
+    const playback = this.state?.playback;
+    if (!this.cinemaOpen || !playback) return false;
+    const nativeMuted = Boolean(playback.originalMuted || playback.removeVoiceOnly);
+    return nativeMuted && playback.playTranslatedVoice !== false;
+  }
+
   private handleSubtitle(payload: SubtitlePayload): void {
     if (!this.state?.running || this.state.paused) return;
     if (payload.latencyMs !== undefined) {
@@ -1863,10 +1930,7 @@ export class MediaController {
 
     const isSource = payload.kind === 'source';
     const allowCinemaSameLangSub =
-      this.cinemaOpen &&
-      Boolean(this.state.playback.removeVoiceOnly) &&
-      !this.state.playback.originalMuted &&
-      payload.isSameTargetLang === true;
+      this.shouldPlayCinemaOriginalVoice() && payload.isSameTargetLang === true;
     if (
       !isSource &&
       this.state?.playback.playTranslatedVoice !== false &&
@@ -1915,9 +1979,10 @@ export class MediaController {
       this.lipSyncMath.recordTranslationLatency(payload.latencyMs);
       const b = this.lipSyncMath.getBreakdown(this.delayQueue.getDelayMs());
       if (this.cinemaOpen && payload.latencyMs >= 600 && b.liveQueueMs < 120) {
-        const targetVisMs = this.hasRenderedFirstFrame
-          ? b.liveVisualDelayMs
-          : this.delayQueue.getDelayMs() + 30;
+        const targetVisMs =
+          (this.hasRenderedFirstFrame
+            ? b.liveVisualDelayMs
+            : this.delayQueue.getDelayMs() + 30) + b.audioSyncOffsetMs;
         const estPhraseAudMs = 25 + payload.latencyMs + Math.max(80, b.liveQueueMs) + b.hwOutMs;
         const earlyByMs = targetVisMs - estPhraseAudMs;
         if (earlyByMs > 30) {
@@ -2084,13 +2149,11 @@ export class MediaController {
   }
 
   private updateDelayTarget(ms: number): void {
-    const clamped = Math.max(0, Math.min(4500, Math.round(ms)));
+    const clamped = Math.max(0, Math.min(MAX_VIDEO_QUEUE_DELAY_MS, Math.round(ms)));
     this.delayQueue.setDelayMs(clamped);
     if (this.cinemaOpen && !this.hasRenderedFirstFrame) {
       const b = this.lipSyncMath.getBreakdown(clamped);
-      this.audioEngine.setBackgroundDelayMs(
-        Math.max(25, b.liveVisualDelayMs - 25 - this.audioEngine.getBgmHardwareOutputLatencyMs())
-      );
+      this.audioEngine.setBackgroundDelayMs(this.computeBackgroundDelayMs(b));
     }
   }
 
@@ -2139,10 +2202,14 @@ export class MediaController {
           : b.avDeltaMs > 0
             ? `audio ${b.avDeltaMs}ms behind video`
             : `audio ${absDelta}ms ahead of video`;
+      const manualOffsetLine =
+        b.audioSyncOffsetMs !== 0
+          ? `\nAudio timing offset: ${formatAudioSyncOffset(b.audioSyncOffsetMs)}`
+          : '';
       const biasTag = b.visualBiasMs !== 0 ? ` + ${b.visualBiasMs}ms bias` : '';
       const syncTooltip =
         `Lip-sync: ${offsetDesc} (${sign}${b.avDeltaMs}ms)\n` +
-        `Video delay: ${visSec}s · Audio delay: ${audSec}s`;
+        `Video delay: ${visSec}s · Audio delay: ${audSec}s${manualOffsetLine}`;
       const fpsTooltip =
         `Video relay: ${this.currentFps} fps\n` +
         `${Math.round(this.delayQueue.getDelayMs())}ms queue + 30ms display${biasTag}; ${b.decodeMs}ms decode pre-absorbed`;
@@ -2157,9 +2224,7 @@ export class MediaController {
         delayTooltip,
         fpsTooltip,
       };
-      this.audioEngine.setBackgroundDelayMs(
-        Math.max(25, b.liveVisualDelayMs - 25 - this.audioEngine.getBgmHardwareOutputLatencyMs())
-      );
+      this.audioEngine.setBackgroundDelayMs(this.computeBackgroundDelayMs(b));
       this.emitChange();
     } else if (!this.cinemaOpen) {
       this.syncStatus = {
@@ -2188,6 +2253,7 @@ export class MediaController {
     this.youtubeRetry = false;
     this.pendingBrowserTarget = null;
     this.nativeVideoActive = false;
+    this.nativeContentRect = null;
     this.currentVideoSourceId = null;
     this.clearLastRenderedFrame();
     const activeBundle = this.browserBundleForApp(this.selectedApp);
@@ -2539,6 +2605,7 @@ export class MediaController {
         pid: app.pid,
         windowId: windowId ?? app.windowIds?.[0],
         requireWindow,
+        detectContentRect: this.isZoomApp(app),
       });
       if (runId !== this.captureRunId) return;
       if (!this.state?.running || this.state.paused) {

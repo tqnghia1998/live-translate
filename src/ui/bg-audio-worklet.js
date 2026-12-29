@@ -119,13 +119,15 @@ class BgAudioProcessor extends AudioWorkletBase {
         this.gated = Boolean(msg.gated);
       } else if (msg.type === 'flush') {
         this.flushAll();
+      } else if (msg.type === 'flushBgm') {
+        this.flushBgm();
       } else if (msg.type === 'flushRaw') {
         this.flushRaw();
       }
     };
   }
 
-  flushAll() {
+  flushBgm() {
     this.totalWritten = 0;
     this.totalRead = 0;
     this.primedAtWritten = 0;
@@ -140,6 +142,10 @@ class BgAudioProcessor extends AudioWorkletBase {
     this.xfadeRemaining = 0;
     this.fadeInRemaining = 0;
     this.startupDelaySamples = 0;
+  }
+
+  flushAll() {
+    this.flushBgm();
     this.flushRaw();
   }
 

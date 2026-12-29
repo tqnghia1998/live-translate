@@ -75,8 +75,14 @@ body.platform-win32 .app-topbar-right {
   padding-right: 132px;
 }
 
-@media (max-width: 860px) {
+@media (max-width: 940px) {
   .app-topbar-fps {
+    display: none !important;
+  }
+}
+
+@media (max-width: 780px) {
+  .app-topbar-delay {
     display: none !important;
   }
 }

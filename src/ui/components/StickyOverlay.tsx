@@ -6,13 +6,22 @@ import {
   Check,
   Clock,
   Maximize2,
+  Minus,
   Pause,
   Play,
+  Plus,
   RefreshCw,
+  RotateCcw,
   SlidersHorizontal,
   Square,
 } from 'lucide-react';
 import { SUPPORTED_LANGUAGES, type SupportedLanguage } from '../../config/constants';
+import {
+  AUDIO_SYNC_OFFSET_MAX_MS,
+  AUDIO_SYNC_OFFSET_MIN_MS,
+  AUDIO_SYNC_OFFSET_STEP_MS,
+  formatAudioSyncOffset,
+} from '../lipSyncMath';
 import type { MediaController, UISnapshot } from '../mediaController';
 
 interface StickyOverlayProps {
@@ -59,6 +68,15 @@ const OVERLAY_STYLES = `
       border-bottom-right-radius 0.14s ease;
   }
   .sticky-overlay-fullscreen {
+    border-radius: 0;
+  }
+  .sticky-overlay-window {
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
+    border-bottom-left-radius: 10px;
+    border-bottom-right-radius: 10px;
+  }
+  .sticky-overlay-cropped {
     border-radius: 0;
   }
   .sticky-overlay-bar-only {
@@ -162,6 +180,44 @@ const OVERLAY_STYLES = `
   .sticky-chip-lag {
     background: rgba(239, 68, 68, 0.24);
     color: rgba(252, 165, 165, 0.98);
+  }
+  .sticky-sync-adjuster {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.08);
+  }
+  .sticky-sync-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    border: 0;
+    height: 22px;
+    min-width: 22px;
+    padding: 0 6px;
+    border-radius: 6px;
+    background: transparent;
+    color: rgba(241, 245, 249, 0.9);
+    font: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+    transition: background-color 0.12s ease, opacity 0.12s ease;
+  }
+  .sticky-sync-btn-active {
+    background: rgba(18, 165, 148, 0.28);
+    color: rgba(94, 234, 212, 0.98);
+  }
+  .sticky-sync-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.16);
+  }
+  .sticky-sync-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
   }
   .sticky-lang-group {
     display: inline-flex;
@@ -352,8 +408,13 @@ const OVERLAY_STYLES = `
     background: rgba(146, 64, 14, 0.92);
     border-color: rgba(251, 191, 36, 0.45);
   }
-  @container (min-width: 521px) and (max-width: 610px) {
+  @container (min-width: 521px) and (max-width: 720px) {
     .sticky-chip-fps {
+      display: none;
+    }
+  }
+  @container (min-width: 521px) and (max-width: 620px) {
+    .sticky-chip-delay {
       display: none;
     }
   }
@@ -450,6 +511,11 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
     const classes = ['sticky-overlay-root'];
     if (barOnly) classes.push('sticky-overlay-bar-only');
     if (snapshot.overlayLayout.isFullscreen && !barOnly) classes.push('sticky-overlay-fullscreen');
+    if (snapshot.overlayLayout.windowAttached && !snapshot.overlayLayout.isFullscreen && !barOnly) {
+      classes.push(
+        snapshot.overlayLayout.contentCropped ? 'sticky-overlay-cropped' : 'sticky-overlay-window'
+      );
+    }
     if (snapshot.overlayLayout.hoverPeeking && !paused && !barOnly) {
       classes.push('sticky-overlay-peeking');
     }
@@ -458,6 +524,8 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
     mountNode,
     barOnly,
     snapshot.overlayLayout.isFullscreen,
+    snapshot.overlayLayout.windowAttached,
+    snapshot.overlayLayout.contentCropped,
     snapshot.overlayLayout.hoverPeeking,
     paused,
   ]);
@@ -474,6 +542,7 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
     translatedCaptionFaded,
     syncStatus,
     overlayLayout,
+    audioSyncOffsetMs,
     startStopPending,
     pausePending,
   } = snapshot;
@@ -515,7 +584,7 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
           ) : barOnly ? (
             <span
               className="sticky-chip sticky-chip-synced"
-              title={`Translating ${appLabel} audio — open or scroll to a video to snap the overlay back`}
+              title={`Translating ${appLabel} audio — return to the active video or shared screen to snap the overlay back`}
             >
               <Activity size={11} strokeWidth={2} aria-hidden="true" />
               <span>Translating {appLabel}</span>
@@ -523,19 +592,59 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
           ) : (
             <>
               {syncStatus.visible && syncStatus.syncLabel && (
-                <span className={syncChipClass} title={syncStatus.syncTooltip}>
-                  {syncStatus.severity === 'synced' ? (
-                    <Check size={12} strokeWidth={2.3} aria-hidden="true" />
-                  ) : syncStatus.severity === 'warn' ? (
-                    <RefreshCw size={11} strokeWidth={2} aria-hidden="true" />
-                  ) : (
-                    <AlertTriangle size={12} strokeWidth={2} aria-hidden="true" />
-                  )}
-                  <span>{syncStatus.syncLabel}</span>
-                </span>
+                <>
+                  <span className={syncChipClass} title={syncStatus.syncTooltip}>
+                    {syncStatus.severity === 'synced' ? (
+                      <Check size={12} strokeWidth={2.3} aria-hidden="true" />
+                    ) : syncStatus.severity === 'warn' ? (
+                      <RefreshCw size={11} strokeWidth={2} aria-hidden="true" />
+                    ) : (
+                      <AlertTriangle size={12} strokeWidth={2} aria-hidden="true" />
+                    )}
+                    <span>{syncStatus.syncLabel}</span>
+                  </span>
+                  <div className="sticky-sync-adjuster" role="group" aria-label="Audio timing offset">
+                    <button
+                      type="button"
+                      className="sticky-sync-btn"
+                      title="Click if Audio comes late"
+                      aria-label="Click if Audio comes late"
+                      disabled={audioSyncOffsetMs <= AUDIO_SYNC_OFFSET_MIN_MS}
+                      onClick={() => controller.adjustAudioSyncOffsetMs(-AUDIO_SYNC_OFFSET_STEP_MS)}
+                    >
+                      <Minus size={11} strokeWidth={2.2} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      className={`sticky-sync-btn${audioSyncOffsetMs !== 0 ? ' sticky-sync-btn-active' : ''}`}
+                      title={
+                        audioSyncOffsetMs === 0
+                          ? 'Audio timing offset: 0.0s'
+                          : `Reset audio timing offset (${formatAudioSyncOffset(audioSyncOffsetMs)} to 0.0s)`
+                      }
+                      disabled={audioSyncOffsetMs === 0}
+                      onClick={() => controller.resetAudioSyncOffset()}
+                    >
+                      {audioSyncOffsetMs !== 0 && (
+                        <RotateCcw size={10} strokeWidth={2.1} aria-hidden="true" />
+                      )}
+                      <span>{formatAudioSyncOffset(audioSyncOffsetMs)}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="sticky-sync-btn"
+                      title="Click if Audio comes early"
+                      aria-label="Click if Audio comes early"
+                      disabled={audioSyncOffsetMs >= AUDIO_SYNC_OFFSET_MAX_MS}
+                      onClick={() => controller.adjustAudioSyncOffsetMs(AUDIO_SYNC_OFFSET_STEP_MS)}
+                    >
+                      <Plus size={11} strokeWidth={2.2} aria-hidden="true" />
+                    </button>
+                  </div>
+                </>
               )}
               {syncStatus.visible && syncStatus.delayLabel && (
-                <span className="sticky-chip" title={syncStatus.delayTooltip}>
+                <span className="sticky-chip sticky-chip-delay" title={syncStatus.delayTooltip}>
                   <Clock size={11} strokeWidth={1.9} aria-hidden="true" style={{ opacity: 0.75 }} />
                   <span>{syncStatus.delayLabel}</span>
                 </span>

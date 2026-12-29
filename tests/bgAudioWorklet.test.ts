@@ -247,4 +247,26 @@ describe('BgAudioProcessor (Vis-Synced AI BGM Playback)', () => {
     }
     expect(proc.rawPlayedThrough).toBe(0);
   });
+
+  it('flushBgm clears Ring A BGM without interrupting active Ring B same-language voice', () => {
+    const proc = new BgAudioProcessor({ processorOptions: { sampleRate: SR } });
+    proc.port.onmessage?.({ data: { type: 'config', delayMs: 100, gain: 0.8 } });
+    proc.pushStereo(new Float32Array(24000).fill(0.4), new Float32Array(24000).fill(0.4), 0);
+    proc.addPassWindow(1000, 1400);
+    proc.pushRawStereo(new Float32Array(12000).fill(0.6), new Float32Array(12000).fill(0.6), 1250, 0);
+
+    const outL = new Float32Array(128);
+    const outR = new Float32Array(128);
+    for (let i = 0; i < 20; i++) proc.process([], [[outL, outR]]);
+    expect(proc.primed).toBe(true);
+    expect(proc.rawPrimed).toBe(true);
+
+    proc.port.onmessage?.({ data: { type: 'flushBgm' } });
+    expect(proc.primed).toBe(false);
+    expect(proc.totalWritten).toBe(0);
+    expect(proc.rawPrimed).toBe(true);
+
+    proc.process([], [[outL, outR]]);
+    expect(rms(outL)).toBeGreaterThan(0.5);
+  });
 });

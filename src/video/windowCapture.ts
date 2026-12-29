@@ -19,6 +19,13 @@ export interface NativeVideoFrame {
   capturedAtMs: number;
 }
 
+export interface NativeContentRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
 export interface AppWindowInfo {
   windowId: number;
   title: string;
@@ -95,7 +102,14 @@ export class NativeWindowCapture extends EventEmitter {
 
   async startCapture(
     pid: number,
-    options?: { windowId?: number; fps?: number; maxWidth?: number; maxHeight?: number; requireWindow?: boolean }
+    options?: {
+      windowId?: number;
+      fps?: number;
+      maxWidth?: number;
+      maxHeight?: number;
+      requireWindow?: boolean;
+      detectContentRect?: boolean;
+    }
   ): Promise<NativeVideoMeta> {
     if (options?.requireWindow && (!Number.isSafeInteger(options.windowId) || (options.windowId ?? 0) <= 0)) {
       throw new Error('Strict window capture requires an explicit window ID.');
@@ -129,6 +143,9 @@ export class NativeWindowCapture extends EventEmitter {
     }
     if (options?.requireWindow) {
       args.push('--require-window');
+    }
+    if (options?.detectContentRect) {
+      args.push('--detect-content-rect');
     }
 
     return new Promise<NativeVideoMeta>((resolve, reject) => {
@@ -186,6 +203,26 @@ export class NativeWindowCapture extends EventEmitter {
                 ready = true;
                 clearTimeout(startupTimer);
                 resolve(meta);
+              }
+            } else if (evt.type === 'content_rect') {
+              const left = Number(evt.left);
+              const top = Number(evt.top);
+              const right = Number(evt.right);
+              const bottom = Number(evt.bottom);
+              if (
+                Number.isFinite(left) &&
+                Number.isFinite(top) &&
+                Number.isFinite(right) &&
+                Number.isFinite(bottom) &&
+                left >= 0 &&
+                top >= 0 &&
+                right <= 1 &&
+                bottom <= 1 &&
+                right - left >= 0.1 &&
+                bottom - top >= 0.1
+              ) {
+                const rect: NativeContentRect = { left, top, right, bottom };
+                this.emit('contentRect', rect);
               }
             } else if (evt.type === 'error') {
               const err = new Error(String(evt.message || 'ScreenCaptureKit error'));

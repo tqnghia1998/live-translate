@@ -16,15 +16,24 @@ import {
   Check,
   Clock,
   Languages,
+  Minus,
   Pause,
   PictureInPicture2,
   Play,
+  Plus,
   RefreshCw,
+  RotateCcw,
   SlidersHorizontal,
   Square,
   Users,
 } from 'lucide-react';
 import { SUPPORTED_LANGUAGES, type SupportedLanguage } from '../../config/constants';
+import {
+  AUDIO_SYNC_OFFSET_MAX_MS,
+  AUDIO_SYNC_OFFSET_MIN_MS,
+  AUDIO_SYNC_OFFSET_STEP_MS,
+  formatAudioSyncOffset,
+} from '../lipSyncMath';
 import type { MediaController, UISnapshot } from '../mediaController';
 import { LANG_DISPLAY_NAMES } from '../mediaController';
 import { SourcePicker } from './SourcePicker';
@@ -50,7 +59,15 @@ export const TopBar: React.FC<TopBarProps> = ({
 }) => {
   const [langBusy, setLangBusy] = useState(false);
 
-  const { state, startStopPending, pausePending, syncStatus, roomState, viewMode } = snapshot;
+  const {
+    state,
+    startStopPending,
+    pausePending,
+    syncStatus,
+    roomState,
+    viewMode,
+    audioSyncOffsetMs,
+  } = snapshot;
   const running = Boolean(state?.running);
   const paused = Boolean(state?.paused);
   const inRoom = Boolean(roomState?.language);
@@ -116,30 +133,103 @@ export const TopBar: React.FC<TopBarProps> = ({
           <>
             <Flex align="center" gap="1" className="no-drag" style={{ flexShrink: 0 }}>
               {syncStatus.syncLabel && (
-                <Tooltip
-                  content={
-                    <Box style={{ whiteSpace: 'pre-line', fontSize: 11, lineHeight: 1.45 }}>
-                      {syncStatus.syncTooltip}
-                    </Box>
-                  }
-                >
-                  <Badge
-                    size="2"
-                    variant="soft"
-                    color={badgeColor}
-                    className="tabular-nums"
-                    style={{ height: 32, padding: '0 10px', cursor: 'default' }}
+                <>
+                  <Tooltip
+                    content={
+                      <Box style={{ whiteSpace: 'pre-line', fontSize: 11, lineHeight: 1.45 }}>
+                        {syncStatus.syncTooltip}
+                      </Box>
+                    }
                   >
-                    {syncStatus.severity === 'synced' ? (
-                      <Check size={13} strokeWidth={2.1} aria-hidden="true" />
-                    ) : syncStatus.severity === 'warn' ? (
-                      <RefreshCw size={12} strokeWidth={1.9} aria-hidden="true" />
-                    ) : (
-                      <AlertTriangle size={13} strokeWidth={1.9} aria-hidden="true" />
-                    )}
-                    <span>{syncStatus.syncLabel}</span>
-                  </Badge>
-                </Tooltip>
+                    <Badge
+                      size="2"
+                      variant="soft"
+                      color={badgeColor}
+                      className="tabular-nums"
+                      style={{ height: 32, padding: '0 10px', cursor: 'default' }}
+                    >
+                      {syncStatus.severity === 'synced' ? (
+                        <Check size={13} strokeWidth={2.1} aria-hidden="true" />
+                      ) : syncStatus.severity === 'warn' ? (
+                        <RefreshCw size={12} strokeWidth={1.9} aria-hidden="true" />
+                      ) : (
+                        <AlertTriangle size={13} strokeWidth={1.9} aria-hidden="true" />
+                      )}
+                      <span>{syncStatus.syncLabel}</span>
+                    </Badge>
+                  </Tooltip>
+
+                  <Flex
+                    align="center"
+                    role="group"
+                    aria-label="Audio timing offset"
+                    style={{
+                      height: 32,
+                      padding: '0 2px',
+                      gap: 2,
+                      borderRadius: 'var(--radius-3)',
+                      background: 'var(--gray-a3)',
+                    }}
+                  >
+                    <Tooltip content="Click if Audio comes late">
+                      <IconButton
+                        type="button"
+                        size="1"
+                        variant="ghost"
+                        color="gray"
+                        aria-label="Click if Audio comes late"
+                        disabled={audioSyncOffsetMs <= AUDIO_SYNC_OFFSET_MIN_MS}
+                        onClick={() => controller.adjustAudioSyncOffsetMs(-AUDIO_SYNC_OFFSET_STEP_MS)}
+                        style={{ margin: 0, width: 26, height: 26, cursor: 'pointer' }}
+                      >
+                        <Minus size={13} strokeWidth={2} aria-hidden="true" />
+                      </IconButton>
+                    </Tooltip>
+                    <Tooltip
+                      content={
+                        audioSyncOffsetMs === 0
+                          ? 'Audio timing offset (0.0s) — adjust if source audio is out of sync with video'
+                          : `Reset audio timing offset (${formatAudioSyncOffset(audioSyncOffsetMs)} → 0.0s)`
+                      }
+                    >
+                      <Button
+                        type="button"
+                        size="1"
+                        variant={audioSyncOffsetMs !== 0 ? 'soft' : 'ghost'}
+                        color={audioSyncOffsetMs !== 0 ? 'teal' : 'gray'}
+                        className="tabular-nums"
+                        disabled={audioSyncOffsetMs === 0}
+                        onClick={() => controller.resetAudioSyncOffset()}
+                        style={{
+                          margin: 0,
+                          height: 26,
+                          padding: '0 7px',
+                          gap: 4,
+                          cursor: audioSyncOffsetMs !== 0 ? 'pointer' : 'default',
+                        }}
+                      >
+                        {audioSyncOffsetMs !== 0 && (
+                          <RotateCcw size={11} strokeWidth={2} aria-hidden="true" />
+                        )}
+                        <span>{formatAudioSyncOffset(audioSyncOffsetMs)}</span>
+                      </Button>
+                    </Tooltip>
+                    <Tooltip content="Click if Audio comes early">
+                      <IconButton
+                        type="button"
+                        size="1"
+                        variant="ghost"
+                        color="gray"
+                        aria-label="Click if Audio comes early"
+                        disabled={audioSyncOffsetMs >= AUDIO_SYNC_OFFSET_MAX_MS}
+                        onClick={() => controller.adjustAudioSyncOffsetMs(AUDIO_SYNC_OFFSET_STEP_MS)}
+                        style={{ margin: 0, width: 26, height: 26, cursor: 'pointer' }}
+                      >
+                        <Plus size={13} strokeWidth={2} aria-hidden="true" />
+                      </IconButton>
+                    </Tooltip>
+                  </Flex>
+                </>
               )}
 
               {syncStatus.delayLabel && (
@@ -154,7 +244,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                     size="2"
                     variant="soft"
                     color="gray"
-                    className="tabular-nums"
+                    className="tabular-nums app-topbar-delay"
                     style={{ height: 32, padding: '0 10px', cursor: 'default' }}
                   >
                     <Clock size={13} strokeWidth={1.75} aria-hidden="true" style={{ opacity: 0.7 }} />

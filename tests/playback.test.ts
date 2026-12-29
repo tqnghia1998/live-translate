@@ -1,10 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { PlaybackController } from '../src/audio/playback';
+import { PlaybackController, readBgmVolume, readSoundMode } from '../src/audio/playback';
 
 describe('PlaybackController (AI BGM Vocal Removal + Mute Original)', () => {
-  it('defaults to BGM and toggles cleanly between BGM and Mute', () => {
+  it('defaults to Original Muted and toggles cleanly between Mute and BGM', () => {
     const ctrl = new PlaybackController();
 
+    expect(ctrl.getSettings().originalMuted).toBe(true);
+    expect(ctrl.getSettings().removeVoiceOnly).toBe(false);
+    expect(ctrl.shouldNativeTapMute()).toBe(true);
+    expect(ctrl.getBgmGain()).toBe(0);
+
+    // Enabling BGM keeps native tap muted and activates BGM gain
+    ctrl.setSoundMode('bgm');
     expect(ctrl.getSettings().removeVoiceOnly).toBe(true);
     expect(ctrl.getSettings().originalMuted).toBe(false);
     expect(ctrl.shouldNativeTapMute()).toBe(true);
@@ -32,11 +39,57 @@ describe('PlaybackController (AI BGM Vocal Removal + Mute Original)', () => {
     expect(ctrl.getBgmGain()).toBeCloseTo(1.0, 5);
   });
 
-  it('allows Cinema original voice only in BGM mode', () => {
+  it('allows Cinema original voice in both Original Muted and BGM modes when spoken playback is on', () => {
     const ctrl = new PlaybackController();
+    // Default Original Muted: active in Cinema/Sticky, off in audio-only
     expect(ctrl.shouldPlayCinemaOriginalVoice(false)).toBe(false);
     expect(ctrl.shouldPlayCinemaOriginalVoice(true)).toBe(true);
-    ctrl.setSoundMode('mute');
+
+    // Keep BGM: still active in Cinema/Sticky, off in audio-only
+    ctrl.setSoundMode('bgm');
+    expect(ctrl.shouldPlayCinemaOriginalVoice(false)).toBe(false);
+    expect(ctrl.shouldPlayCinemaOriginalVoice(true)).toBe(true);
+
+    // Turning off spoken playback (captions-only) disables raw voice passthrough
+    ctrl.setPlayTranslatedVoice(false);
     expect(ctrl.shouldPlayCinemaOriginalVoice(true)).toBe(false);
+    ctrl.setPlayTranslatedVoice(true);
+
+    // Raw unmuted native speaker output disables delayed passthrough to avoid echo
+    ctrl.setRemoveVoiceOnly(false);
+    ctrl.setOriginalMuted(false);
+    expect(ctrl.shouldPlayCinemaOriginalVoice(true)).toBe(false);
+
+    // Back to Mute restores Cinema original voice passthrough
+    ctrl.setSoundMode('mute');
+    expect(ctrl.shouldPlayCinemaOriginalVoice(true)).toBe(true);
+  });
+
+  it('reads and restores persisted soundMode and bgmVolume safely across restarts', () => {
+    expect(readSoundMode(undefined)).toBe('mute');
+    expect(readSoundMode('invalid')).toBe('mute');
+    expect(readSoundMode('mute')).toBe('mute');
+    expect(readSoundMode('bgm')).toBe('bgm');
+
+    expect(readBgmVolume(undefined)).toBe(1.0);
+    expect(readBgmVolume(NaN)).toBe(1.0);
+    expect(readBgmVolume(0.01)).toBeCloseTo(0.1, 5);
+    expect(readBgmVolume(1.5)).toBeCloseTo(1.0, 5);
+    expect(readBgmVolume(0.65)).toBeCloseTo(0.65, 5);
+
+    const ctrl = new PlaybackController();
+    ctrl.restoreSoundPreference('bgm', 0.65);
+    expect(ctrl.getSoundMode()).toBe('bgm');
+    expect(ctrl.getPreferredBgmVolume()).toBeCloseTo(0.65, 5);
+    expect(ctrl.getBgmGain()).toBeCloseTo(0.65, 5);
+
+    // Restoring Mute preserves preferred BGM volume for the next time BGM is toggled on
+    ctrl.restoreSoundPreference('mute', 0.65);
+    expect(ctrl.getSoundMode()).toBe('mute');
+    expect(ctrl.getBgmGain()).toBe(0);
+    expect(ctrl.getPreferredBgmVolume()).toBeCloseTo(0.65, 5);
+
+    ctrl.setSoundMode('bgm');
+    expect(ctrl.getBgmGain()).toBeCloseTo(0.65, 5);
   });
 });
