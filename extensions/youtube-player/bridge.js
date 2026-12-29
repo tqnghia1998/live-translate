@@ -4,8 +4,7 @@ const pingEndpoint = 'http://127.0.0.1:38947/youtube/ping';
 const webPage = /^https?:\/\//;
 const syncAlarm = 'live-translator-sync';
 const STATE_KEY = 'liveTranslatorBridgeState';
-const BACKOFF_MS = [15_000, 60_000];
-const MAX_BG_FAILURES = BACKOFF_MS.length + 1;
+const BACKOFF_MS = [5_000, 15_000, 30_000];
 const PING_TIMEOUT_MS = 2000;
 const HANDSHAKE_TIMEOUT_MS = 5000;
 
@@ -26,7 +25,7 @@ let heartbeat = null;
 let connectPromise = null;
 let lastConnectAttemptAt = 0;
 let consecutiveFailures = 0;
-let bgPaused = false;
+let reconnectTimer = null;
 let stateLoaded = false;
 let activePort = null;
 let activeTabId = null;
@@ -59,7 +58,6 @@ async function loadBackoffState() {
       if (Number.isInteger(s.consecutiveFailures) && s.consecutiveFailures >= 0) {
         consecutiveFailures = s.consecutiveFailures;
       }
-      if (typeof s.bgPaused === 'boolean') bgPaused = s.bgPaused;
       if (typeof s.lastConnectAttemptAt === 'number' && Number.isFinite(s.lastConnectAttemptAt)) {
         lastConnectAttemptAt = s.lastConnectAttemptAt;
       }
@@ -70,7 +68,7 @@ async function loadBackoffState() {
 function saveBackoffState() {
   try {
     void chrome.storage?.session?.set?.({
-      [STATE_KEY]: { consecutiveFailures, bgPaused, lastConnectAttemptAt },
+      [STATE_KEY]: { consecutiveFailures, lastConnectAttemptAt },
     })?.catch?.(() => {});
   } catch {}
 }
@@ -206,20 +204,20 @@ async function ensureSocket(force = false) {
     return true;
   }
   await loadBackoffState();
+  ensureSyncAlarm();
   if (force) {
-    bgPaused = false;
     consecutiveFailures = 0;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
     saveBackoffState();
-    ensureSyncAlarm();
-  }
-  if (!force && bgPaused) {
-    return false;
   }
   if (connectPromise) return connectPromise;
   const now = Date.now();
   const minDelay = consecutiveFailures > 0
     ? BACKOFF_MS[Math.min(consecutiveFailures - 1, BACKOFF_MS.length - 1)]
-    : 5000;
+    : BACKOFF_MS[0];
   if (!force && now - lastConnectAttemptAt < minDelay) {
     return false;
   }
@@ -240,13 +238,8 @@ async function ensureSocket(force = false) {
       connectPromise = null;
       if (ok) {
         consecutiveFailures = 0;
-        bgPaused = false;
       } else if (!reachedReady) {
-        consecutiveFailures++;
-        if (consecutiveFailures >= MAX_BG_FAILURES) {
-          bgPaused = true;
-          clearSyncAlarm();
-        }
+        consecutiveFailures = Math.min(consecutiveFailures + 1, BACKOFF_MS.length);
       }
       saveBackoffState();
       resolve(ok);
@@ -281,6 +274,7 @@ async function ensureSocket(force = false) {
         };
 
         ws.onclose = () => {
+          const wasReady = reachedReady;
           if (socket === ws) {
             clearInterval(heartbeat);
             heartbeat = null;
@@ -290,6 +284,17 @@ async function ensureSocket(force = false) {
             disconnectActivePort();
           }
           finish(false);
+          if (wasReady) {
+            consecutiveFailures = 0;
+            saveBackoffState();
+            ensureSyncAlarm();
+            if (!reconnectTimer) {
+              reconnectTimer = setTimeout(() => {
+                reconnectTimer = null;
+                void ensureSocket();
+              }, 3_000);
+            }
+          }
         };
 
         ws.onmessage = async ({ data }) => {
@@ -516,13 +521,7 @@ chrome.runtime.onConnect.addListener((port) => {
 
 function ensureSyncAlarm() {
   try {
-    chrome.alarms?.create?.(syncAlarm, { periodInMinutes: 1 });
-  } catch {}
-}
-
-function clearSyncAlarm() {
-  try {
-    void chrome.alarms?.clear?.(syncAlarm)?.catch?.(() => {});
+    chrome.alarms?.create?.(syncAlarm, { periodInMinutes: 0.5 });
   } catch {}
 }
 
@@ -553,6 +552,8 @@ chrome.tabs?.onActivated?.addListener?.(() => {
   if (phase === 'ready') {
     schedulePushTabs();
     if (activeTabId) void pushGeometry();
+  } else {
+    void ensureSocket();
   }
 });
 
@@ -567,7 +568,11 @@ chrome.windows?.onBoundsChanged?.addListener?.(() => {
 });
 
 chrome.windows?.onFocusChanged?.addListener?.(() => {
-  if (phase === 'ready' && activeTabId) void pushGeometry();
+  if (phase === 'ready') {
+    if (activeTabId) void pushGeometry();
+  } else {
+    void ensureSocket();
+  }
 });
 
 chrome.tabs?.onUpdated?.addListener?.((_tabId, changeInfo) => {
@@ -580,8 +585,6 @@ chrome.tabs?.onUpdated?.addListener?.((_tabId, changeInfo) => {
 
 void (async () => {
   await loadBackoffState();
-  if (!bgPaused) {
-    ensureSyncAlarm();
-    await ensureSocket();
-  }
+  ensureSyncAlarm();
+  await ensureSocket();
 })();

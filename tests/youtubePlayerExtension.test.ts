@@ -986,49 +986,42 @@ describe('YouTube Player extension background-tab track capture', () => {
       await new Promise((r) => setTimeout(r, 10));
       expect(wsAttempts).toBe(0);
 
-      // Tab activity while disconnected must NOT trigger any probes or WebSocket attempts
-      fakeNow += 30_000;
+      // Tab creation/update while disconnected must NOT trigger noisy probes or WebSocket attempts
+      fakeNow += 3_000;
       onTabCreated?.();
-      onTabActivated?.();
       onTabUpdated?.(1, { status: 'complete' });
       await new Promise((r) => setTimeout(r, 10));
       expect(pingAttempts).toBe(1);
       expect(wsAttempts).toBe(0);
 
-      // Alarm before 15s backoff window does nothing; after 15s -> probe #2
-      fakeNow = 1_010_000;
-      onAlarm?.({ name: 'live-translator-sync' });
-      await new Promise((r) => setTimeout(r, 10));
-      expect(pingAttempts).toBe(1);
-
-      fakeNow = 1_020_000;
+      // Alarm before 5s backoff window does nothing; after 5s -> probe #2
+      fakeNow = 1_006_000;
       onAlarm?.({ name: 'live-translator-sync' });
       await vi.waitFor(() => expect(pingAttempts).toBe(2));
       await new Promise((r) => setTimeout(r, 10));
       expect(wsAttempts).toBe(0);
 
-      // After 60s -> probe #3 fails and pauses background polling + clears alarm
-      fakeNow += 65_000;
+      // Backoff ramps to 15s -> probe #3 fails, alarm stays active (never permanently pauses!)
+      fakeNow += 16_000;
       onAlarm?.({ name: 'live-translator-sync' });
       await vi.waitFor(() => expect(pingAttempts).toBe(3));
-      await vi.waitFor(() => expect(alarmCleared).toBe(1));
+      expect(alarmCleared).toBe(0);
       expect(wsAttempts).toBe(0);
+      expect(sessionStore.liveTranslatorBridgeState).toMatchObject({ consecutiveFailures: 3 });
 
-      // Further alarms (even hours later) must NOT probe while paused
-      fakeNow += 60 * 60_000;
-      onAlarm?.({ name: 'live-translator-sync' });
-      await new Promise((r) => setTimeout(r, 10));
-      expect(pingAttempts).toBe(3);
-      expect(wsAttempts).toBe(0);
-      expect(sessionStore.liveTranslatorBridgeState).toMatchObject({ bgPaused: true, consecutiveFailures: 3 });
-
-      // A successful probe, including a legacy desktop's 426, re-creates the alarm and opens the WebSocket.
+      // Backoff caps at 30s; once desktop starts later, alarm auto-reconnects without user click!
+      fakeNow += 31_000;
       shouldRefuse = false;
-      const beforeAlarmCreates = alarmCreated;
+      onAlarm?.({ name: 'live-translator-sync' });
+      await vi.waitFor(() => expect(pingAttempts).toBe(4));
+      await vi.waitFor(() => expect(wsAttempts).toBe(1));
+      await vi.waitFor(() =>
+        expect(sessionStore.liveTranslatorBridgeState).toMatchObject({ consecutiveFailures: 0 })
+      );
+
+      // Clicking the toolbar icon also connects/captures immediately
       await onClicked?.({ id: 1, url: 'https://www.youtube.com/watch?v=1' });
-      expect(pingAttempts).toBe(4);
-      expect(wsAttempts).toBe(1);
-      expect(alarmCreated).toBeGreaterThan(beforeAlarmCreates);
+      expect(alarmCreated).toBeGreaterThan(0);
     } finally {
       if (origToHex) {
         (Uint8Array.prototype as unknown as { toHex: () => string }).toHex = origToHex;

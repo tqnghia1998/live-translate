@@ -259,12 +259,27 @@ fn copy_dir_without_local_json(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn read_valid_hex_key(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let key_hex = parsed.get("key").and_then(|v| v.as_str())?;
+    if hex64_re().is_match(key_hex) {
+        Some(key_hex.to_string())
+    } else {
+        None
+    }
+}
+
 /// Resolves or provisions the browser extension mutual-auth key (`local.json`, mode 0600).
-/// In dev mode uses workspace `extensions/youtube-player/local.json`; in packaged builds
-/// syncs the bundled extension into `<userData>/extensions/youtube-player/` and creates
-/// a unique per-machine key.
+/// Uses `<userData>/extensions/youtube-player/local.json` as the single canonical per-machine
+/// key shared across dev worktrees and packaged builds so switching branches or between dev
+/// and packaged `.app` never breaks the installed browser extension handshake.
 pub fn read_browser_bridge_key(is_dev: bool) -> Result<Vec<u8>, String> {
-    let key_path = if is_dev {
+    let user_ext_dir = user_data_dir().join("extensions").join("youtube-player");
+    let _ = fs::create_dir_all(&user_ext_dir);
+    let canonical_key_file = user_ext_dir.join("local.json");
+
+    let dev_key_file = if is_dev {
         let mut dev_candidates: Vec<PathBuf> = Vec::new();
         if let Ok(cwd) = std::env::current_dir() {
             dev_candidates.push(cwd.join("extensions/youtube-player/local.json"));
@@ -274,21 +289,11 @@ pub fn read_browser_bridge_key(is_dev: bool) -> Result<Vec<u8>, String> {
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../extensions/youtube-player/local.json"),
         );
-        if let Some(found) = dev_candidates.iter().find(|p| p.is_file()) {
-            found.clone()
-        } else {
-            // Auto-create in dev if missing
-            let target = dev_candidates[0].clone();
-            let mut key_bytes = [0u8; 32];
-            rand::thread_rng().fill_bytes(&mut key_bytes);
-            let payload = serde_json::json!({ "key": hex::encode(key_bytes) }).to_string();
-            write_private_file(&target, payload.as_bytes())
-                .map_err(|e| format!("Could not write browser extension key: {e}"))?;
-            target
-        }
+        dev_candidates
+            .iter()
+            .find(|p| p.parent().is_some_and(|dir| dir.is_dir()))
+            .cloned()
     } else {
-        let user_ext_dir = user_data_dir().join("extensions").join("youtube-player");
-        let _ = fs::create_dir_all(&user_ext_dir);
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 let bundled = dir.join("../Resources/extensions/youtube-player");
@@ -297,29 +302,44 @@ pub fn read_browser_bridge_key(is_dev: bool) -> Result<Vec<u8>, String> {
                 }
             }
         }
-        let key_file = user_ext_dir.join("local.json");
-        if !key_file.is_file() {
-            let mut key_bytes = [0u8; 32];
-            rand::thread_rng().fill_bytes(&mut key_bytes);
-            let payload = serde_json::json!({ "key": hex::encode(key_bytes) }).to_string();
-            write_private_file(&key_file, payload.as_bytes())
-                .map_err(|e| format!("Could not create browser extension key: {e}"))?;
-        }
-        key_file
+        None
     };
 
-    let raw = fs::read_to_string(&key_path)
-        .map_err(|e| format!("Could not read browser extension key ({}): {e}", key_path.display()))?;
-    let parsed: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|_| "Rebuild the app to configure the local browser video connection.".to_string())?;
-    let key_hex = parsed
-        .get("key")
-        .and_then(|v| v.as_str())
-        .ok_or("Rebuild the app to configure the local browser video connection.")?;
-    if !hex64_re().is_match(key_hex) {
-        return Err("Rebuild the app to configure the local browser video connection.".to_string());
+    let key_hex = if let Some(k) = read_valid_hex_key(&canonical_key_file) {
+        k
+    } else if let Some(ref dev_path) = dev_key_file {
+        if let Some(k) = read_valid_hex_key(dev_path) {
+            let payload = serde_json::json!({ "key": k }).to_string();
+            let _ = write_private_file(&canonical_key_file, payload.as_bytes());
+            k
+        } else {
+            let mut key_bytes = [0u8; 32];
+            rand::thread_rng().fill_bytes(&mut key_bytes);
+            let k = hex::encode(key_bytes);
+            let payload = serde_json::json!({ "key": k }).to_string();
+            write_private_file(&canonical_key_file, payload.as_bytes())
+                .map_err(|e| format!("Could not create browser extension key: {e}"))?;
+            k
+        }
+    } else {
+        let mut key_bytes = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut key_bytes);
+        let k = hex::encode(key_bytes);
+        let payload = serde_json::json!({ "key": k }).to_string();
+        write_private_file(&canonical_key_file, payload.as_bytes())
+            .map_err(|e| format!("Could not create browser extension key: {e}"))?;
+        k
+    };
+
+    // Keep dev workspace local.json synced to the canonical per-machine key.
+    if let Some(ref dev_path) = dev_key_file {
+        if read_valid_hex_key(dev_path).as_deref() != Some(key_hex.as_str()) {
+            let payload = serde_json::json!({ "key": key_hex }).to_string();
+            let _ = write_private_file(dev_path, payload.as_bytes());
+        }
     }
-    hex::decode(key_hex)
+
+    hex::decode(&key_hex)
         .map_err(|_| "Rebuild the app to configure the local browser video connection.".to_string())
 }
 

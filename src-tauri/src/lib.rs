@@ -101,6 +101,15 @@ pub fn run() {
             }
 
             register_global_shortcuts(app.handle());
+
+            // Start the local browser extension bridge immediately at app launch so
+            // Chrome/Edge extensions stay connected before the user opens the source picker.
+            {
+                let st = app.state::<AppState>().inner().clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = st.ensure_browser_bridge(None).await;
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
