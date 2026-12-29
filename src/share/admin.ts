@@ -5,7 +5,6 @@ import {
   isValidSonioxApiKey,
   resolveSonioxEndpointEnv,
   SONIOX_CONFIG,
-  SUPPORTED_LANGUAGES,
   type SupportedLanguage,
 } from '../config/constants';
 import { createShareServer } from './server';
@@ -198,11 +197,6 @@ export function createHostedShareServer(
 
 export { ADMIN_FAVICON_PNG } from './adminFavicon';
 
-const LANGUAGE_CHECKBOXES_HTML = SUPPORTED_LANGUAGES.map(
-  (lang) =>
-    `              <label class="lang-chip"><input type="checkbox" name="languages" value="${lang.code}"> ${lang.label}</label>`,
-).join('\n');
-
 export const ADMIN_HTML = `<!doctype html>
 <html lang="en">
   <head>
@@ -291,13 +285,6 @@ export const ADMIN_HTML = `<!doctype html>
               </div>
             </div>
           </div>
-
-          <fieldset class="lang-fieldset">
-            <legend>Room Languages</legend>
-            <div class="lang-grid">
-${LANGUAGE_CHECKBOXES_HTML}
-            </div>
-          </fieldset>
 
           <div class="actions">
             <p id="form-feedback" class="feedback" role="status" aria-live="polite"></p>
@@ -556,28 +543,6 @@ input:focus-visible, button:focus-visible {
 }
 .btn-danger:hover:not(:disabled) { background: rgba(248, 113, 113, 0.24); }
 button:disabled { opacity: 0.48; cursor: not-allowed; }
-.lang-fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
-.lang-grid {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 6px;
-}
-.lang-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 5px 10px;
-  border-radius: 7px;
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  color: var(--text);
-  font-weight: 500;
-  cursor: pointer;
-  transition: border-color 0.12s ease, background-color 0.12s ease;
-}
-.lang-chip:hover { border-color: var(--border-strong); }
-.lang-chip input { accent-color: var(--accent); margin: 0; }
 .actions {
   display: flex;
   align-items: center;
@@ -595,7 +560,7 @@ button:disabled { opacity: 0.48; cursor: not-allowed; }
   .token-group input { flex-basis: 100%; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .seg-btn, input, .btn-primary, .btn-secondary, .btn-danger, .lang-chip {
+  .seg-btn, input, .btn-primary, .btn-secondary, .btn-danger {
     transition: none;
   }
 }
@@ -724,11 +689,6 @@ function applyConfig(cfg) {
   preferredSpeed = Number(cfg.ttsSpeed) || ${SONIOX_CONFIG.DEFAULT_TTS_SPEED};
   renderSpeed();
 
-  const selectedLangs = new Set(Array.isArray(cfg.languages) ? cfg.languages : ['vi', 'zh']);
-  for (const box of form.querySelectorAll('input[name="languages"]')) {
-    box.checked = selectedLangs.has(box.value);
-  }
-
   setControlsReady(true);
 }
 
@@ -813,11 +773,6 @@ rotateTokenBtn.addEventListener('click', async () => {
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
   if (!configLoaded || busy) return;
-  const languages = [...form.querySelectorAll('input[name="languages"]:checked')].map((b) => b.value);
-  if (!languages.length) {
-    setFeedback('Select at least one language.', true);
-    return;
-  }
   busy = true;
   saveBtn.textContent = 'Saving…';
   setControlsReady(true);
@@ -825,7 +780,6 @@ form.addEventListener('submit', async (e) => {
   try {
     const payload = {
       ttsSpeed: preferredSpeed,
-      languages,
     };
     if (sonioxInput.value.trim()) payload.sonioxApiKey = sonioxInput.value.trim();
 

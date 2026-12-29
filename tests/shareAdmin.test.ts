@@ -73,10 +73,7 @@ async function loadAdminUi(
     label.querySelector = (selector: string) => (selector === 'input' ? radio : caption);
   }
   speedGroup.querySelectorAll = () => radios;
-  const langBoxes = ['en', 'zh', 'id', 'vi'].map((code) => element({ value: code }));
   const form = get('config-form');
-  form.querySelectorAll = (selector: string) =>
-    selector.endsWith(':checked') ? langBoxes.filter((b) => b.checked) : langBoxes;
 
   const posts: Record<string, unknown>[] = [];
   let reloaded = 0;
@@ -134,7 +131,6 @@ async function loadAdminUi(
     customLabel,
     custom,
     fast,
-    langBoxes,
     posts,
     copied,
     getReloaded: () => reloaded,
@@ -259,6 +255,8 @@ describe('share hosted admin UI', () => {
     expect(ADMIN_HTML).toMatch(/id="tts-speed-label"[^>]*>Default Voice Speed</);
     expect(ADMIN_HTML).toMatch(/id="tts-speed"[^>]*role="radiogroup" aria-labelledby="tts-speed-label"/);
     expect(ADMIN_HTML).toMatch(/type="radio" name="tts-speed" value="1\.15" checked/);
+    expect(ADMIN_HTML).not.toContain('Room Languages');
+    expect(ADMIN_HTML).not.toContain('name="languages"');
     expect(ADMIN_HTML).not.toMatch(/gemini|cartesia|elevenlabs|translationMode|ttsProvider/i);
     expect(ADMIN_JS).not.toMatch(/gemini|cartesia|elevenlabs|translationMode|ttsProvider/i);
     expect(ADMIN_CSS.length).toBeGreaterThan(100);
@@ -297,20 +295,19 @@ describe('share hosted admin UI', () => {
 
     await admin.save();
     expect(admin.posts).toHaveLength(1);
-    expect(admin.posts[0]).toEqual({ ttsSpeed: 0.95, languages: ['en'] });
+    expect(admin.posts[0]).toEqual({ ttsSpeed: 0.95 });
 
     admin.chooseSpeed('1.3');
     admin.get('soniox-key').value = 'new-soniox-key';
     await admin.save();
     expect(admin.posts[1]).toEqual({
       ttsSpeed: 1.3,
-      languages: ['en'],
       sonioxApiKey: 'new-soniox-key',
     });
     expect(admin.checkedSpeed()).toBe('1.3');
   });
 
-  it('recovers cleanly from non-JSON server errors via Retry and validates empty languages', async () => {
+  it('recovers cleanly from non-JSON server errors via Retry', async () => {
     let attempt = 0;
     const admin = await loadAdminUi(
       {},
@@ -358,13 +355,6 @@ describe('share hosted admin UI', () => {
     expect(admin.get('save-btn').disabled).toBe(false);
     expect(admin.get('storage-badge').textContent).toBe('Redis');
     expect(admin.get('storage-badge').title).toBe('Encrypted in Redis');
-
-    // Empty languages rejected client-side without hitting fetch
-    for (const box of admin.langBoxes) box.checked = false;
-    await admin.save();
-    expect(attempt).toBe(2);
-    expect(admin.get('form-feedback').dataset.error).toBe('true');
-    expect(admin.get('form-feedback').textContent).toBe('Select at least one language.');
   });
 
   it('reloads on 401 during save and handles repeated Copy clicks cleanly', async () => {

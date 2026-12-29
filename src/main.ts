@@ -2050,6 +2050,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle('config:setTranslationServer', async (_e, params: ServerCredentials & { enabled: boolean }) => {
     if (isRunning || startingPersonal) throw new Error('Stop translation before changing providers.');
     const enabled = params?.enabled === true;
+    if (!enabled && rooms.hasOwnedRoom()) {
+      throw new Error('End your active room before switching connection mode.');
+    }
     const origin = typeof params?.origin === 'string' ? params.origin.trim() : '';
     const token = typeof params?.token === 'string' ? params.token.trim() : '';
     let next = serverCredentials;
@@ -2074,6 +2077,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle('config:setRoomInvite', async (_e, params: { invite?: string; enabled: boolean }) => {
     if (isRunning || startingPersonal) throw new Error('Stop translation before changing connection mode.');
     const enabled = params?.enabled === true;
+    if (enabled && rooms.hasOwnedRoom()) {
+      throw new Error('End your active room before switching to Shared Audio.');
+    }
     const rawInvite = typeof params?.invite === 'string' ? params.invite.trim() : '';
     if (rawInvite) {
       const parsed = readInvite(rawInvite);

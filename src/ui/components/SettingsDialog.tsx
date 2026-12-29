@@ -24,7 +24,7 @@ import {
   TextField,
   Tooltip,
 } from '@radix-ui/themes';
-import { ChevronDown, ChevronRight, Copy, ExternalLink, Minus, Plus, RotateCcw, Server, Users, X } from 'lucide-react';
+import { AlertTriangle, ChevronDown, ChevronRight, Copy, ExternalLink, Minus, Plus, RotateCcw, Server, Users, X } from 'lucide-react';
 import {
   formatTranslationTermsText,
   isSupportedLanguage,
@@ -202,6 +202,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     (state.connectionState === 'connected' || state.connectionState === 'reconnecting')
   );
   const canEditGlossary = engineSource === 'local';
+  const hostingConflict = Boolean(roomState?.hasOwnedRoom && engineSource !== 'server');
   const speedPresets = ['1', '1.15', '1.3'];
 
   const handleSaveEngine = async (e: React.FormEvent) => {
@@ -211,6 +212,11 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     const prevMode: EngineMode = state?.engineMode ?? (state?.useServer ? 'server' : 'local');
     const prevUseServer = prevMode === 'server';
     const switchingSource = engineSource !== prevMode;
+
+    if (hostingConflict) {
+      setServerError('End your active room before switching connection mode.');
+      return;
+    }
 
     if (switchingSource && state?.running) {
       setServerError(
@@ -632,6 +638,54 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   </SegmentedControl.Root>
                 </Flex>
 
+                {hostingConflict && (
+                  <Callout.Root size="1" color="amber" variant="soft">
+                    <Callout.Icon>
+                      <AlertTriangle size={14} strokeWidth={1.85} aria-hidden="true" />
+                    </Callout.Icon>
+                    <Flex direction="column" gap="2" style={{ width: '100%' }}>
+                      <Callout.Text>
+                        {engineSource === 'room'
+                          ? 'You are hosting a room. Stay on Translation Server and click Start to share and listen, or end your room first.'
+                          : 'You are hosting a room. End your room before switching to Own API Keys.'}
+                      </Callout.Text>
+                      <Flex gap="2">
+                        <Button
+                          type="button"
+                          size="1"
+                          variant="soft"
+                          color="gray"
+                          onClick={() => {
+                            setServerError('');
+                            setEngineSource('server');
+                          }}
+                          style={{ cursor: 'pointer' }}
+                        >
+                          Back to Server
+                        </Button>
+                        <Button
+                          type="button"
+                          size="1"
+                          variant="soft"
+                          color="red"
+                          disabled={roomActionBusy}
+                          onClick={() => {
+                            if (roomActionBusy) return;
+                            setRoomActionBusy(true);
+                            setServerError('');
+                            void controller.endRoom()
+                              .catch((err) => setServerError(err instanceof Error ? err.message : String(err)))
+                              .finally(() => setRoomActionBusy(false));
+                          }}
+                          style={{ cursor: 'pointer' }}
+                        >
+                          End room
+                        </Button>
+                      </Flex>
+                    </Flex>
+                  </Callout.Root>
+                )}
+
                 {engineSource === 'room' ? (() => {
                   const draftPreview = roomInvite.trim() ? previewRoomInvite(roomInvite) : null;
                   const savedSummary = state?.roomInviteSummary;
@@ -989,8 +1043,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     variant="solid"
                     color="teal"
                     type="submit"
-                    disabled={saving}
-                    style={{ cursor: saving ? 'wait' : 'pointer' }}
+                    disabled={saving || hostingConflict}
+                    style={{ cursor: saving ? 'wait' : hostingConflict ? 'not-allowed' : 'pointer' }}
                   >
                     {saving && <Spinner size="1" />}
                     <span>{saving ? 'Saving…' : 'Save'}</span>

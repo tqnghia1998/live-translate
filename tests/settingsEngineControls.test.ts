@@ -68,4 +68,16 @@ describe('settings engine controls', () => {
     expect(settings).toContain('lastFocusedServerSeqRef');
     expect(settings).toContain('lastFocusedRoomSeqRef');
   });
+
+  it('guards against switching away from Translation Server while hosting an active room', () => {
+    const mainSource = readFileSync(
+      resolve(__dirname, '../src/main.ts'),
+      'utf8'
+    );
+    expect(settings).toContain("const hostingConflict = Boolean(roomState?.hasOwnedRoom && engineSource !== 'server');");
+    expect(settings).toContain('Stay on Translation Server and click Start to share and listen');
+    expect(settings).toContain('disabled={saving || hostingConflict}');
+    expect(mainSource).toContain('End your active room before switching to Shared Audio.');
+    expect(mainSource).toContain('End your active room before switching connection mode.');
+  });
 });
