@@ -16,9 +16,11 @@ describe('settings engine controls', () => {
     expect(settings).toMatch(/renderSwitchRow\(\s*'Multi-Speaker Voices',[\s\S]*?state\?\.multiSpeakerVoices !== false,\s*\(checked\) => void controller\.setMultiSpeakerVoices\(checked\)/);
   });
 
-  it('scopes glossary editing and submission to the selected local Soniox source', () => {
-    expect(settings).toContain("const canEditGlossary = engineSource === 'local';");
-    expect(settings).toMatch(/\{canEditGlossary && \(\(\) => \{[\s\S]*?id="soniox-translation-terms"[\s\S]*?\}\)\(\)\}/);
+  it('scopes glossary editing to its own dedicated tab for local and translation server modes', () => {
+    expect(settings).toContain("const canEditGlossary = engineSource === 'local' || engineSource === 'server';");
+    expect(settings).toContain('<Tabs.Trigger value="glossary"');
+    expect(settings).toContain('<Tabs.Content value="glossary">');
+    expect(settings).toContain('id="soniox-translation-terms"');
     expect(settings).toContain('translationTerms: parseTranslationTermsText(translationTermsText)');
     expect(settings).not.toContain('hot-swaps STT live');
   });

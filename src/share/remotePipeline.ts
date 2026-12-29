@@ -206,7 +206,7 @@ export class RemoteTranslationPipeline extends EventEmitter implements Translati
   setCinemaRawPassthrough(rawPassthrough: boolean) { this.configure({ rawPassthrough }); }
   setTtsEnabled(ttsEnabled: boolean) { this.configure({ ttsEnabled }); }
   setRuntimeSpeedOverride(speedOverride: number | null) { this.configure({ speedOverride }); }
-  async updateConfig({ ttsSpeed, multiSpeakerVoices }: Partial<SonioxEndpointConfig>) {
+  async updateConfig({ ttsSpeed, multiSpeakerVoices, translationTerms }: Partial<SonioxEndpointConfig>) {
     const patch: TranslationRuntimeControls = {};
     if (ttsSpeed !== undefined && (ttsSpeed !== this.controls.ttsSpeed || this.controls.speedOverride != null)) {
       patch.ttsSpeed = ttsSpeed;
@@ -216,6 +216,12 @@ export class RemoteTranslationPipeline extends EventEmitter implements Translati
     }
     if (multiSpeakerVoices !== undefined && multiSpeakerVoices !== this.controls.multiSpeakerVoices) {
       patch.multiSpeakerVoices = multiSpeakerVoices;
+    }
+    if (
+      translationTerms !== undefined &&
+      JSON.stringify(translationTerms) !== JSON.stringify(this.controls.translationTerms ?? [])
+    ) {
+      patch.translationTerms = translationTerms;
     }
     if (Object.keys(patch).length) this.configure(patch);
   }

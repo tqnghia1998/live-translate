@@ -17,7 +17,7 @@ export const App: React.FC<AppProps> = ({ controller }) => {
 
   const [pickerOpen, setPickerOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<'engine' | 'controls' | 'usage'>('engine');
+  const [settingsTab, setSettingsTab] = useState<'engine' | 'controls' | 'glossary' | 'usage'>('engine');
   const [focusApiKeySeq, setFocusApiKeySeq] = useState(0);
   const [focusServerSeq, setFocusServerSeq] = useState(0);
   const [focusRoomSeq, setFocusRoomSeq] = useState(0);

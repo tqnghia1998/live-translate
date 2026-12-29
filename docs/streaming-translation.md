@@ -15,9 +15,13 @@ Adding listeners to a shared room does not add Soniox sessions. Nothing is sent 
    token printed by the server at startup.
 2. Run `npm run build`, then `npm run share:serve`. The default address is
    `http://127.0.0.1:8787`. In a separate terminal, run `npm start`.
-3. In Electron, open **Settings > Engine & Keys**, choose **Translation Server**,
-   and save the server address and access token. The server reads the same shared
-   env config (`resolveSonioxEndpointEnv`) for Soniox API key and default TTS speed.
+3. In desktop Settings, open **Settings > Engine & Keys**, choose **Translation Server**,
+   and save the server address and access token. The server reads the shared env config
+   (`resolveSonioxEndpointEnv`) for `SONIOX_API_KEY`, optional Inworld TTS-2
+   (`TTS_PROVIDER=inworld`, `INWORLD_API_KEY`, `INWORLD_TTS_MODEL`), and `SONIOX_TTS_SPEED`
+   (all configurable in the hosted admin UI). Custom glossary terms stay per-user in the
+   desktop **Settings > Glossary** tab and are forwarded to the server on session start,
+   live updates, and room creation.
 
 For callers on other machines, set `SHARE_ORIGIN` to your HTTPS origin. Put the
 backend behind an HTTPS reverse proxy that forwards WebSocket upgrades and

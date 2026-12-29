@@ -1,5 +1,5 @@
 import WebSocket from 'ws';
-import type { SupportedLanguage } from '../config/constants';
+import type { SupportedLanguage, TranslationTerm } from '../config/constants';
 import { applyTranslationControls } from '../soniox/controls';
 import { SonioxTranslationPipeline, type SonioxPipelineOptions } from '../soniox/pipeline';
 import type {
@@ -41,6 +41,7 @@ export interface TranslationSession {
 
 export interface RoomTranslationHooks {
   sameLangWindow?: (window: { startWallMs: number; endWallMs: number }) => void;
+  translationTerms?: TranslationTerm[];
 }
 
 export type StartTranslation = (
@@ -72,6 +73,7 @@ export function sonioxTranslation(
           ttsSpeed: personal.ttsSpeed,
           speedOverride: personal.speedOverride,
           multiSpeakerVoices: personal.multiSpeakerVoices,
+          translationTerms: personal.translationTerms,
         }
       : {};
     let pipeline: TranslationPipelineLike | undefined;
@@ -96,6 +98,8 @@ export function sonioxTranslation(
         targetLanguage: activeLanguage,
         multiSpeakerVoices:
           controls.multiSpeakerVoices ?? (personal ? endpointConfig.multiSpeakerVoices ?? true : false),
+        translationTerms:
+          controls.translationTerms ?? roomHooks?.translationTerms ?? endpointConfig.translationTerms,
         ttsEnabled: controls.ttsEnabled,
         ttsSpeed: controls.ttsSpeed ?? endpointConfig.ttsSpeed,
         ttsClientFactory: pipelineOptions?.ttsClientFactory,

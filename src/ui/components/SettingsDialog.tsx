@@ -24,13 +24,19 @@ import {
   TextField,
   Tooltip,
 } from '@radix-ui/themes';
-import { AlertTriangle, ChevronDown, ChevronRight, Copy, ExternalLink, Minus, Plus, RotateCcw, Server, Users, X } from 'lucide-react';
+import { AlertTriangle, ArrowRight, BookOpen, Copy, ExternalLink, Minus, Plus, RotateCcw, Server, Trash2, Users, X } from 'lucide-react';
 import {
   formatTranslationTermsText,
+  INWORLD_CONFIG,
   isSupportedLanguage,
+  MAX_TRANSLATION_TERMS,
+  normalizeTranslationTerms,
   parseTranslationTermsText,
   SUPPORTED_LANGUAGES,
+  type InworldTtsModel,
   type SupportedLanguage,
+  type TranslationTerm,
+  type TtsProviderId,
 } from '../../config/constants';
 import {
   AUDIO_SYNC_OFFSET_MAX_MS,
@@ -42,13 +48,15 @@ import type { EngineMode } from '../../preload';
 import type { MediaController, UISnapshot } from '../mediaController';
 import { LANG_DISPLAY_NAMES } from '../mediaController';
 
+export type SettingsTab = 'controls' | 'engine' | 'glossary' | 'usage';
+
 interface SettingsDialogProps {
   controller: MediaController;
   snapshot: UISnapshot;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  activeTab: 'controls' | 'engine' | 'usage';
-  onTabChange: (tab: 'controls' | 'engine' | 'usage') => void;
+  activeTab: SettingsTab;
+  onTabChange: (tab: SettingsTab) => void;
   focusApiKeySeq: number;
   focusServerSeq?: number;
   focusRoomSeq?: number;
@@ -124,15 +132,24 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [serverToken, setServerToken] = useState('');
   const [serverError, setServerError] = useState('');
   const [apiKey, setApiKey] = useState('');
+  const [ttsProvider, setTtsProvider] = useState<TtsProviderId>('soniox');
+  const [inworldApiKey, setInworldApiKey] = useState('');
+  const [inworldModel, setInworldModel] = useState<InworldTtsModel>(INWORLD_CONFIG.DEFAULT_TTS_MODEL);
   const [ttsSpeed, setTtsSpeed] = useState('1.15');
   const [translationTermsText, setTranslationTermsText] = useState('');
-  const [showGlossary, setShowGlossary] = useState(false);
+  const [glossaryMode, setGlossaryMode] = useState<'list' | 'bulk'>('list');
+  const [newTermSource, setNewTermSource] = useState('');
+  const [newTermTarget, setNewTermTarget] = useState('');
+  const [glossaryError, setGlossaryError] = useState('');
+  const [savingGlossary, setSavingGlossary] = useState(false);
   const [saving, setSaving] = useState(false);
   const [confirmResetUsage, setConfirmResetUsage] = useState(false);
   const [resettingUsage, setResettingUsage] = useState(false);
   const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
+  const inworldApiKeyInputRef = useRef<HTMLInputElement | null>(null);
   const serverOriginInputRef = useRef<HTMLInputElement | null>(null);
   const roomInviteInputRef = useRef<HTMLInputElement | null>(null);
+  const newTermSourceRef = useRef<HTMLInputElement | null>(null);
   const lastFocusedApiKeySeqRef = useRef(0);
   const lastFocusedServerSeqRef = useRef(0);
   const lastFocusedRoomSeqRef = useRef(0);
@@ -142,9 +159,13 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     if (!open) {
       hydratedRef.current = false;
       setApiKey('');
+      setInworldApiKey('');
       setServerToken('');
       setRoomInvite('');
       setServerError('');
+      setNewTermSource('');
+      setNewTermTarget('');
+      setGlossaryError('');
       return;
     }
     if (hydratedRef.current || !state) return;
@@ -158,8 +179,18 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     const savedSpeed = state.ttsSpeed ?? 1.15;
     setTtsSpeed(String(savedSpeed));
     setApiKey('');
+    setTtsProvider(state.ttsProvider === 'inworld' ? 'inworld' : 'soniox');
+    setInworldApiKey('');
+    setInworldModel(
+      state.inworldModel === INWORLD_CONFIG.TTS_MODEL_STANDARD
+        ? INWORLD_CONFIG.TTS_MODEL_STANDARD
+        : INWORLD_CONFIG.DEFAULT_TTS_MODEL
+    );
     setTranslationTermsText(formatTranslationTermsText(state.translationTerms));
-    setShowGlossary(false);
+    setGlossaryMode('list');
+    setNewTermSource('');
+    setNewTermTarget('');
+    setGlossaryError('');
     void controller.refreshUsage();
   }, [open, state, controller]);
 
@@ -201,9 +232,39 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     state?.useServer &&
     (state.connectionState === 'connected' || state.connectionState === 'reconnecting')
   );
-  const canEditGlossary = engineSource === 'local';
+  const canEditGlossary = engineSource === 'local' || engineSource === 'server';
+  const glossaryTerms: TranslationTerm[] = parseTranslationTermsText(translationTermsText);
   const hostingConflict = Boolean(roomState?.hasOwnedRoom && engineSource !== 'server');
   const speedPresets = ['1', '1.15', '1.3'];
+
+  const handleAddGlossaryTerm = () => {
+    const source = newTermSource.trim();
+    const target = newTermTarget.trim();
+    if (!source || !target) {
+      setGlossaryError('Enter both source term and target translation.');
+      return;
+    }
+    const existing = parseTranslationTermsText(translationTermsText);
+    const hasSource = existing.some((t) => t.source === source);
+    if (!hasSource && existing.length >= MAX_TRANSLATION_TERMS) {
+      setGlossaryError(`Maximum ${MAX_TRANSLATION_TERMS} glossary terms reached.`);
+      return;
+    }
+    const next = normalizeTranslationTerms([...existing, { source, target }]);
+    setTranslationTermsText(formatTranslationTermsText(next));
+    setNewTermSource('');
+    setNewTermTarget('');
+    setGlossaryError('');
+    newTermSourceRef.current?.focus();
+  };
+
+  const handleRemoveGlossaryTerm = (sourceToRemove: string) => {
+    const next = parseTranslationTermsText(translationTermsText).filter(
+      (t) => t.source !== sourceToRemove
+    );
+    setTranslationTermsText(formatTranslationTermsText(next));
+    setGlossaryError('');
+  };
 
   const handleSaveEngine = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -282,6 +343,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 
         const ok = await controller.saveCredentials({
           ttsSpeed: Number(ttsSpeed) || 1.15,
+          translationTerms: parseTranslationTermsText(translationTermsText),
           forServer: true,
         });
         if (!ok) return;
@@ -292,6 +354,12 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       if (!apiKey.trim() && !state?.hasApiKey) {
         setServerError('Enter your Soniox API key to use Own API Keys.');
         apiKeyInputRef.current?.focus();
+        return;
+      }
+
+      if (ttsProvider === 'inworld' && !inworldApiKey.trim() && !state?.hasInworldApiKey) {
+        setServerError('Enter your Inworld API key to use Inworld Realtime TTS-2.');
+        inworldApiKeyInputRef.current?.focus();
         return;
       }
 
@@ -307,6 +375,9 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 
       const ok = await controller.saveCredentials({
         apiKey,
+        ttsProvider,
+        inworldApiKey,
+        inworldModel,
         ttsSpeed: Number(ttsSpeed) || 1.15,
         translationTerms: parseTranslationTermsText(translationTermsText),
         forServer: false,
@@ -314,11 +385,54 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       if (!ok) return;
 
       setApiKey('');
+      setInworldApiKey('');
       onOpenChange(false);
     } catch (err) {
       setServerError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSaveGlossary = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (savingGlossary || !canEditGlossary) return;
+    setGlossaryError('');
+    const isServer = engineSource === 'server';
+    if (!isServer && !apiKey.trim() && !state?.hasApiKey) {
+      setGlossaryError('Add your Soniox API key in Engine & Keys first.');
+      return;
+    }
+    if (isServer && !state?.serverOrigin && !serverOrigin.trim()) {
+      setGlossaryError('Configure your Translation Server in Engine & Keys first.');
+      return;
+    }
+    // Include any pending typed row if both inputs are filled
+    let nextTerms = parseTranslationTermsText(translationTermsText);
+    const pendingSource = newTermSource.trim();
+    const pendingTarget = newTermTarget.trim();
+    if (pendingSource && pendingTarget) {
+      nextTerms = normalizeTranslationTerms([
+        ...nextTerms,
+        { source: pendingSource, target: pendingTarget },
+      ]);
+      setTranslationTermsText(formatTranslationTermsText(nextTerms));
+      setNewTermSource('');
+      setNewTermTarget('');
+    }
+    setSavingGlossary(true);
+    try {
+      const ok = await controller.saveCredentials({
+        ttsSpeed: Number(ttsSpeed) || 1.15,
+        translationTerms: nextTerms,
+        forServer: isServer,
+      });
+      if (!ok) return;
+      onOpenChange(false);
+    } catch (err) {
+      setGlossaryError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingGlossary(false);
     }
   };
 
@@ -404,7 +518,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 
         <Tabs.Root
           value={activeTab}
-          onValueChange={(val) => onTabChange(val as 'engine' | 'controls' | 'usage')}
+          onValueChange={(val) => onTabChange(val as SettingsTab)}
         >
           <Tabs.List mb="4">
             <Tabs.Trigger value="engine" style={{ cursor: 'pointer' }}>
@@ -412,6 +526,16 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
             </Tabs.Trigger>
             <Tabs.Trigger value="controls" style={{ cursor: 'pointer' }}>
               Audio &amp; View
+            </Tabs.Trigger>
+            <Tabs.Trigger value="glossary" style={{ cursor: 'pointer' }}>
+              <Flex align="center" gap="1">
+                <span>Glossary</span>
+                {glossaryTerms.length > 0 && (
+                  <Badge size="1" variant="soft" color="teal" radius="full">
+                    {glossaryTerms.length}
+                  </Badge>
+                )}
+              </Flex>
             </Tabs.Trigger>
             <Tabs.Trigger value="usage" style={{ cursor: 'pointer' }}>
               Usage
@@ -832,7 +956,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                             Soniox
                           </Text>
                           <Badge size="1" variant="soft" color="gray">
-                            stt-rt-v6 + tts-rt-v2
+                            {ttsProvider === 'inworld' ? 'stt-rt-v6' : 'stt-rt-v6 + tts-rt-v2'}
                           </Badge>
                         </Flex>
                         {state?.hasApiKey && (
@@ -861,49 +985,94 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                         />
                       </Flex>
 
-                      {canEditGlossary && (() => {
-                        const parsedCount = parseTranslationTermsText(translationTermsText).length;
-                        return (
-                          <Flex direction="column" gap="2">
-                            <Button
-                              type="button"
-                              size="1"
-                              variant="ghost"
-                              color="gray"
-                              onClick={() => setShowGlossary((v) => !v)}
-                              style={{ alignSelf: 'flex-start', cursor: 'pointer' }}
-                            >
-                              {showGlossary ? (
-                                <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />
-                              ) : (
-                                <ChevronRight size={14} strokeWidth={1.75} aria-hidden="true" />
-                              )}
-                              <span>
-                                {parsedCount > 0
-                                  ? `Glossary (${parsedCount})`
-                                  : 'Glossary'}
-                              </span>
-                            </Button>
+                      <Separator size="4" />
 
-                            {showGlossary && (
-                              <Flex direction="column" gap="1">
-                                <Text as="label" size="1" color="gray" htmlFor="soniox-translation-terms">
-                                  One per line (<Code size="1">source -&gt; target</Code>)
-                                </Text>
-                                <TextArea
-                                  id="soniox-translation-terms"
-                                  size="1"
-                                  rows={3}
-                                  value={translationTermsText}
-                                  onChange={(e) => setTranslationTermsText(e.target.value)}
-                                  placeholder={'熔断 -> circuit breaking\n限流 -> rate limiting'}
-                                  style={{ resize: 'vertical' }}
-                                />
-                              </Flex>
+                      <Flex align="center" justify="between" gap="3">
+                        <Tooltip content="Soniox handles STT + translation. Optionally swap TTS voice synthesis to Inworld Realtime TTS-2.">
+                          <Text size="2" weight="medium" style={{ cursor: 'default' }}>
+                            Voice Engine (TTS)
+                          </Text>
+                        </Tooltip>
+                        <SegmentedControl.Root
+                          size="1"
+                          aria-label="TTS voice engine"
+                          value={ttsProvider}
+                          onValueChange={(val) => {
+                            setServerError('');
+                            setTtsProvider(val === 'inworld' ? 'inworld' : 'soniox');
+                          }}
+                        >
+                          <SegmentedControl.Item value="soniox" style={{ cursor: 'pointer' }}>
+                            Soniox (Default)
+                          </SegmentedControl.Item>
+                          <SegmentedControl.Item value="inworld" style={{ cursor: 'pointer' }}>
+                            Inworld TTS-2
+                          </SegmentedControl.Item>
+                        </SegmentedControl.Root>
+                      </Flex>
+
+                      {ttsProvider === 'inworld' && (
+                        <Flex direction="column" gap="2">
+                          <Flex align="center" justify="between" gap="2">
+                            <Text as="label" size="1" color="gray" htmlFor="inworld-api-key">
+                              Inworld API Key
+                            </Text>
+                            {state?.hasInworldApiKey && (
+                              <Badge size="1" variant="soft" color="teal">
+                                Saved
+                              </Badge>
                             )}
                           </Flex>
-                        );
-                      })()}
+                          <TextField.Root
+                            ref={inworldApiKeyInputRef}
+                            id="inworld-api-key"
+                            type="password"
+                            autoComplete="off"
+                            value={inworldApiKey}
+                            onChange={(e) => {
+                              setServerError('');
+                              setInworldApiKey(e.target.value);
+                            }}
+                            placeholder={
+                              state?.hasInworldApiKey
+                                ? 'Saved (enter to replace)'
+                                : 'Inworld API key (Basic credential)'
+                            }
+                          />
+
+                          <Flex align="center" justify="between" gap="2" pt="1">
+                            <Text size="1" color="gray">
+                              Model
+                            </Text>
+                            <Select.Root
+                              size="1"
+                              value={inworldModel}
+                              onValueChange={(val) =>
+                                setInworldModel(
+                                  val === INWORLD_CONFIG.TTS_MODEL_STANDARD
+                                    ? INWORLD_CONFIG.TTS_MODEL_STANDARD
+                                    : INWORLD_CONFIG.TTS_MODEL_FLASH
+                                )
+                              }
+                            >
+                              <Select.Trigger
+                                variant="soft"
+                                color="gray"
+                                aria-label="Inworld TTS model"
+                                style={{ cursor: 'pointer' }}
+                              />
+                              <Select.Content position="popper">
+                                <Select.Item value={INWORLD_CONFIG.TTS_MODEL_FLASH}>
+                                  TTS-2 Flash · Ultra-fast (~$15/1M chars)
+                                </Select.Item>
+                                <Select.Item value={INWORLD_CONFIG.TTS_MODEL_STANDARD}>
+                                  TTS-2 · Best quality (~$25/1M chars)
+                                </Select.Item>
+                              </Select.Content>
+                            </Select.Root>
+                          </Flex>
+                        </Flex>
+                      )}
 
                       {renderVoiceSpeed('Voice Speed')}
                     </Flex>
@@ -1054,7 +1223,246 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
             </form>
           </Tabs.Content>
 
-          {/* Tab 3: Usage & Estimated Cost */}
+          {/* Tab 3: Glossary */}
+          <Tabs.Content value="glossary">
+            {canEditGlossary ? (
+              <form onSubmit={(e) => void handleSaveGlossary(e)}>
+                <Flex direction="column" gap="3">
+                  <Flex align="center" justify="between" gap="2">
+                    <Flex align="center" gap="2">
+                      <BookOpen size={14} strokeWidth={1.75} aria-hidden="true" />
+                      <Text size="2" weight="medium">
+                        Custom Terms
+                      </Text>
+                      <Badge size="1" variant="soft" color="gray" className="tabular-nums">
+                        {glossaryTerms.length} / {MAX_TRANSLATION_TERMS}
+                      </Badge>
+                    </Flex>
+                    <SegmentedControl.Root
+                      size="1"
+                      aria-label="Glossary editor mode"
+                      value={glossaryMode}
+                      onValueChange={(val) => setGlossaryMode(val === 'bulk' ? 'bulk' : 'list')}
+                    >
+                      <SegmentedControl.Item value="list" style={{ cursor: 'pointer' }}>
+                        List
+                      </SegmentedControl.Item>
+                      <SegmentedControl.Item value="bulk" style={{ cursor: 'pointer' }}>
+                        Bulk
+                      </SegmentedControl.Item>
+                    </SegmentedControl.Root>
+                  </Flex>
+
+                  {glossaryMode === 'list' ? (
+                    <Flex direction="column" gap="2">
+                      <Flex align="center" gap="2">
+                        <TextField.Root
+                          ref={newTermSourceRef}
+                          size="2"
+                          aria-label="Source term"
+                          placeholder="Source (e.g. 熔断)"
+                          value={newTermSource}
+                          onChange={(e) => {
+                            setGlossaryError('');
+                            setNewTermSource(e.target.value);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && newTermSource.trim() && newTermTarget.trim()) {
+                              e.preventDefault();
+                              handleAddGlossaryTerm();
+                            }
+                          }}
+                          style={{ flex: 1 }}
+                        />
+                        <ArrowRight size={14} strokeWidth={1.75} aria-hidden="true" style={{ flexShrink: 0, opacity: 0.6 }} />
+                        <TextField.Root
+                          size="2"
+                          aria-label="Target translation"
+                          placeholder="Target (e.g. circuit breaking)"
+                          value={newTermTarget}
+                          onChange={(e) => {
+                            setGlossaryError('');
+                            setNewTermTarget(e.target.value);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleAddGlossaryTerm();
+                            }
+                          }}
+                          style={{ flex: 1 }}
+                        />
+                        <Button
+                          type="button"
+                          size="2"
+                          variant="soft"
+                          color="teal"
+                          onClick={handleAddGlossaryTerm}
+                          disabled={!newTermSource.trim() || !newTermTarget.trim()}
+                          style={{ cursor: 'pointer', flexShrink: 0 }}
+                        >
+                          <Plus size={14} strokeWidth={2} aria-hidden="true" />
+                          Add
+                        </Button>
+                      </Flex>
+
+                      <Card size="1" variant="surface">
+                        {glossaryTerms.length === 0 ? (
+                          <Flex direction="column" align="center" justify="center" gap="1" py="4">
+                            <Text size="2" color="gray">
+                              No custom terms yet
+                            </Text>
+                            <Text size="1" color="gray" align="center">
+                              Pin product names, acronyms, or domain jargon so Soniox translates them consistently.
+                            </Text>
+                          </Flex>
+                        ) : (
+                          <Flex
+                            direction="column"
+                            gap="1"
+                            style={{ maxHeight: '210px', overflowY: 'auto' }}
+                          >
+                            {glossaryTerms.map((term) => (
+                              <Flex
+                                key={term.source}
+                                align="center"
+                                justify="between"
+                                gap="2"
+                                px="2"
+                                py="1"
+                                style={{
+                                  borderRadius: 'var(--radius-2)',
+                                  backgroundColor: 'var(--gray-a2)',
+                                }}
+                              >
+                                <Flex align="center" gap="2" style={{ minWidth: 0, flex: 1 }}>
+                                  <Text size="2" weight="medium" truncate>
+                                    {term.source}
+                                  </Text>
+                                  <ArrowRight
+                                    size={12}
+                                    strokeWidth={1.75}
+                                    aria-hidden="true"
+                                    style={{ flexShrink: 0, opacity: 0.5 }}
+                                  />
+                                  <Text size="2" color="teal" truncate>
+                                    {term.target}
+                                  </Text>
+                                </Flex>
+                                <IconButton
+                                  type="button"
+                                  size="1"
+                                  variant="ghost"
+                                  color="gray"
+                                  aria-label={`Remove ${term.source}`}
+                                  onClick={() => handleRemoveGlossaryTerm(term.source)}
+                                  style={{ cursor: 'pointer', flexShrink: 0 }}
+                                >
+                                  <Trash2 size={13} strokeWidth={1.75} aria-hidden="true" />
+                                </IconButton>
+                              </Flex>
+                            ))}
+                          </Flex>
+                        )}
+                      </Card>
+                    </Flex>
+                  ) : (
+                    <Flex direction="column" gap="2">
+                      <Text as="label" size="1" color="gray" htmlFor="soniox-translation-terms">
+                        One mapping per line (<Code size="1">source -&gt; target</Code>). Blank lines and <Code size="1">#</Code> comments are ignored.
+                      </Text>
+                      <TextArea
+                        id="soniox-translation-terms"
+                        size="2"
+                        rows={8}
+                        value={translationTermsText}
+                        onChange={(e) => {
+                          setGlossaryError('');
+                          setTranslationTermsText(e.target.value);
+                        }}
+                        placeholder={'熔断 -> circuit breaking\n限流 -> rate limiting'}
+                        style={{ resize: 'vertical' }}
+                      />
+                    </Flex>
+                  )}
+
+                  {glossaryError && (
+                    <Callout.Root size="1" color="red" variant="soft">
+                      <Callout.Text>{glossaryError}</Callout.Text>
+                    </Callout.Root>
+                  )}
+
+                  <Separator size="4" />
+
+                  <Flex align="center" justify="between" gap="2">
+                    <Box>
+                      {glossaryTerms.length > 0 && (
+                        <Button
+                          type="button"
+                          size="2"
+                          variant="ghost"
+                          color="gray"
+                          onClick={() => {
+                            setTranslationTermsText('');
+                            setGlossaryError('');
+                          }}
+                          style={{ cursor: 'pointer' }}
+                        >
+                          Clear all
+                        </Button>
+                      )}
+                    </Box>
+                    <Flex gap="2">
+                      <Dialog.Close>
+                        <Button variant="soft" color="gray" type="button" style={{ cursor: 'pointer' }}>
+                          Cancel
+                        </Button>
+                      </Dialog.Close>
+                      <Button
+                        variant="solid"
+                        color="teal"
+                        type="submit"
+                        disabled={savingGlossary}
+                        style={{ cursor: savingGlossary ? 'wait' : 'pointer' }}
+                      >
+                        {savingGlossary && <Spinner size="1" />}
+                        <span>{savingGlossary ? 'Saving…' : 'Save'}</span>
+                      </Button>
+                    </Flex>
+                  </Flex>
+                </Flex>
+              </form>
+            ) : (
+              <Flex direction="column" gap="3">
+                <Callout.Root size="2" color="gray" variant="surface">
+                  <Callout.Icon>
+                    <BookOpen size={15} strokeWidth={1.75} aria-hidden="true" />
+                  </Callout.Icon>
+                  <Flex direction="column" gap="2">
+                    <Callout.Text>
+                      Custom glossary terms apply in <strong>Own API Keys</strong> and{' '}
+                      <strong>Translation Server</strong> modes. Shared Audio listeners receive the
+                      host’s translated stream.
+                    </Callout.Text>
+                    <Box>
+                      <Button
+                        type="button"
+                        size="1"
+                        variant="soft"
+                        color="teal"
+                        onClick={() => onTabChange('engine')}
+                        style={{ cursor: 'pointer' }}
+                      >
+                        Go to Engine &amp; Keys
+                      </Button>
+                    </Box>
+                  </Flex>
+                </Callout.Root>
+              </Flex>
+            )}
+          </Tabs.Content>
+
+          {/* Tab 4: Usage & Estimated Cost */}
           <Tabs.Content value="usage">
             <Flex direction="column" gap="4">
               <Grid columns="3" gap="3">
@@ -1081,11 +1489,27 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
               </Grid>
 
               <Box>
-                <Tooltip content="stt-rt-v6 (~$0.18/hr) + tts-rt-v2 (~$0.70/hr)">
-                  <Text size="1" color="gray" style={{ cursor: 'default' }}>
-                    Estimated · ~$0.88/hr active
-                  </Text>
-                </Tooltip>
+                {(() => {
+                  const isInworld = state?.ttsProvider === 'inworld';
+                  const isStandard = state?.inworldModel === INWORLD_CONFIG.TTS_MODEL_STANDARD;
+                  const tooltipText = isInworld
+                    ? isStandard
+                      ? 'stt-rt-v6 (~$0.18/hr) + inworld-tts-2 (~$25/1M chars)'
+                      : 'stt-rt-v6 (~$0.18/hr) + inworld-tts-2-flash (~$15/1M chars)'
+                    : 'stt-rt-v6 (~$0.18/hr) + tts-rt-v2 (~$0.70/hr)';
+                  const hourly = isInworld
+                    ? isStandard
+                      ? '$1.53'
+                      : '$0.99'
+                    : '$0.88';
+                  return (
+                    <Tooltip content={tooltipText}>
+                      <Text size="1" color="gray" style={{ cursor: 'default' }}>
+                        Estimated · ~{hourly}/hr active
+                      </Text>
+                    </Tooltip>
+                  );
+                })()}
               </Box>
 
               <Separator size="4" />

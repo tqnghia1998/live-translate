@@ -4,7 +4,12 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { WebSocket, WebSocketServer } from 'ws';
-import { AUDIO_CONFIG, isSupportedLanguage, type SupportedLanguage } from '../config/constants';
+import {
+  AUDIO_CONFIG,
+  isSupportedLanguage,
+  type SupportedLanguage,
+  type TranslationTerm,
+} from '../config/constants';
 import { parseTranslationControls } from '../soniox/controls';
 import { HEARTBEAT_MS, LEASE_MS, PublisherElection } from './election';
 import { parseMessage, PERSONAL_PATH, STREAM_PATH } from './protocol';
@@ -69,11 +74,17 @@ export function createShareServer(options: ShareOptions) {
       'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
     }).end(asset.body);
   });
-  const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 2048 });
-  function createRoom(ownerToken: string, publisherToken: string, listenerToken: string, languages: readonly SupportedLanguage[]) {
+  const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 32 * 1024 });
+  function createRoom(
+    ownerToken: string,
+    publisherToken: string,
+    listenerToken: string,
+    languages: readonly SupportedLanguage[],
+    translationTerms?: TranslationTerm[],
+  ) {
     return {
       ownerToken, publisherToken, listenerToken, expires: performance.now() + ROOM_LIFETIME_MS,
-      channels: new Map(languages.map((language) => [language, createChannel(language)])),
+      channels: new Map(languages.map((language) => [language, createChannel(language, translationTerms)])),
     };
   }
   const legacy = createRoom(options.ownerToken, options.publisherToken, options.listenerToken, options.languages);
@@ -87,7 +98,7 @@ export function createShareServer(options: ShareOptions) {
     ws.send(typeof message === 'string' ? message : JSON.stringify(message));
   }
 
-  function createChannel(language: SupportedLanguage) {
+  function createChannel(language: SupportedLanguage, translationTerms?: TranslationTerm[]) {
     const listeners = new Set<WebSocket>();
     let session: TranslationSession | undefined;
     let provider = 'connecting';
@@ -124,6 +135,7 @@ export function createShareServer(options: ShareOptions) {
           provider = status;
           broadcast({ type: 'provider', status });
         }, undefined, {
+          translationTerms,
           sameLangWindow: ({ startWallMs, endWallMs }) => {
             if (!isCurrent() || provider !== 'ready') return;
             const now = Date.now();
@@ -363,7 +375,8 @@ export function createShareServer(options: ShareOptions) {
           if (rooms.size >= MAX_ROOMS) { ws.close(1013, 'Room limit reached'); return; }
           const secret = () => randomBytes(24).toString('base64url');
           const roomId = secret();
-          const room = createRoom(secret(), secret(), secret(), languages);
+          const roomTerms = parseTranslationControls(msg).translationTerms;
+          const room = createRoom(secret(), secret(), secret(), languages, roomTerms);
           rooms.set(roomId, room);
           send(ws, { type: 'created', room: roomId, languages,
             ownerToken: room.ownerToken, publisherToken: room.publisherToken, listenerToken: room.listenerToken });

@@ -1,11 +1,17 @@
 import { randomBytes } from 'node:crypto';
 import {
   clampTtsSpeed,
+  INWORLD_CONFIG,
   isSupportedLanguage,
+  isValidInworldApiKey,
   isValidSonioxApiKey,
+  normalizeInworldModel,
+  normalizeTtsProvider,
   resolveSonioxEndpointEnv,
   SONIOX_CONFIG,
+  type InworldTtsModel,
   type SupportedLanguage,
+  type TtsProviderId,
 } from '../config/constants';
 import { createShareServer } from './server';
 import { sonioxTranslation } from './translation';
@@ -14,6 +20,9 @@ const TOKEN_RE = /^[A-Za-z0-9_-]{22,128}$/;
 
 export interface HostedServerConfig {
   sonioxApiKey: string;
+  ttsProvider: TtsProviderId;
+  inworldApiKey: string;
+  inworldModel: InworldTtsModel;
   ttsSpeed: number;
   languages: SupportedLanguage[];
   accessToken: string;
@@ -25,6 +34,9 @@ export interface HostedServerConfig {
 export interface HostedServerPublicConfig {
   configured: boolean;
   hasSonioxKey: boolean;
+  ttsProvider: TtsProviderId;
+  hasInworldKey: boolean;
+  inworldModel: InworldTtsModel;
   ttsSpeed: number;
   languages: SupportedLanguage[];
   accessToken: string;
@@ -69,6 +81,15 @@ export function normalizeHostedConfig(
   const rec = asRecord(stored);
   const envDefaults = resolveSonioxEndpointEnv(env);
   const storedKey = typeof rec.sonioxApiKey === 'string' ? rec.sonioxApiKey.trim() : '';
+  const storedInworldKey = typeof rec.inworldApiKey === 'string' ? rec.inworldApiKey.trim() : '';
+  const ttsProvider =
+    rec.ttsProvider !== undefined
+      ? normalizeTtsProvider(rec.ttsProvider)
+      : envDefaults.ttsProvider;
+  const inworldModel =
+    rec.inworldModel !== undefined
+      ? normalizeInworldModel(rec.inworldModel)
+      : envDefaults.inworldModel;
 
   const cfg: HostedServerConfig = {
     sonioxApiKey: isValidSonioxApiKey(storedKey)
@@ -76,6 +97,13 @@ export function normalizeHostedConfig(
       : isValidSonioxApiKey(envDefaults.apiKey)
         ? envDefaults.apiKey
         : '',
+    ttsProvider,
+    inworldApiKey: isValidInworldApiKey(storedInworldKey)
+      ? storedInworldKey
+      : isValidInworldApiKey(envDefaults.inworldApiKey)
+        ? envDefaults.inworldApiKey
+        : '',
+    inworldModel,
     ttsSpeed:
       typeof rec.ttsSpeed === 'number' && Number.isFinite(rec.ttsSpeed)
         ? clampTtsSpeed(rec.ttsSpeed)
@@ -96,8 +124,13 @@ export function normalizeHostedConfig(
   return cfg;
 }
 
-export function isHostedConfigReady(cfg: Pick<HostedServerConfig, 'sonioxApiKey'>): boolean {
-  return isValidSonioxApiKey(cfg.sonioxApiKey);
+export function isHostedConfigReady(
+  cfg: Pick<HostedServerConfig, 'sonioxApiKey'> &
+    Partial<Pick<HostedServerConfig, 'ttsProvider' | 'inworldApiKey'>>,
+): boolean {
+  if (!isValidSonioxApiKey(cfg.sonioxApiKey)) return false;
+  if (cfg.ttsProvider === 'inworld' && !isValidInworldApiKey(cfg.inworldApiKey)) return false;
+  return true;
 }
 
 export function applyHostedConfigPatch(
@@ -118,6 +151,29 @@ export function applyHostedConfigPatch(
       }
       next.sonioxApiKey = trimmed;
     }
+  }
+
+  if (typeof body.ttsProvider === 'string') {
+    const raw = body.ttsProvider.trim().toLowerCase();
+    if (raw === 'soniox' || raw === 'inworld') {
+      next.ttsProvider = raw;
+    } else if (raw) {
+      throw new Error('Unsupported TTS provider.');
+    }
+  }
+
+  if (typeof body.inworldApiKey === 'string') {
+    const trimmed = body.inworldApiKey.trim();
+    if (trimmed) {
+      if (!isValidInworldApiKey(trimmed)) {
+        throw new Error('Enter a valid Inworld API key.');
+      }
+      next.inworldApiKey = trimmed;
+    }
+  }
+
+  if (typeof body.inworldModel === 'string' && body.inworldModel.trim()) {
+    next.inworldModel = normalizeInworldModel(body.inworldModel);
   }
 
   if (typeof body.ttsSpeed === 'number' && Number.isFinite(body.ttsSpeed)) {
@@ -158,10 +214,14 @@ export function toPublicHostedConfig(
   cfg: HostedServerConfig,
   storage = 'file',
 ): HostedServerPublicConfig {
-  const hasSonioxKey = isHostedConfigReady(cfg);
+  const hasSonioxKey = isValidSonioxApiKey(cfg.sonioxApiKey);
+  const hasInworldKey = isValidInworldApiKey(cfg.inworldApiKey);
   return {
-    configured: hasSonioxKey,
+    configured: isHostedConfigReady(cfg),
     hasSonioxKey,
+    ttsProvider: cfg.ttsProvider,
+    hasInworldKey,
+    inworldModel: cfg.inworldModel,
     ttsSpeed: cfg.ttsSpeed,
     languages: [...cfg.languages],
     accessToken: cfg.accessToken,
@@ -178,9 +238,15 @@ export function createHostedShareServer(
     ...resolveSonioxEndpointEnv({
       ...(options.env ?? process.env),
       SONIOX_API_KEY: cfg.sonioxApiKey,
+      TTS_PROVIDER: cfg.ttsProvider,
+      INWORLD_API_KEY: cfg.inworldApiKey,
+      INWORLD_TTS_MODEL: cfg.inworldModel,
       SONIOX_TTS_SPEED: String(cfg.ttsSpeed),
     }),
     apiKey: cfg.sonioxApiKey,
+    ttsProvider: cfg.ttsProvider,
+    inworldApiKey: cfg.inworldApiKey,
+    inworldModel: cfg.inworldModel,
     ttsSpeed: cfg.ttsSpeed,
   };
   return createShareServer({
@@ -257,7 +323,7 @@ export const ADMIN_HTML = `<!doctype html>
             <div class="subcard-head">
               <div class="subcard-title">
                 <span>Soniox</span>
-                <span class="chip">${SONIOX_CONFIG.STT_MODEL} · ${SONIOX_CONFIG.TTS_MODEL}</span>
+                <span id="soniox-models-chip" class="chip">${SONIOX_CONFIG.STT_MODEL} · ${SONIOX_CONFIG.TTS_MODEL}</span>
               </div>
               <span id="soniox-saved" class="saved-badge" hidden>Saved</span>
             </div>
@@ -265,6 +331,40 @@ export const ADMIN_HTML = `<!doctype html>
             <div class="field-row">
               <label for="soniox-key">API Key</label>
               <input id="soniox-key" type="password" autocomplete="off" placeholder="Soniox API key">
+            </div>
+
+            <div class="field-row">
+              <span id="tts-engine-label" class="field-label">Voice Engine (TTS)</span>
+              <div id="tts-engine" class="segmented speed-segments" role="radiogroup" aria-labelledby="tts-engine-label">
+                <label class="speed-option">
+                  <input type="radio" name="tts-engine" value="soniox" checked><span class="seg-btn">Soniox (Default)</span>
+                </label>
+                <label class="speed-option">
+                  <input type="radio" name="tts-engine" value="inworld"><span class="seg-btn">Inworld TTS-2</span>
+                </label>
+              </div>
+            </div>
+
+            <div id="inworld-section" class="inworld-box" hidden>
+              <div class="subcard-head">
+                <div class="subcard-title">
+                  <span>Inworld Realtime TTS-2</span>
+                </div>
+                <span id="inworld-saved" class="saved-badge" hidden>Saved</span>
+              </div>
+
+              <div class="field-row">
+                <label for="inworld-key">Inworld API Key</label>
+                <input id="inworld-key" type="password" autocomplete="off" placeholder="Inworld API key (Basic credential)">
+              </div>
+
+              <div class="field-row">
+                <label for="inworld-model">Model</label>
+                <select id="inworld-model">
+                  <option value="${INWORLD_CONFIG.TTS_MODEL_FLASH}">TTS-2 Flash · Ultra-fast (~$15/1M chars)</option>
+                  <option value="${INWORLD_CONFIG.TTS_MODEL_STANDARD}">TTS-2 · Best quality (~$25/1M chars)</option>
+                </select>
+              </div>
             </div>
 
             <div class="field-row">
@@ -401,6 +501,13 @@ h2 { margin: 0; font-size: 15px; font-weight: 600; }
   display: grid;
   gap: 10px;
 }
+.inworld-box {
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  padding: 10px 0;
+  display: grid;
+  gap: 10px;
+}
 .subcard-head {
   display: flex;
   align-items: center;
@@ -487,7 +594,7 @@ form { display: grid; gap: 12px; }
   gap: 4px 12px;
 }
 label, legend { font-size: 13px; font-weight: 500; color: var(--muted); }
-input[type='text'], input[type='password'], input[type='url'] {
+input[type='text'], input[type='password'], input[type='url'], select {
   width: 100%;
   min-width: 0;
   min-height: 34px;
@@ -498,8 +605,8 @@ input[type='text'], input[type='password'], input[type='url'] {
   border-radius: 7px;
   transition: border-color 0.12s ease;
 }
-input:hover:not(:disabled) { border-color: var(--border-strong); }
-input:focus-visible, button:focus-visible {
+input:hover:not(:disabled), select:hover:not(:disabled) { border-color: var(--border-strong); }
+input:focus-visible, select:focus-visible, button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -560,7 +667,7 @@ button:disabled { opacity: 0.48; cursor: not-allowed; }
   .token-group input { flex-basis: 100%; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .seg-btn, input, .btn-primary, .btn-secondary, .btn-danger {
+  .seg-btn, input, select, .btn-primary, .btn-secondary, .btn-danger {
     transition: none;
   }
 }
@@ -578,19 +685,32 @@ const copyTokenBtn = document.getElementById('copy-token');
 const rotateTokenBtn = document.getElementById('rotate-token');
 const form = document.getElementById('config-form');
 const storageBadge = document.getElementById('storage-badge');
+const sonioxModelsChip = document.getElementById('soniox-models-chip');
 const sonioxSaved = document.getElementById('soniox-saved');
 const sonioxInput = document.getElementById('soniox-key');
+const ttsEngineGroup = document.getElementById('tts-engine');
+const ttsEngineOptions = ttsEngineGroup && typeof ttsEngineGroup.querySelectorAll === 'function'
+  ? [...ttsEngineGroup.querySelectorAll('input')]
+  : [];
+const inworldSection = document.getElementById('inworld-section');
+const inworldSaved = document.getElementById('inworld-saved');
+const inworldInput = document.getElementById('inworld-key');
+const inworldModelSelect = document.getElementById('inworld-model');
 const speedGroup = document.getElementById('tts-speed');
 const speedCustom = document.getElementById('tts-speed-custom');
 const speedOptions = [...speedGroup.querySelectorAll('input')];
 const feedback = document.getElementById('form-feedback');
 const saveBtn = document.getElementById('save-btn');
 
+const DEFAULT_INWORLD_MODEL = '${INWORLD_CONFIG.DEFAULT_TTS_MODEL}';
+const STANDARD_INWORLD_MODEL = '${INWORLD_CONFIG.TTS_MODEL_STANDARD}';
 const baseUrl = location.href.replace(/\\/admin(?:\\/.*)?(?:[?#].*)?$/, '');
 serverUrlInput.value = baseUrl;
 
 let currentToken = '';
 let preferredSpeed = ${SONIOX_CONFIG.DEFAULT_TTS_SPEED};
+let activeVoiceEngine = 'soniox';
+let activeInworldModel = DEFAULT_INWORLD_MODEL;
 let configLoaded = false;
 let busy = false;
 let rotateArmed = false;
@@ -665,6 +785,23 @@ function renderSpeed() {
   }
 }
 
+function renderVoiceEngine() {
+  const isInworld = activeVoiceEngine === 'inworld';
+  for (const radio of ttsEngineOptions) {
+    radio.checked = radio.value === activeVoiceEngine;
+  }
+  if (inworldSection) inworldSection.hidden = !isInworld;
+  if (sonioxModelsChip) {
+    sonioxModelsChip.textContent = isInworld
+      ? '${SONIOX_CONFIG.STT_MODEL}'
+      : '${SONIOX_CONFIG.STT_MODEL} · ${SONIOX_CONFIG.TTS_MODEL}';
+  }
+  if (inworldModelSelect) {
+    inworldModelSelect.value =
+      activeInworldModel === STANDARD_INWORLD_MODEL ? STANDARD_INWORLD_MODEL : DEFAULT_INWORLD_MODEL;
+  }
+}
+
 function applyConfig(cfg) {
   currentToken = cfg.accessToken || '';
   accessTokenInput.value = currentToken;
@@ -686,6 +823,18 @@ function applyConfig(cfg) {
     ? 'Saved (enter to replace)'
     : 'Soniox API key';
 
+  activeVoiceEngine = cfg.ttsProvider === 'inworld' ? 'inworld' : 'soniox';
+  activeInworldModel =
+    cfg.inworldModel === STANDARD_INWORLD_MODEL ? STANDARD_INWORLD_MODEL : DEFAULT_INWORLD_MODEL;
+  if (inworldSaved) inworldSaved.hidden = !cfg.hasInworldKey;
+  if (inworldInput) {
+    inworldInput.value = '';
+    inworldInput.placeholder = cfg.hasInworldKey
+      ? 'Saved (enter to replace)'
+      : 'Inworld API key (Basic credential)';
+  }
+  renderVoiceEngine();
+
   preferredSpeed = Number(cfg.ttsSpeed) || ${SONIOX_CONFIG.DEFAULT_TTS_SPEED};
   renderSpeed();
 
@@ -695,6 +844,24 @@ function applyConfig(cfg) {
 speedGroup.addEventListener('change', (event) => {
   if (event.target.checked) preferredSpeed = Number(event.target.value);
 });
+
+if (ttsEngineGroup) {
+  ttsEngineGroup.addEventListener('change', (event) => {
+    if (event.target && event.target.checked) {
+      activeVoiceEngine = event.target.value === 'inworld' ? 'inworld' : 'soniox';
+      renderVoiceEngine();
+    }
+  });
+}
+
+if (inworldModelSelect) {
+  inworldModelSelect.addEventListener('change', () => {
+    activeInworldModel =
+      inworldModelSelect.value === STANDARD_INWORLD_MODEL
+        ? STANDARD_INWORLD_MODEL
+        : DEFAULT_INWORLD_MODEL;
+  });
+}
 
 async function copyText(text, btn) {
   if (!text) return;
@@ -779,9 +946,12 @@ form.addEventListener('submit', async (e) => {
   setFeedback('');
   try {
     const payload = {
+      ttsProvider: activeVoiceEngine,
+      inworldModel: activeInworldModel,
       ttsSpeed: preferredSpeed,
     };
     if (sonioxInput.value.trim()) payload.sonioxApiKey = sonioxInput.value.trim();
+    if (inworldInput && inworldInput.value.trim()) payload.inworldApiKey = inworldInput.value.trim();
 
     const data = await fetchJson('./api/config', {
       method: 'POST',
@@ -790,7 +960,7 @@ form.addEventListener('submit', async (e) => {
     });
     if (!data) return;
     applyConfig(data);
-    setFeedback(data.configured ? 'Saved.' : 'Saved — add API key to start.');
+    setFeedback(data.configured ? 'Saved.' : 'Saved — add required API key to start.');
   } catch (err) {
     setFeedback((err && err.message) || 'Could not save.', true);
   } finally {

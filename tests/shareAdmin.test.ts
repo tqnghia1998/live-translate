@@ -73,6 +73,17 @@ async function loadAdminUi(
     label.querySelector = (selector: string) => (selector === 'input' ? radio : caption);
   }
   speedGroup.querySelectorAll = () => radios;
+
+  const ttsEngineGroup = get('tts-engine');
+  const engineRadios = [...ADMIN_HTML.matchAll(/<input type="radio" name="tts-engine"([^>]*)>/g)].map(
+    ([, attrs]) =>
+      element({
+        value: attrs.match(/value="([^"]+)"/)?.[1] ?? '',
+        checked: attrs.includes('checked'),
+      }),
+  );
+  ttsEngineGroup.querySelectorAll = () => engineRadios;
+
   const form = get('config-form');
 
   const posts: Record<string, unknown>[] = [];
@@ -109,9 +120,15 @@ async function loadAdminUi(
           ok: true,
           status: 200,
           async json() {
+            const hasSonioxKey = Boolean(config.hasSonioxKey || last.sonioxApiKey);
+            const ttsProvider = (last.ttsProvider ?? config.ttsProvider ?? 'soniox') as string;
+            const hasInworldKey = Boolean(config.hasInworldKey || last.inworldApiKey);
             return {
-              configured: Boolean(config.hasSonioxKey || last.sonioxApiKey),
-              hasSonioxKey: Boolean(config.hasSonioxKey || last.sonioxApiKey),
+              configured: hasSonioxKey && (ttsProvider !== 'inworld' || hasInworldKey),
+              hasSonioxKey,
+              ttsProvider,
+              hasInworldKey,
+              inworldModel: last.inworldModel ?? config.inworldModel ?? 'inworld-tts-2-flash',
               languages: ['en'],
               accessToken: 'token_1234567890123456789012',
               storage: 'file',
@@ -145,14 +162,23 @@ async function loadAdminUi(
       for (const option of radios) option.checked = option === radio;
       speedGroup.fire('change', { target: radio });
     },
+    chooseEngine: (value: 'soniox' | 'inworld') => {
+      const radio = engineRadios.find((option) => option.value === value);
+      if (!radio) throw new Error(`missing engine ${value}`);
+      for (const option of engineRadios) option.checked = option === radio;
+      ttsEngineGroup.fire('change', { target: radio });
+    },
     save: () => form.fire('submit', { preventDefault() {} }),
   };
 }
 
 describe('share hosted admin config', () => {
-  it('normalizes empty, env, and legacy multi-provider configs to Soniox-only with distinct tokens', () => {
+  it('normalizes empty, env, and legacy multi-provider configs to Soniox + optional Inworld TTS-2 with distinct tokens', () => {
     const empty = normalizeHostedConfig(null, {});
     expect(empty.sonioxApiKey).toBe('');
+    expect(empty.ttsProvider).toBe('soniox');
+    expect(empty.inworldApiKey).toBe('');
+    expect(empty.inworldModel).toBe('inworld-tts-2-flash');
     expect(empty.ttsSpeed).toBe(1.15);
     expect(empty.languages).toEqual(['vi', 'zh']);
     expect(isHostedConfigReady(empty)).toBe(false);
@@ -176,15 +202,20 @@ describe('share hosted admin config', () => {
       {},
     );
     expect(fromLegacy.sonioxApiKey).toBe('soniox-live-key-123');
+    expect(fromLegacy.ttsProvider).toBe('soniox');
+    expect(fromLegacy.inworldModel).toBe('inworld-tts-2-flash');
     expect(fromLegacy.ttsSpeed).toBe(1.3);
     expect(fromLegacy.languages).toEqual(['en', 'vi']);
     expect(Object.keys(fromLegacy).sort()).toEqual([
       'accessToken',
+      'inworldApiKey',
+      'inworldModel',
       'languages',
       'listenerToken',
       'ownerToken',
       'publisherToken',
       'sonioxApiKey',
+      'ttsProvider',
       'ttsSpeed',
     ]);
     expect(new Set([
@@ -194,24 +225,51 @@ describe('share hosted admin config', () => {
       fromLegacy.listenerToken,
     ]).size).toBe(4);
     expect(isHostedConfigReady(fromLegacy)).toBe(true);
+
+    // Env defaults for Inworld
+    const fromEnv = normalizeHostedConfig(null, {
+      SONIOX_API_KEY: 'snx-env-key',
+      TTS_PROVIDER: 'inworld',
+      INWORLD_API_KEY: 'inw-env-key',
+      INWORLD_TTS_MODEL: 'inworld-tts-2',
+    });
+    expect(fromEnv.ttsProvider).toBe('inworld');
+    expect(fromEnv.inworldApiKey).toBe('inw-env-key');
+    expect(fromEnv.inworldModel).toBe('inworld-tts-2');
+    expect(isHostedConfigReady(fromEnv)).toBe(true);
   });
 
-  it('validates and applies patches without mutating saved secrets on empty key input', () => {
-    const base = normalizeHostedConfig({ sonioxApiKey: 'saved-soniox-key', ttsSpeed: 1.15, languages: ['vi'] }, {});
+  it('validates and applies patches (including Inworld TTS-2) without mutating saved secrets on empty key input', () => {
+    const base = normalizeHostedConfig(
+      { sonioxApiKey: 'saved-soniox-key', inworldApiKey: 'saved-inworld-key', ttsSpeed: 1.15, languages: ['vi'] },
+      {},
+    );
 
     expect(() => applyHostedConfigPatch(base, { sonioxApiKey: 'your_soniox_api_key_here' })).toThrow(
       /valid Soniox API key/i,
+    );
+    expect(() => applyHostedConfigPatch(base, { inworldApiKey: 'your_inworld_api_key_here' })).toThrow(
+      /valid Inworld API key/i,
+    );
+    expect(() => applyHostedConfigPatch(base, { ttsProvider: 'elevenlabs' })).toThrow(
+      /Unsupported TTS provider/i,
     );
     expect(() => applyHostedConfigPatch(base, { languages: ['xx'] })).toThrow(/at least one supported language/i);
 
     const updated = applyHostedConfigPatch(base, {
       sonioxApiKey: '   ',
+      inworldApiKey: '   ',
+      ttsProvider: 'inworld',
+      inworldModel: 'inworld-tts-2',
       ttsSpeed: 1.3,
       languages: ['en', 'zh'],
       translationMode: 'gemini-sts',
       geminiApiKey: 'ignored',
     });
     expect(updated.sonioxApiKey).toBe('saved-soniox-key');
+    expect(updated.inworldApiKey).toBe('saved-inworld-key');
+    expect(updated.ttsProvider).toBe('inworld');
+    expect(updated.inworldModel).toBe('inworld-tts-2');
     expect(updated.ttsSpeed).toBe(1.3);
     expect(updated.languages).toEqual(['en', 'zh']);
     expect('geminiApiKey' in updated).toBe(false);
@@ -219,7 +277,15 @@ describe('share hosted admin config', () => {
   });
 
   it('rotates accessToken cleanly and never leaks secrets in public view', () => {
-    const base = normalizeHostedConfig({ sonioxApiKey: 'secret-key-xyz' }, {});
+    const base = normalizeHostedConfig(
+      {
+        sonioxApiKey: 'secret-key-xyz',
+        ttsProvider: 'inworld',
+        inworldApiKey: 'secret-inworld-key',
+        inworldModel: 'inworld-tts-2',
+      },
+      {},
+    );
     const rotated = rotateHostedAccessToken(base);
     expect(rotated.accessToken).not.toBe(base.accessToken);
     expect(rotated.ownerToken).toBe(base.ownerToken);
@@ -230,20 +296,39 @@ describe('share hosted admin config', () => {
     expect(view).toEqual({
       configured: true,
       hasSonioxKey: true,
+      ttsProvider: 'inworld',
+      hasInworldKey: true,
+      inworldModel: 'inworld-tts-2',
       ttsSpeed: 1.15,
       languages: ['vi', 'zh'],
       accessToken: rotated.accessToken,
       storage: 'redis',
     });
     expect('sonioxApiKey' in view).toBe(false);
+    expect('inworldApiKey' in view).toBe(false);
     expect('ownerToken' in view).toBe(false);
   });
 
-  it('creates a share server only when Soniox key is configured', async () => {
+  it('creates a share server only when required provider keys are configured', async () => {
     const unconfigured = normalizeHostedConfig(null, {});
     expect(createHostedShareServer(unconfigured, { publicOrigin: 'https://example.test' })).toBeNull();
 
-    const configured = normalizeHostedConfig({ sonioxApiKey: 'valid-soniox-key', languages: ['en'] }, {});
+    const missingInworldKey = normalizeHostedConfig(
+      { sonioxApiKey: 'valid-soniox-key', ttsProvider: 'inworld', languages: ['en'] },
+      {},
+    );
+    expect(isHostedConfigReady(missingInworldKey)).toBe(false);
+    expect(createHostedShareServer(missingInworldKey, { publicOrigin: 'https://example.test' })).toBeNull();
+
+    const configured = normalizeHostedConfig(
+      {
+        sonioxApiKey: 'valid-soniox-key',
+        ttsProvider: 'inworld',
+        inworldApiKey: 'valid-inworld-key',
+        languages: ['en'],
+      },
+      {},
+    );
     const hosted = createHostedShareServer(configured, { publicOrigin: 'https://example.test' });
     expect(hosted).not.toBeNull();
     await hosted!.close();
@@ -251,14 +336,18 @@ describe('share hosted admin config', () => {
 });
 
 describe('share hosted admin UI', () => {
-  it('renders Soniox-only controls without Gemini, Cartesia, or ElevenLabs', () => {
+  it('renders Soniox + optional Inworld TTS-2 controls without Gemini, Cartesia, ElevenLabs, or server-wide Glossary', () => {
     expect(ADMIN_HTML).toMatch(/id="tts-speed-label"[^>]*>Default Voice Speed</);
     expect(ADMIN_HTML).toMatch(/id="tts-speed"[^>]*role="radiogroup" aria-labelledby="tts-speed-label"/);
     expect(ADMIN_HTML).toMatch(/type="radio" name="tts-speed" value="1\.15" checked/);
+    expect(ADMIN_HTML).toContain('id="tts-engine"');
+    expect(ADMIN_HTML).toContain('id="inworld-key"');
+    expect(ADMIN_HTML).toContain('id="inworld-model"');
+    expect(ADMIN_HTML).not.toContain('id="glossary-heading"');
     expect(ADMIN_HTML).not.toContain('Room Languages');
     expect(ADMIN_HTML).not.toContain('name="languages"');
-    expect(ADMIN_HTML).not.toMatch(/gemini|cartesia|elevenlabs|translationMode|ttsProvider/i);
-    expect(ADMIN_JS).not.toMatch(/gemini|cartesia|elevenlabs|translationMode|ttsProvider/i);
+    expect(ADMIN_HTML).not.toMatch(/gemini|cartesia|elevenlabs|translationMode/i);
+    expect(ADMIN_JS).not.toMatch(/gemini|cartesia|elevenlabs|translationMode/i);
     expect(ADMIN_CSS.length).toBeGreaterThan(100);
     expect(ADMIN_FAVICON_PNG.subarray(0, 8)).toEqual(
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
@@ -286,23 +375,37 @@ describe('share hosted admin UI', () => {
     expect(inflateSync(Buffer.concat(idatChunks)).length).toBe(128 * (1 + 128 * 4));
   });
 
-  it('preserves a saved custom speed and submits preset speeds as numbers', async () => {
+  it('preserves a saved custom speed and submits TTS engine and Inworld model', async () => {
     const admin = await loadAdminUi({ ttsSpeed: 0.95, hasSonioxKey: true, languages: ['en'] });
     expect(admin.customLabel.hidden).toBe(false);
     expect(admin.custom.disabled).toBe(false);
     expect(admin.checkedSpeed()).toBe('0.95');
     expect(admin.get('status-pill').dataset.state).toBe('ready');
+    expect(admin.get('inworld-section').hidden).toBe(true);
 
     await admin.save();
     expect(admin.posts).toHaveLength(1);
-    expect(admin.posts[0]).toEqual({ ttsSpeed: 0.95 });
+    expect(admin.posts[0]).toEqual({
+      ttsProvider: 'soniox',
+      inworldModel: 'inworld-tts-2-flash',
+      ttsSpeed: 0.95,
+    });
 
     admin.chooseSpeed('1.3');
+    admin.chooseEngine('inworld');
+    expect(admin.get('inworld-section').hidden).toBe(false);
     admin.get('soniox-key').value = 'new-soniox-key';
+    admin.get('inworld-key').value = 'new-inworld-key';
+    admin.get('inworld-model').value = 'inworld-tts-2';
+    admin.get('inworld-model').fire('change');
+
     await admin.save();
     expect(admin.posts[1]).toEqual({
+      ttsProvider: 'inworld',
+      inworldModel: 'inworld-tts-2',
       ttsSpeed: 1.3,
       sonioxApiKey: 'new-soniox-key',
+      inworldApiKey: 'new-inworld-key',
     });
     expect(admin.checkedSpeed()).toBe('1.3');
   });

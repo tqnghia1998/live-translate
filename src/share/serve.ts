@@ -4,6 +4,7 @@ import dotenv from 'dotenv';
 import {
   clampTtsSpeed,
   isSupportedLanguage,
+  isValidInworldApiKey,
   isValidSonioxApiKey,
   resolveSonioxEndpointEnv,
 } from '../config/constants';
@@ -51,6 +52,9 @@ export function startShareServerFromEnv(env: NodeJS.ProcessEnv = process.env): R
   const endpointConfig = resolveSonioxEndpointEnv(env);
   if (!isValidSonioxApiKey(endpointConfig.apiKey)) {
     throw new Error('Set SONIOX_API_KEY on the sharing server.');
+  }
+  if (endpointConfig.ttsProvider === 'inworld' && !isValidInworldApiKey(endpointConfig.inworldApiKey)) {
+    throw new Error('Set INWORLD_API_KEY on the sharing server when TTS_PROVIDER=inworld.');
   }
 
   const host = env.SHARE_HOST || env.HOST || '127.0.0.1';
