@@ -7,18 +7,40 @@ import {
   isValidSonioxApiKey,
   resolveSonioxEndpointEnv,
 } from '../config/constants';
+import {
+  ADMIN_CSS,
+  ADMIN_FAVICON_PNG,
+  ADMIN_HTML,
+  ADMIN_JS,
+  applyHostedConfigPatch,
+  createHostedShareServer,
+  isHostedConfigReady,
+  normalizeHostedConfig,
+  rotateHostedAccessToken,
+  toPublicHostedConfig,
+} from './admin';
 import { parseServerBaseUrl } from './protocol';
 import { createShareServer } from './server';
 import { sonioxTranslation } from './translation';
 
 export {
+  ADMIN_CSS,
+  ADMIN_FAVICON_PNG,
+  ADMIN_HTML,
+  ADMIN_JS,
+  applyHostedConfigPatch,
   clampTtsSpeed,
+  createHostedShareServer,
   createShareServer,
+  isHostedConfigReady,
   isSupportedLanguage,
   isValidSonioxApiKey,
+  normalizeHostedConfig,
   parseServerBaseUrl,
   resolveSonioxEndpointEnv,
+  rotateHostedAccessToken,
   sonioxTranslation,
+  toPublicHostedConfig,
 };
 
 export function startShareServerFromEnv(env: NodeJS.ProcessEnv = process.env): ReturnType<typeof createShareServer> {
