@@ -35,8 +35,6 @@ class FakeSocket extends EventEmitter {
   }
 }
 
-const geminiConfig = { apiKey: '', translationMode: 'gemini-sts', geminiApiKey: 'test-key' } as const;
-
 describe('shared provider lifecycle', () => {
   let session: TranslationSession | undefined;
 
@@ -66,34 +64,10 @@ describe('shared provider lifecycle', () => {
     return { sockets, status, audio };
   }
 
-  it.each([false, true])('keeps the Gemini resumption handle after a drop (personal=%s)', async (personal) => {
-    const { sockets, status } = start(geminiConfig, personal);
-    await vi.advanceTimersByTimeAsync(0);
-    sockets[0].receive({ setupComplete: {} });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(status).toHaveBeenLastCalledWith('ready', { ttsProvider: 'gemini-sts' });
-    sockets[0].receive({ sessionResumptionUpdate: { newHandle: 'resume-here', resumable: true } });
-
-    sockets[0].emit('error', new Error('read ECONNRESET'));
-    await vi.advanceTimersByTimeAsync(10);
-    expect(status).not.toHaveBeenCalledWith('unavailable');
-    expect(sockets[0].readyState).toBe(1);
-    sockets[0].close(1006);
-    expect(status).toHaveBeenLastCalledWith('connecting');
-
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(sockets).toHaveLength(2);
-    expect(sockets[1].sent[0]).toMatchObject({ setup: { sessionResumption: { handle: 'resume-here' } } });
-    expect(status).toHaveBeenLastCalledWith('connecting');
-    sockets[1].receive({ setupComplete: {} });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(status).toHaveBeenLastCalledWith('ready', { ttsProvider: 'gemini-sts' });
-  });
-
   it.each([false, true])('keeps Soniox rolling STT context and the TTS socket (personal=%s)', async (personal) => {
     const { sockets, status } = start({ apiKey: 'test-key' }, personal);
     await vi.advanceTimersByTimeAsync(0);
-    expect(status).toHaveBeenLastCalledWith('ready', { ttsProvider: 'soniox' });
+    expect(status).toHaveBeenLastCalledWith('ready');
     const stt = sockets.find((socket) => socket.sent[0]?.model === 'stt-rt-v6')!;
     const tts = sockets.find((socket) => socket !== stt)!;
     stt.receive({
@@ -109,32 +83,13 @@ describe('shared provider lifecycle', () => {
     expect(sockets).toHaveLength(3);
     expect(sockets[2].sent[0]).toMatchObject({ context: { text: 'Bonjour.' } });
     expect(tts.readyState).toBe(1);
-    expect(status).toHaveBeenLastCalledWith('ready', { ttsProvider: 'soniox' });
-  });
-
-  it('reconnects after a Gemini session error without waiting for the provider to close', async () => {
-    const { sockets, status } = start(geminiConfig);
-    await vi.advanceTimersByTimeAsync(0);
-    sockets[0].receive({ setupComplete: {} });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(status).toHaveBeenLastCalledWith('ready', { ttsProvider: 'gemini-sts' });
-    sockets[0].receive({ sessionResumptionUpdate: { newHandle: 'resume-here', resumable: true } });
-
-    sockets[0].receive({ error: { code: 503, status: 'UNAVAILABLE', message: 'Try again later' } });
-    expect(status).toHaveBeenLastCalledWith('connecting');
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(sockets).toHaveLength(2);
-    expect(sockets[1].sent[0]).toMatchObject({ setup: { sessionResumption: { handle: 'resume-here' } } });
-    sockets[1].receive({ setupComplete: {} });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(status).toHaveBeenLastCalledWith('ready', { ttsProvider: 'gemini-sts' });
-    expect(status).not.toHaveBeenCalledWith('unavailable');
+    expect(status).toHaveBeenLastCalledWith('ready');
   });
 
   it.each([503, 408])('replaces only TTS after a Soniox session error (%s) without a peer close reply', async (errorCode) => {
     const { sockets, status } = start({ apiKey: 'test-key' });
     await vi.advanceTimersByTimeAsync(0);
-    expect(status).toHaveBeenLastCalledWith('ready', { ttsProvider: 'soniox' });
+    expect(status).toHaveBeenLastCalledWith('ready');
     const stt = sockets.find((socket) => socket.sent[0]?.model === 'stt-rt-v6')!;
     const tts = sockets.find((socket) => socket !== stt)!;
     tts.withholdCloseReply = true;
@@ -145,14 +100,14 @@ describe('shared provider lifecycle', () => {
     expect(sockets).toHaveLength(3);
     expect(stt.readyState).toBe(1);
     expect(tts.readyState).toBe(3);
-    expect(status).toHaveBeenLastCalledWith('ready', { ttsProvider: 'soniox' });
+    expect(status).toHaveBeenLastCalledWith('ready');
     expect(status).not.toHaveBeenCalledWith('unavailable');
   });
 
   it('does not reconnect after a terminal Soniox TTS session error', async () => {
     const { sockets, status } = start({ apiKey: 'test-key' });
     await vi.advanceTimersByTimeAsync(0);
-    expect(status).toHaveBeenLastCalledWith('ready', { ttsProvider: 'soniox' });
+    expect(status).toHaveBeenLastCalledWith('ready');
     const tts = sockets.find((socket) => socket.sent.length === 0)!;
 
     tts.receive({ error_code: 401, error_message: 'Credential rejected' });
@@ -180,31 +135,30 @@ describe('shared provider lifecycle', () => {
 
     await vi.advanceTimersByTimeAsync(2000);
     expect(sockets).toHaveLength(2);
-    expect(status).toHaveBeenLastCalledWith('ready', { ttsProvider: 'soniox' });
+    expect(status).toHaveBeenLastCalledWith('ready');
   });
 
   it('still replaces a pipeline when its initial setup fails transiently', async () => {
-    const { sockets, status } = start(geminiConfig);
-    await vi.advanceTimersByTimeAsync(0);
+    const { sockets, status } = start({ apiKey: 'test-key' });
     sockets[0].close(1011, 'Temporary setup failure');
     await vi.advanceTimersByTimeAsync(0);
     expect(status).toHaveBeenLastCalledWith('unavailable');
 
     await vi.advanceTimersByTimeAsync(1000);
-    expect(sockets).toHaveLength(2);
-    expect(status).toHaveBeenLastCalledWith('connecting');
+    expect(sockets.length).toBeGreaterThanOrEqual(3);
+    expect(status).toHaveBeenCalledWith('connecting');
+    expect(status).toHaveBeenLastCalledWith('ready');
   });
 
   it('stops retrying when an established session is closed for authentication failure', async () => {
-    const { sockets, status } = start(geminiConfig);
+    const { sockets, status } = start({ apiKey: 'test-key' });
     await vi.advanceTimersByTimeAsync(0);
-    sockets[0].receive({ setupComplete: {} });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(status).toHaveBeenLastCalledWith('ready', { ttsProvider: 'gemini-sts' });
+    expect(status).toHaveBeenLastCalledWith('ready');
+    const tts = sockets.find((socket) => socket.sent.length === 0)!;
 
-    sockets[0].close(1008, 'API key rejected');
+    tts.receive({ error_code: 401, error_message: 'API key rejected' });
     expect(status).toHaveBeenLastCalledWith('unavailable');
     await vi.advanceTimersByTimeAsync(2000);
-    expect(sockets).toHaveLength(1);
+    expect(sockets).toHaveLength(2);
   });
 });

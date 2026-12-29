@@ -16,12 +16,11 @@ into the call. Leave the original call audio audible, and use headphones.
 3. In Electron, open **Settings > Engine & Keys**, choose **Translation Server**,
    and save the server address and access token to use server credentials when
    pressing **Start** (shared rooms use the same saved server). To use your own
-   Soniox or Gemini credentials instead, choose **Own API Keys** in the same
+   Soniox API key instead, choose **Own API Keys** in the same
    tab. **Rooms** also links straight to this view via **Set up in Settings** /
    **Manage in Settings**. Personal streams can use local video, source timing,
    and same-language passthrough. The server reads the same shared env config
-   (`resolveSonioxEndpointEnv`) for Soniox/Cartesia TTS, voice ID, models, and
-   default speed.
+   (`resolveSonioxEndpointEnv`) for Soniox API key and default TTS speed.
 
 For callers on other machines, set `SHARE_ORIGIN` to your HTTPS origin. Put the
 backend behind an HTTPS reverse proxy that forwards WebSocket upgrades and
@@ -85,7 +84,7 @@ contain 24 kHz mono signed Int16LE PCM as base64.
 
 | Path | Opening message | Audio and control |
 | --- | --- | --- |
-| `/v1/translate` | `{"type":"start","token":"…","language":"vi","rawPassthrough":true}` | Each binary frame is an 8-byte little-endian desktop epoch timestamp (`float64` milliseconds) plus 640 bytes of PCM. Control messages include `configure`, `onset`, `setLanguage`, and `resetSpeakers`. Replies include `provider` (with active `ttsProvider`), `language`, `audio`, `subtitle`, `same-language`, `telemetry`, and `fallback`. The audio reply includes mapped source timing when available. |
+| `/v1/translate` | `{"type":"start","token":"…","language":"vi","rawPassthrough":true}` | Each binary frame is an 8-byte little-endian desktop epoch timestamp (`float64` milliseconds) plus 640 bytes of PCM. Control messages include `configure`, `onset`, `setLanguage`, and `resetSpeakers`. Replies include `provider`, `language`, `audio`, `subtitle`, `same-language`, and `telemetry`. The audio reply includes mapped source timing when available. |
 | `/stream` | `{"type":"create","token":"…","languages":["vi","zh"]}` | Returns a room ID and separate owner, listener, and publisher tokens. This request does not start translation. |
 | `/stream` | `{"type":"join","room":"…","token":"…","role":"listen","language":"vi"}` | Returns channel state and live audio, scoped by generation. |
 | `/stream` | `join` with `role:"publish"`, `consent:true`, and `speaking:"listen-only"` or `"target-language"` | Wait for a `grant`. Binary frames carry a 4-byte generation and 4-byte sequence (`uint32` LE), then PCM. |

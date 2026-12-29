@@ -1,12 +1,8 @@
 import type { AppInfo } from '../audio/appDiscovery';
 import type { RememberedApp, VideoPreset } from '../config/capturePreferences';
 import {
-  ELEVENLABS_CONFIG,
-  GEMINI_CONFIG,
   type SupportedLanguage,
-  type TranslationMode,
   type TranslationTerm,
-  type TtsProvider,
 } from '../config/constants';
 import type { UsageSnapshot } from '../soniox/usageTracker';
 import type { RoomAudio, RoomSnapshot } from '../share/desktopRooms';
@@ -1203,62 +1199,20 @@ export class MediaController {
   }
 
   async saveCredentials(params: {
-    translationMode: TranslationMode;
     apiKey?: string;
-    ttsProvider: TtsProvider;
-    cartesiaApiKey?: string;
-    elevenLabsApiKey?: string;
-    elevenLabsBaseUrl?: string;
-    elevenLabsModel?: string;
-    elevenLabsVoiceId?: string;
-    geminiApiKey?: string;
-    geminiBaseUrl?: string;
-    geminiModel?: string;
-    geminiVoice?: string;
     ttsSpeed: number;
     translationTerms?: TranslationTerm[];
   }): Promise<boolean> {
     const key = params.apiKey?.trim() || '';
-    const cartesiaKey = params.cartesiaApiKey?.trim() || '';
-    const elevenLabsKey = params.elevenLabsApiKey?.trim() || '';
-    const geminiKey = params.geminiApiKey?.trim() || '';
 
-    if (!this.state?.useServer) {
-      if (params.translationMode === 'gemini-sts') {
-        if (!geminiKey && !this.state?.hasGeminiKey) {
-          this.showToast('warn', 'Enter your Gemini API key to use Gemini Live STS.');
-          return false;
-        }
-      } else {
-        if (!key && !this.state?.hasApiKey) {
-          this.showToast('warn', 'Enter your Soniox API key first.');
-          return false;
-        }
-        if (params.ttsProvider === 'cartesia' && !cartesiaKey && !this.state?.hasCartesiaKey) {
-          this.showToast('warn', 'Enter your Cartesia API key to use Cartesia Sonic 3.6.');
-          return false;
-        }
-        if (params.ttsProvider === 'elevenlabs' && !elevenLabsKey && !this.state?.hasElevenLabsKey) {
-          this.showToast('warn', 'Enter your ElevenLabs API key to use ElevenLabs.');
-          return false;
-        }
-      }
+    if (!this.state?.useServer && !key && !this.state?.hasApiKey) {
+      this.showToast('warn', 'Enter your Soniox API key first.');
+      return false;
     }
 
     try {
       const res = await this.api.setCredentials({
-        translationMode: params.translationMode,
         apiKey: key || undefined,
-        ttsProvider: params.ttsProvider,
-        cartesiaApiKey: cartesiaKey || undefined,
-        elevenLabsApiKey: elevenLabsKey || undefined,
-        elevenLabsBaseUrl: params.elevenLabsBaseUrl?.trim() || ELEVENLABS_CONFIG.DEFAULT_BASE_URL,
-        elevenLabsModel: params.elevenLabsModel?.trim() || ELEVENLABS_CONFIG.DEFAULT_MODEL,
-        elevenLabsVoiceId: params.elevenLabsVoiceId?.trim() ?? '',
-        geminiApiKey: geminiKey || undefined,
-        geminiBaseUrl: params.geminiBaseUrl?.trim() || GEMINI_CONFIG.DEFAULT_BASE_URL,
-        geminiModel: params.geminiModel?.trim() || GEMINI_CONFIG.DEFAULT_MODEL,
-        geminiVoice: params.geminiVoice?.trim() || GEMINI_CONFIG.DEFAULT_VOICE,
         ttsSpeed: params.ttsSpeed,
         ...(params.translationTerms !== undefined
           ? { translationTerms: params.translationTerms }
@@ -1606,9 +1560,6 @@ export class MediaController {
     this.lastRunningState = snapshot.running;
     this.lastPausedState = Boolean(snapshot.paused);
 
-    const activeProvider = snapshot.activeTtsProvider ??
-      (snapshot.translationMode === 'gemini-sts' ? 'gemini-sts' : snapshot.ttsProvider ?? 'soniox');
-
     if (!snapshot.running) {
       this.resetActivePlaybackState();
       if (wasRunning || this.isVideoRelayActive()) {
@@ -1622,7 +1573,6 @@ export class MediaController {
       this.stageMessage = 'Translation paused.';
     } else if (!snapshot.paused && wasPaused) {
       this.lipSyncMath.resetForNewRun(true);
-      this.lipSyncMath.setProviderPrior(activeProvider);
       if (this.cinemaOpen) {
         this.primeCinemaAudioDelay();
       }
@@ -1633,7 +1583,6 @@ export class MediaController {
         this.updateSyncStatusTooltip();
       }
     } else if (!wasRunning && !snapshot.paused && this.cinemaOpen && this.selectedApp) {
-      this.lipSyncMath.setProviderPrior(activeProvider);
       this.lipSyncMath.resetForNewRun(true);
       this.primeCinemaAudioDelay();
       this.audioEngine.warmUp();
@@ -1641,10 +1590,7 @@ export class MediaController {
     } else if (!wasRunning && !snapshot.paused && !this.cinemaOpen) {
       this.audioEngine.setBackgroundDelayMs(25);
       this.audioEngine.warmUp();
-      this.lipSyncMath.setProviderPrior(activeProvider);
       this.updateSyncStatusTooltip();
-    } else if (snapshot.running && !snapshot.paused) {
-      this.lipSyncMath.setProviderPrior(activeProvider);
     }
 
     this.emitChange();

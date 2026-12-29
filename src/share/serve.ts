@@ -3,20 +3,9 @@ import { randomBytes } from 'node:crypto';
 import dotenv from 'dotenv';
 import {
   clampTtsSpeed,
-  ELEVENLABS_CONFIG,
-  ELEVENLABS_MODELS,
-  GEMINI_CONFIG,
-  GEMINI_VOICES,
   isEndpointConfigured,
   isSupportedLanguage,
-  isValidCartesiaApiKey,
-  isValidElevenLabsApiKey,
-  isValidElevenLabsVoiceId,
-  isValidGeminiApiKey,
   isValidSonioxApiKey,
-  normalizeApiBaseUrl,
-  parseTranslationModeEnv,
-  parseTtsProviderEnv,
   resolveSonioxEndpointEnv,
 } from '../config/constants';
 import { parseServerBaseUrl } from './protocol';
@@ -26,21 +15,10 @@ import { sonioxTranslation } from './translation';
 export {
   clampTtsSpeed,
   createShareServer,
-  ELEVENLABS_CONFIG,
-  ELEVENLABS_MODELS,
-  GEMINI_CONFIG,
-  GEMINI_VOICES,
   isEndpointConfigured,
   isSupportedLanguage,
-  isValidCartesiaApiKey,
-  isValidElevenLabsApiKey,
-  isValidElevenLabsVoiceId,
-  isValidGeminiApiKey,
   isValidSonioxApiKey,
-  normalizeApiBaseUrl,
   parseServerBaseUrl,
-  parseTranslationModeEnv,
-  parseTtsProviderEnv,
   resolveSonioxEndpointEnv,
   sonioxTranslation,
 };
@@ -52,11 +30,7 @@ export function startShareServerFromEnv(env: NodeJS.ProcessEnv = process.env): R
 
   const endpointConfig = resolveSonioxEndpointEnv(env);
   if (!isEndpointConfigured(endpointConfig)) {
-    throw new Error(
-      endpointConfig.translationMode === 'gemini-sts'
-        ? 'Set GEMINI_API_KEY on the sharing server.'
-        : 'Set SONIOX_API_KEY on the sharing server.'
-    );
+    throw new Error('Set SONIOX_API_KEY on the sharing server.');
   }
 
   const host = env.SHARE_HOST || env.HOST || '127.0.0.1';

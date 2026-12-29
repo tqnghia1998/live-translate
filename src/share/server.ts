@@ -110,10 +110,10 @@ export function createShareServer(options: ShareOptions) {
           if (isCurrent() && provider === 'ready') {
             broadcast({ type: 'audio', generation, pcm: pcm24k.toString('base64'), phraseStart, text });
           }
-        }, (status, meta) => {
+        }, (status) => {
           if (!isCurrent()) return;
           provider = status;
-          broadcast({ type: 'provider', status, ...(meta?.ttsProvider ? { ttsProvider: meta.ttsProvider } : {}) });
+          broadcast({ type: 'provider', status });
         });
       } catch {
         provider = 'unavailable';
@@ -314,9 +314,9 @@ export function createShareServer(options: ShareOptions) {
             send(ws, { type: 'audio', pcm: event.pcm24k.toString('base64'), phraseStart: event.phraseStart,
               streamId: event.streamId, direction: event.direction, text: event.text, epoch: personalEpoch,
               sourceAt: typeof event.latencyMs === 'number' ? localTime(Date.now() - event.latencyMs) : undefined });
-          }, (status, meta) => {
+          }, (status) => {
             personalProvider = status;
-            send(ws, { type: 'provider', status, ...(meta?.ttsProvider ? { ttsProvider: meta.ttsProvider } : {}) });
+            send(ws, { type: 'provider', status });
           }, {
             ...parseTranslationControls(msg),
             transcript: (kind, evt) => send(ws, { type: 'subtitle', kind, epoch: personalEpoch,
@@ -326,7 +326,6 @@ export function createShareServer(options: ShareOptions) {
                 startWallMs: localTime(startWallMs), endWallMs: localTime(endWallMs) });
             },
             telemetry: (telemetry) => send(ws, { type: 'telemetry', telemetry }),
-            fallback: (message) => send(ws, { type: 'fallback', message }),
           });
         } catch {
           ws.close(1011, 'Unable to start translation');

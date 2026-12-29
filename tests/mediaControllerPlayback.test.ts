@@ -17,7 +17,6 @@ function applySnapshot(
     selectedApp: cinemaOpen ? { pid: 1 } : null,
     lipSyncMath: {
       resetForNewRun: () => calls.push('reset'),
-      setProviderPrior: (provider: string) => calls.push(`prior:${provider}`),
     },
     audioEngine: {
       setBackgroundGain: vi.fn(),
@@ -35,22 +34,10 @@ function applySnapshot(
 }
 
 it.each([
-  ['Cinema startup', { cinemaOpen: true }, ['prior:soniox', 'reset', 'prime', 'warm', 'video']],
-  ['Cinema resume', { cinemaOpen: true, wasRunning: true, wasPaused: true }, ['reset', 'prior:soniox', 'prime', 'warm', 'video']],
-  ['audio-only startup', {}, ['background', 'warm', 'prior:soniox', 'tooltip']],
-  ['live update', { wasRunning: true }, ['prior:soniox']],
-] as const)('prefers the active server provider during %s without reordering playback setup', (_name, state, expected) => {
-  expect(applySnapshot({
-    translationMode: 'gemini-sts',
-    ttsProvider: 'cartesia',
-    activeTtsProvider: 'soniox',
-  }, state)).toEqual(expected);
-});
-
-it.each([
-  [{ translationMode: 'gemini-sts', ttsProvider: 'cartesia' }, 'gemini-sts'],
-  [{ translationMode: 'modular', ttsProvider: 'cartesia' }, 'cartesia'],
-  [{}, 'soniox'],
-] as const)('uses local fallback %j when no provider is active', (snapshot, provider) => {
-  expect(applySnapshot(snapshot, { wasRunning: true })).toEqual([`prior:${provider}`]);
+  ['Cinema startup', { cinemaOpen: true }, ['reset', 'prime', 'warm', 'video']],
+  ['Cinema resume', { cinemaOpen: true, wasRunning: true, wasPaused: true }, ['reset', 'prime', 'warm', 'video']],
+  ['audio-only startup', {}, ['background', 'warm', 'tooltip']],
+  ['live update', { wasRunning: true }, []],
+] as const)('orders playback setup cleanly during %s', (_name, state, expected) => {
+  expect(applySnapshot({}, state)).toEqual(expected);
 });

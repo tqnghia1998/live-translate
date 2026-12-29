@@ -125,7 +125,7 @@ it('streams authenticated personal PCM with local timing, captions and same-lang
   const send = vi.fn();
   const start: StartTranslation = (language, audio, status, personal) => {
     expect(language).toBe('vi');
-    status('ready', { ttsProvider: 'cartesia' });
+    status('ready');
     return {
       send(pcm) {
         send(pcm);
@@ -146,7 +146,6 @@ it('streams authenticated personal PCM with local timing, captions and same-lang
     await expect(rejected.start()).rejects.toThrow('token was rejected');
     await client.start();
     expect(client.isWarmed()).toBe(true);
-    expect(client.getActiveTtsProvider()).toBe('cartesia');
     client.setTtsEnabled(false);
     await client.setTargetLanguage('zh');
     expect(client.getTargetLanguage()).toBe('zh');
@@ -181,21 +180,15 @@ it('streams authenticated personal PCM with local timing, captions and same-lang
 it('sanitizes placeholder env keys and validates/applies shared runtime controls', async () => {
   const placeholderEnv = resolveSonioxEndpointEnv({
     SONIOX_API_KEY: 'your_soniox_api_key_here',
-    CARTESIA_API_KEY: 'your_cartesia_api_key_here',
     SONIOX_TTS_SPEED: '1.25',
   });
   expect(placeholderEnv.apiKey).toBe('');
-  expect(placeholderEnv.cartesiaApiKey).toBe('');
-  expect(placeholderEnv.ttsProvider).toBe('soniox');
   expect(placeholderEnv.ttsSpeed).toBe(1.25);
 
   const realEnv = resolveSonioxEndpointEnv({
     SONIOX_API_KEY: 'snx-real-key',
-    CARTESIA_API_KEY: 'cartesia-real-key',
   });
   expect(realEnv.apiKey).toBe('snx-real-key');
-  expect(realEnv.cartesiaApiKey).toBe('cartesia-real-key');
-  expect(realEnv.ttsProvider).toBe('cartesia');
 
   expect(parseTranslationControls({
     rawPassthrough: true,
@@ -214,7 +207,6 @@ it('sanitizes placeholder env keys and validates/applies shared runtime controls
   const calls: string[] = [];
   const fakePipeline: TranslationPipelineLike = Object.assign(new EventEmitter(), {
     getTargetLanguage: () => 'en' as const,
-    getActiveTtsProvider: () => 'soniox' as const,
     isWarmed: () => true,
     start: async () => {},
     stop: () => {},
@@ -238,7 +230,7 @@ it('sanitizes placeholder env keys and validates/applies shared runtime controls
   expect(calls).toEqual(['raw:true', 'tts:false', 'cfg:{"ttsSpeed":1.15}', 'override:1.28']);
 });
 
-it('applies speedOverride synchronously before start and does not emit ready early on Cartesia 402 fallback', async () => {
+it('applies speedOverride synchronously before start and waits for TTS readiness', async () => {
   class FakeSttSocket extends EventEmitter {
     readyState = 0;
     send = vi.fn();
@@ -254,34 +246,28 @@ it('applies speedOverride synchronously before start and does not emit ready ear
   }
 
   const seenSpeeds: number[] = [];
-  let connectAttempt = 0;
-  let resolveFallbackConnect!: () => void;
-  const fallbackConnectStarted = new Promise<void>((r) => { resolveFallbackConnect = r; });
-  let releaseFallbackConnect!: () => void;
-  const fallbackConnectGate = new Promise<void>((r) => { releaseFallbackConnect = r; });
+  let resolveTtsConnect!: () => void;
+  const ttsConnectStarted = new Promise<void>((r) => { resolveTtsConnect = r; });
+  let releaseTtsConnect!: () => void;
+  const ttsConnectGate = new Promise<void>((r) => { releaseTtsConnect = r; });
 
-  const statuses: Array<{ state: string; provider?: string }> = [];
-  const fallbacks: string[] = [];
+  const statuses: string[] = [];
 
   const factory = sonioxTranslation(
     {
       apiKey: 'snx-real-key',
-      ttsProvider: 'cartesia',
-      cartesiaApiKey: 'cartesia-real-key',
       ttsSpeed: 1.0,
     },
     {
       wsFactory: () => new FakeSttSocket() as any,
       ttsClientFactory: (opts) => {
         seenSpeeds.push(opts.speed ?? 0);
-        const attempt = ++connectAttempt;
         let ready = false;
         const tts = Object.assign(new EventEmitter(), {
           isReady: () => ready,
           connect: async () => {
-            if (attempt === 1) throw new Error('Unexpected server response: 402');
-            resolveFallbackConnect();
-            await fallbackConnectGate;
+            resolveTtsConnect();
+            await ttsConnectGate;
             ready = true;
             return { handshakeMs: 5 };
           },
@@ -299,26 +285,23 @@ it('applies speedOverride synchronously before start and does not emit ready ear
   const session = factory(
     'vi',
     () => {},
-    (state, meta) => { statuses.push({ state, provider: meta?.ttsProvider }); },
+    (state) => { statuses.push(state); },
     {
       speedOverride: 1.28,
       transcript: () => {},
       sameLangWindow: () => {},
-      fallback: (msg) => { fallbacks.push(msg); },
     }
   );
 
   try {
-    await fallbackConnectStarted;
-    // Fallback event fired while fallback Soniox TTS is still connecting — must NOT be 'ready' yet!
-    expect(fallbacks).toHaveLength(1);
-    expect(statuses.some((s) => s.state === 'ready')).toBe(false);
+    await ttsConnectStarted;
+    expect(statuses.includes('ready')).toBe(false);
     // Synchronous speedOverride was visible to TTS construction before start() resolved
     expect(seenSpeeds[0]).toBe(1.28);
 
-    releaseFallbackConnect();
+    releaseTtsConnect();
     await vi.waitFor(() => {
-      expect(statuses.some((s) => s.state === 'ready' && s.provider === 'soniox')).toBe(true);
+      expect(statuses.includes('ready')).toBe(true);
     });
   } finally {
     session.stop();

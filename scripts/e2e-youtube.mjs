@@ -36,27 +36,12 @@ const { AudioResampler } = require(path.join(ROOT, 'dist/audio/resampler.js'));
 const { SilenceGate } = require(path.join(ROOT, 'dist/audio/vad.js'));
 const { SonioxTranslationPipeline } = require(path.join(ROOT, 'dist/soniox/pipeline.js'));
 const { NativeWindowCapture } = require(path.join(ROOT, 'dist/video/windowCapture.js'));
-const { CARTESIA_VOICE_POOLS, SONIOX_VOICE_POOLS } = require(path.join(ROOT, 'dist/config/constants.js'));
+const { SONIOX_VOICE_POOLS } = require(path.join(ROOT, 'dist/config/constants.js'));
 
 const DEFAULT_URL = 'https://www.youtube.com/watch?v=zPC5xVe3Yrk';
 const SYNC_TOLERANCE_MS = 150;
 
-const CARTESIA_VOICE_META = {
-  [CARTESIA_VOICE_POOLS.female[0]]: { name: 'Paige', gender: 'female' },
-  [CARTESIA_VOICE_POOLS.female[1]]: { name: 'Skylar', gender: 'female' },
-  [CARTESIA_VOICE_POOLS.female[2]]: { name: 'Jacqueline', gender: 'female' },
-  [CARTESIA_VOICE_POOLS.female[3]]: { name: 'Gemma', gender: 'female' },
-  [CARTESIA_VOICE_POOLS.male[0]]: { name: 'Daniel', gender: 'male' },
-  [CARTESIA_VOICE_POOLS.male[1]]: { name: 'Parker', gender: 'male' },
-  [CARTESIA_VOICE_POOLS.male[2]]: { name: 'Archie', gender: 'male' },
-  [CARTESIA_VOICE_POOLS.male[3]]: { name: 'Clive', gender: 'male' },
-};
-
-function describeVoice(provider, rawVoiceId, target) {
-  if (provider === 'cartesia') {
-    const meta = CARTESIA_VOICE_META[rawVoiceId];
-    return meta ? { label: `${meta.name} (${meta.gender === 'male' ? 'M' : 'F'})`, gender: meta.gender } : { label: rawVoiceId, gender: 'unknown' };
-  }
+function describeVoice(rawVoiceId, target) {
   const pool = SONIOX_VOICE_POOLS[target] || SONIOX_VOICE_POOLS.en;
   if (pool.male.includes(rawVoiceId)) return { label: `${rawVoiceId} (M)`, gender: 'male' };
   if (pool.female.includes(rawVoiceId)) return { label: `${rawVoiceId} (F)`, gender: 'female' };
@@ -67,7 +52,6 @@ function parseArgs() {
   const args = process.argv.slice(2);
   let url = DEFAULT_URL;
   let target = 'en';
-  let provider = 'soniox';
   let durationSec = 10;
   let startSec = 15;
   let minSpeakers = 0;
@@ -76,7 +60,6 @@ function parseArgs() {
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--url' && args[i + 1]) url = args[++i];
     else if (args[i] === '--target' && args[i + 1]) target = args[++i];
-    else if (args[i] === '--provider' && args[i + 1]) provider = args[++i] === 'cartesia' ? 'cartesia' : 'soniox';
     else if (args[i] === '--direction' && args[i + 1]) {
       const dir = args[++i];
       if (dir === 'en-to-zh') target = 'zh';
@@ -88,7 +71,7 @@ function parseArgs() {
     else if (args[i] === '--require-both-genders') requireBothGenders = true;
     else if (args[i] === '--verbose') verbose = true;
   }
-  return { url, target, provider, durationSec, startSec, minSpeakers, requireBothGenders, verbose };
+  return { url, target, durationSec, startSec, minSpeakers, requireBothGenders, verbose };
 }
 
 function extractYouTubeVideoId(urlOrId) {
@@ -123,12 +106,6 @@ function resolveSonioxApiKey() {
   const fromEnv = (process.env.SONIOX_API_KEY || '').trim();
   if (fromEnv && fromEnv !== 'your_soniox_api_key_here') return fromEnv;
   return resolveSavedSetting('apiKey');
-}
-
-function resolveCartesiaApiKey() {
-  const fromEnv = (process.env.CARTESIA_API_KEY || '').trim();
-  if (fromEnv && fromEnv !== 'your_cartesia_api_key_here') return fromEnv;
-  return resolveSavedSetting('cartesiaApiKey');
 }
 
 function sleep(ms) {
@@ -507,7 +484,7 @@ process.stdin.on('end', () => app.quit());
  * `LiveLipSyncMath` (`dist/ui/lipSyncMath.js`) + VideoDelayQueue + WebCodecs VideoDecoder + <canvas>
  * and measuring true wall-clock (canvasDrawWallMs - screenCaptureKitWallMs) on every frame!
  */
-async function launchLiveRelayHarness(width, height, provider) {
+async function launchLiveRelayHarness(width, height) {
   const electronBin = require('electron');
   const scriptPath = path.join(os.tmpdir(), `e2e-relay-harness-${Date.now()}.cjs`);
   fs.writeFileSync(
@@ -533,7 +510,6 @@ app.whenReady().then(async () => {
       const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
 
       const lipSync = new LiveLipSyncMath({ headless: true });
-      lipSync.setProviderPrior(${JSON.stringify(provider)});
 
       const queue = [];
       let delayMs = lipSync.getBreakdown(undefined, false).targetQueueDelayMs;
@@ -809,13 +785,9 @@ process.stdin.on('data', (chunk) => {
 }
 
 async function main() {
-  const { url, target, provider, durationSec, startSec, minSpeakers, requireBothGenders, verbose } = parseArgs();
+  const { url, target, durationSec, startSec, minSpeakers, requireBothGenders, verbose } = parseArgs();
   const apiKey = resolveSonioxApiKey();
   if (!apiKey) throw new Error('SONIOX_API_KEY not found in .env or saved app settings.');
-  const cartesiaApiKey = provider === 'cartesia' ? resolveCartesiaApiKey() : '';
-  if (provider === 'cartesia' && !cartesiaApiKey) {
-    throw new Error('CARTESIA_API_KEY not found in .env or saved app settings (required for --provider cartesia).');
-  }
   const videoId = extractYouTubeVideoId(url);
 
   const tap = new ProcessTap();
@@ -836,7 +808,7 @@ async function main() {
 
     // 2. Start BOTH real audio translation AND real delayed-video relay CONCURRENTLY
     const videoMeta = await videoCap.startCapture(player.pid, { fps: 60 });
-    relay = await launchLiveRelayHarness(videoMeta.width, videoMeta.height, provider);
+    relay = await launchLiveRelayHarness(videoMeta.width, videoMeta.height);
 
     let capturedVideoFrames = 0;
     const vidStartMs = Date.now();
@@ -853,29 +825,21 @@ async function main() {
 
     pipeline = new SonioxTranslationPipeline({
       apiKey,
-      ttsProvider: provider,
-      cartesiaApiKey,
       targetLanguage: target,
       multiSpeakerVoices: true,
       wsFactory: (wsUrl, opts) => {
         const ws = new WebSocket(wsUrl, opts);
-        const isCartesiaWs = wsUrl.includes('cartesia.ai');
         const isSonioxTtsWs = wsUrl.includes('tts-rt.soniox.com');
-        if (isCartesiaWs || isSonioxTtsWs) {
+        if (isSonioxTtsWs) {
           const origSend = ws.send.bind(ws);
           ws.send = (data) => {
             try {
               const msg = JSON.parse(String(data));
-              if (isCartesiaWs && msg.transcript && msg.voice?.id) {
-                const info = describeVoice('cartesia', msg.voice.id, target);
-                usedVoices.set(info.label, info.gender);
-                voiceTurns.push({ voice: info.label, text: msg.transcript, sentAtMs: Date.now() });
-                if (msg.context_id) dispatchedStreams.set(msg.context_id, Date.now());
-              } else if (isSonioxTtsWs && msg.voice && msg.stream_id) {
-                const info = describeVoice('soniox', msg.voice, target);
+              if (msg.voice && msg.stream_id) {
+                const info = describeVoice(msg.voice, target);
                 usedVoices.set(info.label, info.gender);
                 sonioxStreamVoices.set(msg.stream_id, info.label);
-              } else if (isSonioxTtsWs && msg.text && msg.stream_id) {
+              } else if (msg.text && msg.stream_id) {
                 const label = sonioxStreamVoices.get(msg.stream_id) || 'Soniox';
                 voiceTurns.push({ voice: label, text: msg.text, sentAtMs: Date.now() });
                 dispatchedStreams.set(msg.stream_id, Date.now());
@@ -1028,7 +992,7 @@ async function main() {
     const pillar1TimingOk = syncedOk && subtitleSyncOk && droppedStreams === 0;
 
     // ── Pillar 2: Delay & Latency Health ──
-    const maxAudioDelayMs = provider === 'cartesia' ? 2600 : 3600;
+    const maxAudioDelayMs = 3600;
     const p95AudioDelayMs =
       sonioxLatenciesMs.length > 0 ? Math.round(25 + percentile(sonioxLatenciesMs, 95) + 80 + 15) : 0;
     const iqrAudioMs =
@@ -1122,7 +1086,7 @@ async function main() {
     const passedCount = pillars.filter(Boolean).length;
     const allOk = passedCount === 5;
 
-    const engineLabel = provider === 'cartesia' ? 'Cartesia sonic-3.6' : 'Soniox tts-rt-v2';
+    const engineLabel = 'Soniox tts-rt-v2';
     const sign = syncOffsetMs > 0 ? '+' : '';
     const tag = (ok) => (ok ? 'PASS' : 'FAIL');
 

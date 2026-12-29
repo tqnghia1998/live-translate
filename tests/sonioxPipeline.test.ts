@@ -2,10 +2,10 @@ import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import type { ClientOptions } from 'ws';
 import {
-  CARTESIA_VOICE_POOLS,
   formatTranslationTermsText,
   parseTranslationTermsText,
   SONIOX_CONFIG,
+  SONIOX_VOICE_POOLS,
 } from '../src/config/constants';
 import { SonioxTranslationPipeline } from '../src/soniox/pipeline';
 import {
@@ -342,63 +342,10 @@ describe('Soniox Dual-WebSocket Pipeline (stt-rt-v6 + tts-rt-v2)', () => {
     }
   });
 
-  it('hot-swaps TTS provider live from Soniox to Cartesia Sonic 3 without interrupting STT', async () => {
-    const sockets: FakeWebSocket[] = [];
-    const pipeline = new SonioxTranslationPipeline({
-      apiKey: 'snx-test-key',
-      targetLanguage: 'en',
-      ttsProvider: 'soniox',
-      wsFactory: (url, opts) => {
-        const ws = new FakeWebSocket(url, opts);
-        sockets.push(ws);
-        return ws;
-      },
-    });
-
-    await pipeline.start();
-    // Socket 0 = Soniox STT, Socket 1 = Soniox TTS
-    expect(sockets).toHaveLength(2);
-    const sttWs = sockets[0];
-    const sonioxTtsWs = sockets[1];
-    expect(sttWs.url).toContain('stt-rt.soniox.com');
-    expect(sonioxTtsWs.url).toContain('tts-rt.soniox.com');
-
-    // Hot-swap to Cartesia Sonic 3 while recording
-    await pipeline.updateConfig({
-      ttsProvider: 'cartesia',
-      cartesiaApiKey: 'sk_car_live_123',
-    });
-
-    // STT socket stayed open untouched; old Soniox TTS closed; new Cartesia TTS opened!
-    expect(sockets).toHaveLength(3);
-    const cartesiaTtsWs = sockets[2];
-    expect(sttWs.closed).toBe(false);
-    expect(sonioxTtsWs.closed).toBe(true);
-    expect(cartesiaTtsWs.url).toContain('api.cartesia.ai/tts/websocket');
-    expect(pipeline.getActiveTtsProvider()).toBe('cartesia');
-
-    // Finalized translation now routes directly into Cartesia Sonic 3!
-    sttWs.receiveJson({
-      tokens: [{ text: 'Hello world!', is_final: true, translation_status: 'translation', language: 'en' }],
-    });
-    expect(cartesiaTtsWs.sent).toHaveLength(1);
-    expect(JSON.parse(cartesiaTtsWs.sent[0] as string)).toMatchObject({
-      model_id: 'sonic-3.6',
-      transcript: 'Hello world!',
-      language: 'en',
-    });
-
-    pipeline.stop();
-    expect(sttWs.closed).toBe(true);
-    expect(cartesiaTtsWs.closed).toBe(true);
-  });
-
-  it('routes diarized male and female speakers to distinct pitch-matched Cartesia voices on one socket', async () => {
+  it('routes diarized male and female speakers to distinct pitch-matched Soniox voices on one socket', async () => {
     const sockets: FakeWebSocket[] = [];
     const pipeline = new SonioxTranslationPipeline({
       apiKey: 'snx-diar-key',
-      ttsProvider: 'cartesia',
-      cartesiaApiKey: 'sk_car_diar_key',
       targetLanguage: 'en',
       multiSpeakerVoices: true,
       wsFactory: (url, opts) => {
@@ -410,7 +357,7 @@ describe('Soniox Dual-WebSocket Pipeline (stt-rt-v6 + tts-rt-v2)', () => {
 
     await pipeline.start();
     const sttWs = sockets[0];
-    const cartesiaWs = sockets[1];
+    const ttsWs = sockets[1];
 
     // Feed 600ms of 115 Hz male voice (0..600ms) followed by 600ms of 220 Hz female voice (600..1200ms)
     const makeTone = (hz: number, ms: number) => {
@@ -439,329 +386,25 @@ describe('Soniox Dual-WebSocket Pipeline (stt-rt-v6 + tts-rt-v2)', () => {
       ],
     });
 
-    expect(cartesiaWs.sent).toHaveLength(2);
-    const frame1 = JSON.parse(cartesiaWs.sent[0] as string);
-    const frame2 = JSON.parse(cartesiaWs.sent[1] as string);
-
-    expect(frame1.voice.id).toBe(CARTESIA_VOICE_POOLS.male[0]); // Daniel
-    expect(frame2.voice.id).toBe(CARTESIA_VOICE_POOLS.female[0]); // Paige
+    const startFrames = ttsWs.sent
+      .map((raw) => JSON.parse(raw as string))
+      .filter((frame) => frame.model === 'tts-rt-v2');
+    expect(startFrames).toHaveLength(2);
+    expect(startFrames[0].voice).toBe(SONIOX_VOICE_POOLS.en.male[0]);
+    expect(startFrames[1].voice).toBe(SONIOX_VOICE_POOLS.en.female[0]);
 
     // Disabling multiSpeakerVoices live hot-swaps STT without diarization while keeping TTS open
     await pipeline.updateConfig({ multiSpeakerVoices: false });
     expect(sockets).toHaveLength(3);
     const nextSttConfig = JSON.parse(sockets[2].sent[0] as string);
     expect(nextSttConfig.enable_speaker_diarization).toBeUndefined();
-    expect(cartesiaWs.closed).toBe(false);
+    expect(ttsWs.closed).toBe(false);
 
     pipeline.stop();
   });
 
-  it('automatically falls back from Cartesia to Soniox TTS when Cartesia returns HTTP 402 (out of credits)', async () => {
-    const sockets: FakeWebSocket[] = [];
-    const fallbacks: string[] = [];
-    const pipeline = new SonioxTranslationPipeline({
-      apiKey: 'snx-fallback-key',
-      ttsProvider: 'cartesia',
-      cartesiaApiKey: 'sk_car_empty_credits',
-      targetLanguage: 'en',
-      wsFactory: (url, opts) => {
-        const isCartesia = url.includes('cartesia.ai');
-        const ws = new FakeWebSocket(url, opts, !isCartesia);
-        sockets.push(ws);
-        if (isCartesia) {
-          queueMicrotask(() => {
-            ws.emit('error', new Error('Unexpected server response: 402'));
-          });
-        }
-        return ws;
-      },
-    });
-    pipeline.on('fallback', (msg: string) => fallbacks.push(msg));
-
-    const telemetry = await pipeline.start();
-    expect(pipeline.getActiveTtsProvider()).toBe('soniox');
-    expect(telemetry.regionLabel).toBe('soniox:stt-v6+tts-v2');
-    expect(fallbacks).toHaveLength(1);
-    expect(fallbacks[0]).toContain('402');
-    // Socket 0 = Soniox STT, Socket 1 = failed Cartesia TTS, Socket 2 = fallback Soniox TTS
-    expect(sockets).toHaveLength(3);
-    expect(sockets[2].url).toContain('tts-rt.soniox.com');
-
-    pipeline.stop();
-  });
-
-  it.each(['replacement', 'superseding save', 'stop'] as const)(
-    'does not fall back on a stale Cartesia 402 during prewarm: %s',
-    async (outcome) => {
-      const sockets: FakeWebSocket[] = [];
-      const fallback = vi.fn();
-      const pipeline = new SonioxTranslationPipeline({
-        apiKey: 'snx-test-key',
-        ttsProvider: 'cartesia',
-        cartesiaApiKey: 'sk_car_old_key',
-        wsFactory: (url, opts) => {
-          const socket = new FakeWebSocket(url, opts, !url.includes('cartesia.ai'));
-          sockets.push(socket);
-          return socket;
-        },
-      });
-      pipeline.on('fallback', fallback);
-      try {
-        const prewarm = pipeline.prewarm();
-        const start = pipeline.start();
-        const save = pipeline.updateConfig({ cartesiaApiKey: 'sk_car_replacement_key' });
-        const newerSave = outcome === 'superseding save'
-          ? pipeline.updateConfig({ cartesiaApiKey: 'sk_car_latest_key' })
-          : Promise.resolve();
-        const settled = Promise.allSettled([prewarm, start, save, newerSave]);
-
-        expect(sockets[1].options.headers?.['X-API-Key']).toBe('sk_car_old_key');
-        sockets[1].emit('error', new Error('Unexpected server response: 402'));
-        if (outcome === 'stop') {
-          pipeline.stop();
-        } else {
-          await vi.waitFor(() => expect(sockets).toHaveLength(3));
-          expect(sockets[2].options.headers?.['X-API-Key']).toBe(
-            outcome === 'superseding save' ? 'sk_car_latest_key' : 'sk_car_replacement_key',
-          );
-          sockets[2].triggerOpen();
-        }
-
-        const startupStatus = outcome === 'stop' ? 'rejected' : 'fulfilled';
-        expect((await settled).map((result) => result.status)).toEqual([
-          startupStatus, startupStatus, 'fulfilled', 'fulfilled',
-        ]);
-        expect(fallback).not.toHaveBeenCalled();
-        expect(pipeline.getActiveTtsProvider()).toBe('cartesia');
-        expect(pipeline.isWarmed()).toBe(outcome !== 'stop');
-        expect(sockets).toHaveLength(outcome === 'stop' ? 2 : 3);
-        expect(sockets[0].closed).toBe(outcome === 'stop');
-        expect(sockets[1].closed).toBe(true);
-      } finally {
-        pipeline.stop();
-      }
-    },
-  );
-
-  it.each(['cartesia', 'elevenlabs'] as const)(
-    'retries a failed live %s quota fallback without dropping STT or its context',
-    async (provider) => {
-      vi.useFakeTimers();
-      const sttSockets: FakeWebSocket[] = [];
-      const clients: FakeTtsClient[] = [];
-      const errors = vi.fn();
-      const fallbacks = vi.fn();
-      const pipeline = new SonioxTranslationPipeline({
-        apiKey: 'snx-test-key',
-        ttsProvider: provider,
-        cartesiaApiKey: 'sk_car_empty_credits',
-        elevenLabsApiKey: 'sk_eleven_empty_credits',
-        targetLanguage: 'en',
-        wsFactory: (url, opts) => {
-          const ws = new FakeWebSocket(url, opts);
-          sttSockets.push(ws);
-          return ws;
-        },
-        ttsClientFactory: () => {
-          const client = new FakeTtsClient();
-          clients.push(client);
-          if (clients.length === 2 || clients.length === 3) {
-            vi.spyOn(client, 'connect').mockRejectedValue(new Error('Temporary handshake failure'));
-          }
-          return client;
-        },
-      });
-      pipeline.on('error', errors);
-      pipeline.on('fallback', fallbacks);
-      try {
-        await pipeline.start();
-        expect(pipeline.getActiveTtsProvider()).toBe(provider);
-        const stt = sttSockets[0];
-        stt.receiveJson({
-          tokens: [{ text: '开始。', is_final: true, translation_status: 'original', language: 'zh' }],
-        });
-        clients[0].emit('creditsExhausted');
-        await vi.advanceTimersByTimeAsync(0);
-        expect(clients).toHaveLength(2);
-        expect(fallbacks).toHaveBeenCalledTimes(1);
-        expect(pipeline.getActiveTtsProvider()).toBe('soniox');
-        pipeline.sendAudioFrame(Buffer.alloc(640));
-        expect(stt.sent.at(-1)).toEqual(Buffer.alloc(640));
-        stt.receiveJson({
-          tokens: [{ text: ' 继续讨论。', is_final: true, translation_status: 'original', language: 'zh' }],
-        });
-
-        const base = SONIOX_CONFIG.RECONNECT_BASE_MS;
-        await vi.advanceTimersByTimeAsync(base);
-        expect(clients).toHaveLength(3);
-        await vi.advanceTimersByTimeAsync(2 * base - 1);
-        expect(clients).toHaveLength(3);
-        await vi.advanceTimersByTimeAsync(1);
-        expect(clients).toHaveLength(4);
-        expect(clients.slice(0, 3).map((client) => client.closed)).toEqual([1, 1, 1]);
-        expect(pipeline.isWarmed()).toBe(true);
-        expect(sttSockets).toHaveLength(1);
-        expect(stt.closed).toBe(false);
-
-        stt.receiveJson({
-          tokens: [
-            { text: 'Let us continue.', is_final: true, translation_status: 'translation', language: 'en' },
-          ],
-        });
-        expect(clients[3].chunks).toContainEqual({ text: 'Let us continue.', language: 'en' });
-        await pipeline.setTargetLanguage('vi');
-        expect(JSON.parse(sttSockets[1].sent[0] as string).context).toEqual({ text: '开始。 继续讨论。' });
-      } finally {
-        pipeline.stop();
-        vi.useRealTimers();
-      }
-    },
-  );
-
-  it.each(['change provider', 'stop'] as const)(
-    'drops obsolete quota fallback retries when asked to %s during recovery',
-    async (action) => {
-      vi.useFakeTimers();
-      const clients: FakeTtsClient[] = [];
-      const errors = vi.fn();
-      let rejectRetry!: (err: Error) => void;
-      const pipeline = new SonioxTranslationPipeline({
-        apiKey: 'snx-test-key',
-        ttsProvider: 'cartesia',
-        cartesiaApiKey: 'sk_car_empty_credits',
-        wsFactory: (url, opts) => new FakeWebSocket(url, opts),
-        ttsClientFactory: () => {
-          const client = new FakeTtsClient();
-          clients.push(client);
-          if (clients.length === 2) {
-            vi.spyOn(client, 'connect').mockRejectedValue(new Error('Initial handshake failure'));
-          } else if (clients.length === 3 && action === 'stop') {
-            vi.spyOn(client, 'connect').mockImplementation(() => new Promise((_, reject) => {
-              rejectRetry = reject;
-            }));
-          }
-          return client;
-        },
-      });
-      pipeline.on('error', errors);
-      try {
-        await pipeline.start();
-        clients[0].emit('creditsExhausted');
-        await vi.advanceTimersByTimeAsync(0);
-        expect(clients).toHaveLength(2);
-        expect(errors).toHaveBeenCalledTimes(1);
-
-        if (action === 'change provider') {
-          await pipeline.updateConfig({
-            ttsProvider: 'elevenlabs',
-            elevenLabsApiKey: 'sk_eleven_test_key',
-          });
-          expect(pipeline.getActiveTtsProvider()).toBe('elevenlabs');
-        } else {
-          await vi.advanceTimersByTimeAsync(SONIOX_CONFIG.RECONNECT_BASE_MS);
-          expect(clients).toHaveLength(3);
-          pipeline.stop();
-          expect(clients[2].closed).toBe(1);
-          rejectRetry(new Error('Obsolete handshake failure'));
-        }
-
-        await vi.advanceTimersByTimeAsync(SONIOX_CONFIG.RECONNECT_MAX_MS);
-        expect(clients).toHaveLength(3);
-        expect(errors).toHaveBeenCalledTimes(1);
-        expect(pipeline.isWarmed()).toBe(action === 'change provider');
-      } finally {
-        pipeline.stop();
-        vi.useRealTimers();
-      }
-    },
-  );
-
-  it.each(['fail', 'succeed', 'supersede', 'stop'] as const)(
-    'handles quota exhaustion during a same-provider settings swap: %s',
-    async (outcome) => {
-      const sockets: FakeWebSocket[] = [];
-      const clients: FakeTtsClient[] = [];
-      let finishSwap!: () => void;
-      let rejectSwap!: (err: Error) => void;
-      const gate = new Promise<void>((resolve, reject) => {
-        finishSwap = resolve;
-        rejectSwap = reject;
-      });
-      const pipeline = new SonioxTranslationPipeline({
-        apiKey: 'snx-test-key',
-        ttsProvider: 'cartesia',
-        cartesiaApiKey: 'sk_car_test_key',
-        targetLanguage: 'en',
-        wsFactory: (url, opts) => {
-          const socket = new FakeWebSocket(url, opts);
-          sockets.push(socket);
-          return socket;
-        },
-        ttsClientFactory: () => {
-          const client = new FakeTtsClient();
-          clients.push(client);
-          if (clients.length === 2) {
-            const connect = client.connect.bind(client);
-            vi.spyOn(client, 'connect').mockImplementation(async () => {
-              await gate;
-              return connect();
-            });
-          }
-          return client;
-        },
-      });
-      const fallback = vi.fn();
-      const reconnected = vi.fn();
-      pipeline.on('fallback', fallback);
-      pipeline.on('status', (evt) => {
-        if (evt.state === 'connected') reconnected();
-      });
-      try {
-        await pipeline.start();
-        reconnected.mockClear();
-        sockets[0].receiveJson({
-          tokens: [{ text: 'Previous context.', is_final: true, translation_status: 'original', language: 'en' }],
-        });
-        const swap = pipeline.updateConfig({ cartesiaVoiceId: 'replacement-voice' });
-        expect(clients).toHaveLength(2);
-        clients[0].emit('creditsExhausted');
-        expect(fallback).not.toHaveBeenCalled();
-
-        if (outcome === 'succeed') {
-          finishSwap();
-          await swap;
-        } else {
-          const rejected = expect(swap).rejects.toThrow('Settings handshake failed');
-          if (outcome === 'supersede') await pipeline.updateConfig({ ttsProvider: 'soniox' });
-          if (outcome === 'stop') pipeline.stop();
-          rejectSwap(new Error('Settings handshake failed'));
-          await rejected;
-        }
-
-        if (outcome === 'fail') {
-          expect(fallback).toHaveBeenCalledTimes(1);
-          await vi.waitFor(() => expect(reconnected).toHaveBeenCalledTimes(1));
-        } else {
-          expect(fallback).not.toHaveBeenCalled();
-        }
-        expect(clients).toHaveLength(outcome === 'fail' || outcome === 'supersede' ? 3 : 2);
-        expect(clients[0].closed).toBe(1);
-        expect(pipeline.isWarmed()).toBe(outcome !== 'stop');
-        if (outcome !== 'stop') {
-          expect(pipeline.getActiveTtsProvider()).toBe(outcome === 'succeed' ? 'cartesia' : 'soniox');
-          expect(sockets).toHaveLength(1);
-          expect(sockets[0].closed).toBe(false);
-          await pipeline.setTargetLanguage('vi');
-          expect(JSON.parse(sockets[1].sent[0] as string).context).toEqual({ text: 'Previous context.' });
-        }
-      } finally {
-        pipeline.stop();
-      }
-    },
-  );
-
-  it.each(['succeed', 'newer save', 'stop', 'startup failure'] as const)(
-    'handles a combined glossary and TTS settings save during startup: %s',
+  it.each(['succeed', 'stop', 'startup failure'] as const)(
+    'handles a glossary settings save during startup: %s',
     async (outcome) => {
       const sockets: FakeWebSocket[] = [];
       const pipeline = new SonioxTranslationPipeline({
@@ -779,13 +422,8 @@ describe('Soniox Dual-WebSocket Pipeline (stt-rt-v6 + tts-rt-v2)', () => {
         const start = pipeline.start();
         const save = pipeline.updateConfig({
           translationTerms: [{ source: 'term', target: 'translation' }],
-          ttsProvider: 'cartesia',
-          cartesiaApiKey: 'sk_car_test_key',
         });
-        const newerSave = outcome === 'newer save'
-          ? pipeline.updateConfig({ ttsProvider: 'soniox' })
-          : Promise.resolve();
-        const settled = Promise.allSettled([prewarm, start, save, newerSave]);
+        const settled = Promise.allSettled([prewarm, start, save]);
         if (outcome === 'stop') pipeline.stop();
         else if (outcome === 'startup failure') sockets[1].close(1006, 'Handshake failed');
         else sockets[1].triggerOpen();
@@ -795,114 +433,24 @@ describe('Soniox Dual-WebSocket Pipeline (stt-rt-v6 + tts-rt-v2)', () => {
         );
         if (outcome === 'stop' || outcome === 'startup failure') {
           expect(results[0]).toContain('Soniox TTS WebSocket closed during setup');
-          expect(results).toEqual([results[0], results[0], 'fulfilled', 'fulfilled']);
+          expect(results).toEqual([results[0], results[0], 'fulfilled']);
           expect(pipeline.isWarmed()).toBe(false);
           expect(sockets).toHaveLength(2);
           expect(sockets.every((socket) => socket.closed)).toBe(true);
-          await pipeline.start(); // A fresh attempt uses the saved glossary and provider.
+          await pipeline.start();
         } else {
-          expect(results).toEqual(['fulfilled', 'fulfilled', 'fulfilled', 'fulfilled']);
+          expect(results).toEqual(['fulfilled', 'fulfilled', 'fulfilled']);
         }
         expect(pipeline.isWarmed()).toBe(true);
-        expect(sockets).toHaveLength(4);
-        expect(sockets[0].closed).toBe(true);
-        expect(sockets[1].closed).toBe(true);
-        expect(JSON.parse(sockets[2].sent[0] as string).context).toEqual({
+        const lastSttConfig = JSON.parse(sockets.findLast((s) => s.url.includes('stt-rt.soniox.com'))!.sent[0] as string);
+        expect(lastSttConfig.context).toEqual({
           translation_terms: [{ source: 'term', target: 'translation' }],
         });
-        expect(sockets[3].url).toContain(outcome === 'newer save' ? 'tts-rt.soniox.com' : 'cartesia');
-        expect(sockets[3].closed).toBe(false);
       } finally {
         pipeline.stop();
       }
     },
   );
-
-  it.each([
-    ['glossary', 'fail'],
-    ['diarization', 'fail'],
-    ['glossary', 'same-provider failure'],
-    ['glossary', 'succeed'],
-    ['glossary', 'supersede'],
-    ['glossary', 'stop'],
-  ] as const)('handles quota exhaustion during a combined %s and TTS settings save: %s', async (sttChange, outcome) => {
-    vi.useFakeTimers();
-    const sockets: FakeWebSocket[] = [];
-    const clients: FakeTtsClient[] = [];
-    const pipeline = new SonioxTranslationPipeline({
-      apiKey: 'snx-test-key',
-      ttsProvider: 'cartesia',
-      cartesiaApiKey: 'sk_car_test_key',
-      targetLanguage: 'en',
-      wsFactory: (url, opts) => {
-        const socket = new FakeWebSocket(url, opts, sockets.length !== 1);
-        sockets.push(socket);
-        return socket;
-      },
-      ttsClientFactory: () => {
-        const client = new FakeTtsClient();
-        clients.push(client);
-        return client;
-      },
-    });
-    const fallback = vi.fn();
-    pipeline.on('fallback', fallback);
-    try {
-      await pipeline.start();
-      sockets[0].receiveJson({
-        tokens: [{ text: 'Previous context.', is_final: true, translation_status: 'original', language: 'en' }],
-      });
-
-      const swap = pipeline.updateConfig({
-        ...(sttChange === 'glossary'
-          ? { translationTerms: [{ source: 'term', target: 'translation' }] }
-          : { multiSpeakerVoices: false }),
-        ...(outcome === 'same-provider failure'
-          ? { cartesiaVoiceId: 'replacement-voice' }
-          : { ttsProvider: 'elevenlabs', elevenLabsApiKey: 'sk_eleven_test_key' }),
-      });
-      expect(sockets).toHaveLength(2);
-      clients[0].emit('creditsExhausted');
-      expect(fallback).not.toHaveBeenCalled();
-      expect(clients).toHaveLength(1);
-
-      if (outcome === 'supersede') await pipeline.updateConfig({ ttsProvider: 'soniox' });
-      if (outcome === 'stop') pipeline.stop();
-      if (outcome === 'fail' || outcome === 'same-provider failure') {
-        const rejected = expect(swap).rejects.toThrow('Soniox STT WebSocket closed');
-        sockets[1].close(1006, 'Settings handshake failed');
-        await rejected;
-      } else {
-        sockets[1].triggerOpen();
-        await swap;
-      }
-      await vi.advanceTimersByTimeAsync(SONIOX_CONFIG.RECONNECT_BASE_MS);
-
-      expect(fallback).toHaveBeenCalledTimes(outcome === 'same-provider failure' ? 1 : 0);
-      expect(clients).toHaveLength(outcome === 'stop' ? 1 : 2);
-      expect(clients[0].closed).toBe(1);
-      expect(pipeline.isWarmed()).toBe(outcome !== 'stop');
-      if (outcome !== 'stop') {
-        expect(pipeline.getActiveTtsProvider()).toBe(
-          outcome === 'supersede' || outcome === 'same-provider failure' ? 'soniox' : 'elevenlabs',
-        );
-        if (outcome === 'fail' || outcome === 'same-provider failure') {
-          expect(sockets[0].closed).toBe(false);
-          pipeline.sendAudioFrame(Buffer.alloc(640));
-          expect(sockets[0].sent.at(-1)).toEqual(Buffer.alloc(640));
-          sockets[0].receiveJson({
-            tokens: [{ text: 'Translation.', is_final: true, translation_status: 'translation', language: 'en' }],
-          });
-          expect(clients[1].chunks).toContainEqual({ text: 'Translation.', language: 'en' });
-        }
-        await pipeline.setTargetLanguage('vi');
-        expect(JSON.parse(sockets[2].sent[0] as string).context.text).toBe('Previous context.');
-      }
-    } finally {
-      pipeline.stop();
-      vi.useRealTimers();
-    }
-  });
 
   it('never lets speculative interim speaker labels overwrite finalized translation speaker identity', async () => {
     const sockets: FakeWebSocket[] = [];

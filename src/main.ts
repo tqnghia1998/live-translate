@@ -20,31 +20,20 @@ import { AudioResampler } from './audio/resampler';
 import { SilenceGate } from './audio/vad';
 import { AiVocalSeparator, SeparatedInstrumentalEvent } from './audio/vocalSeparator';
 import {
-  ActiveVoiceProvider,
   AUDIO_CONFIG,
   clampTtsSpeed,
   DEFAULT_TARGET_LANGUAGE,
-  ELEVENLABS_CONFIG,
-  GEMINI_CONFIG,
   isEndpointConfigured,
   isSupportedLanguage,
-  isValidCartesiaApiKey,
-  isValidElevenLabsApiKey,
-  isValidElevenLabsVoiceId,
-  isValidGeminiApiKey,
   isValidSonioxApiKey,
-  normalizeApiBaseUrl,
   normalizeLanguageCode,
   normalizeTranslationTerms,
   resolveSonioxEndpointEnv,
   SONIOX_CONFIG,
   SUPPORTED_LANGUAGES,
   SupportedLanguage,
-  TranslationMode,
   TranslationTerm,
-  TtsProvider,
 } from './config/constants';
-import { GeminiLivePipeline } from './gemini/geminiLivePipeline';
 import {
   BROWSER_PRESET_BUNDLE_IDS,
   findRememberedApp,
@@ -157,93 +146,6 @@ function loadSavedSettings(): void {
     if (!sonioxConfig.apiKey && typeof saved.apiKey === 'string' && saved.apiKey.trim()) {
       sonioxConfig.apiKey = saved.apiKey.trim();
     }
-    if (
-      !(process.env.TRANSLATION_MODE || '').trim() &&
-      (saved.translationMode === 'modular' || saved.translationMode === 'gemini-sts')
-    ) {
-      sonioxConfig.translationMode = saved.translationMode;
-    }
-    if (
-      !sonioxConfig.cartesiaApiKey &&
-      typeof saved.cartesiaApiKey === 'string' &&
-      saved.cartesiaApiKey.trim()
-    ) {
-      sonioxConfig.cartesiaApiKey = saved.cartesiaApiKey.trim();
-    }
-    if (
-      !sonioxConfig.elevenLabsApiKey &&
-      typeof saved.elevenLabsApiKey === 'string' &&
-      saved.elevenLabsApiKey.trim()
-    ) {
-      sonioxConfig.elevenLabsApiKey = saved.elevenLabsApiKey.trim();
-    }
-    if (
-      !(process.env.ELEVENLABS_BASE_URL || '').trim() &&
-      typeof saved.elevenLabsBaseUrl === 'string' &&
-      saved.elevenLabsBaseUrl.trim()
-    ) {
-      try {
-        sonioxConfig.elevenLabsBaseUrl = normalizeApiBaseUrl(
-          saved.elevenLabsBaseUrl,
-          ELEVENLABS_CONFIG.DEFAULT_BASE_URL
-        );
-      } catch {}
-    }
-    if (
-      !(process.env.ELEVENLABS_MODEL || '').trim() &&
-      typeof saved.elevenLabsModel === 'string' &&
-      saved.elevenLabsModel.trim()
-    ) {
-      sonioxConfig.elevenLabsModel = saved.elevenLabsModel.trim();
-    }
-    if (
-      !(process.env.ELEVENLABS_VOICE_ID || '').trim() &&
-      typeof saved.elevenLabsVoiceId === 'string' &&
-      isValidElevenLabsVoiceId(saved.elevenLabsVoiceId)
-    ) {
-      sonioxConfig.elevenLabsVoiceId = saved.elevenLabsVoiceId.trim();
-    }
-    if (
-      !sonioxConfig.geminiApiKey &&
-      typeof saved.geminiApiKey === 'string' &&
-      saved.geminiApiKey.trim()
-    ) {
-      sonioxConfig.geminiApiKey = saved.geminiApiKey.trim();
-    }
-    if (
-      !(process.env.GEMINI_BASE_URL || '').trim() &&
-      typeof saved.geminiBaseUrl === 'string' &&
-      saved.geminiBaseUrl.trim()
-    ) {
-      try {
-        sonioxConfig.geminiBaseUrl = normalizeApiBaseUrl(
-          saved.geminiBaseUrl,
-          GEMINI_CONFIG.DEFAULT_BASE_URL
-        );
-      } catch {}
-    }
-    if (
-      !(process.env.GEMINI_MODEL || '').trim() &&
-      typeof saved.geminiModel === 'string' &&
-      saved.geminiModel.trim()
-    ) {
-      sonioxConfig.geminiModel = saved.geminiModel.trim();
-    }
-    if (
-      !(process.env.GEMINI_VOICE || '').trim() &&
-      typeof saved.geminiVoice === 'string' &&
-      saved.geminiVoice.trim()
-    ) {
-      sonioxConfig.geminiVoice = saved.geminiVoice.trim();
-    }
-    if (
-      !(process.env.TTS_PROVIDER || '').trim() &&
-      (saved.ttsProvider === 'soniox' ||
-        saved.ttsProvider === 'cartesia' ||
-        saved.ttsProvider === 'elevenlabs')
-    ) {
-      sonioxConfig.ttsProvider = saved.ttsProvider;
-    }
     if (typeof saved.ttsSpeed === 'number' && Number.isFinite(saved.ttsSpeed)) {
       sonioxConfig.ttsSpeed = clampTtsSpeed(saved.ttsSpeed);
     }
@@ -279,18 +181,7 @@ function saveSettings(): void {
       file,
       JSON.stringify(
         {
-          translationMode: sonioxConfig.translationMode ?? 'modular',
           apiKey: sonioxConfig.apiKey || '',
-          ttsProvider: sonioxConfig.ttsProvider ?? 'soniox',
-          cartesiaApiKey: sonioxConfig.cartesiaApiKey || '',
-          elevenLabsApiKey: sonioxConfig.elevenLabsApiKey || '',
-          elevenLabsBaseUrl: sonioxConfig.elevenLabsBaseUrl || ELEVENLABS_CONFIG.DEFAULT_BASE_URL,
-          elevenLabsModel: sonioxConfig.elevenLabsModel || ELEVENLABS_CONFIG.DEFAULT_MODEL,
-          elevenLabsVoiceId: sonioxConfig.elevenLabsVoiceId || ELEVENLABS_CONFIG.DEFAULT_VOICE_ID,
-          geminiApiKey: sonioxConfig.geminiApiKey || '',
-          geminiBaseUrl: sonioxConfig.geminiBaseUrl || GEMINI_CONFIG.DEFAULT_BASE_URL,
-          geminiModel: sonioxConfig.geminiModel || GEMINI_CONFIG.DEFAULT_MODEL,
-          geminiVoice: sonioxConfig.geminiVoice || GEMINI_CONFIG.DEFAULT_VOICE,
           ttsSpeed: sonioxConfig.ttsSpeed ?? SONIOX_CONFIG.DEFAULT_TTS_SPEED,
           multiSpeakerVoices: sonioxConfig.multiSpeakerVoices !== false,
           translationTerms: normalizeTranslationTerms(sonioxConfig.translationTerms),
@@ -428,40 +319,8 @@ function validateServerCredentials(params: ServerCredentials): ServerCredentials
   return { origin: parseServerBaseUrl(params.origin), token: params.token.trim() };
 }
 
-function hasValidCartesiaKey(): boolean {
-  return isValidCartesiaApiKey(sonioxConfig.cartesiaApiKey);
-}
-
-function hasValidElevenLabsKey(): boolean {
-  return isValidElevenLabsApiKey(sonioxConfig.elevenLabsApiKey);
-}
-
-function hasValidGeminiKey(): boolean {
-  return isValidGeminiApiKey(sonioxConfig.geminiApiKey);
-}
-
-function getEffectiveTranslationMode(): TranslationMode {
-  return sonioxConfig.translationMode === 'gemini-sts' ? 'gemini-sts' : 'modular';
-}
-
-function getEffectiveTtsProvider(): TtsProvider {
-  if (sonioxConfig.ttsProvider === 'elevenlabs' && hasValidElevenLabsKey()) return 'elevenlabs';
-  if (sonioxConfig.ttsProvider === 'cartesia' && hasValidCartesiaKey()) return 'cartesia';
-  return 'soniox';
-}
-
-function getActiveTtsProvider(): ActiveVoiceProvider {
-  if (pipeline) return pipeline.getActiveTtsProvider();
-  return getEffectiveTranslationMode() === 'gemini-sts' ? 'gemini-sts' : getEffectiveTtsProvider();
-}
-
 function getProviderLabel(): string {
-  if (useServer) return 'Translation server';
-  if (getEffectiveTranslationMode() === 'gemini-sts') return 'Gemini Live STS';
-  const tts = getEffectiveTtsProvider();
-  if (tts === 'elevenlabs') return 'Soniox + ElevenLabs';
-  if (tts === 'cartesia') return 'Soniox + Cartesia';
-  return 'Soniox';
+  return useServer ? 'Translation server' : 'Soniox';
 }
 
 function sendToUI(channel: string, payload?: unknown): void {
@@ -480,18 +339,6 @@ function getStateSnapshot() {
     targetLanguage,
     hasCredentials: hasPersonalCredentials(),
     providerLabel: getProviderLabel(),
-    translationMode: getEffectiveTranslationMode(),
-    ttsProvider: getEffectiveTtsProvider(),
-    activeTtsProvider: getActiveTtsProvider(),
-    hasCartesiaKey: hasValidCartesiaKey(),
-    hasElevenLabsKey: hasValidElevenLabsKey(),
-    elevenLabsBaseUrl: sonioxConfig.elevenLabsBaseUrl || ELEVENLABS_CONFIG.DEFAULT_BASE_URL,
-    elevenLabsModel: sonioxConfig.elevenLabsModel || ELEVENLABS_CONFIG.DEFAULT_MODEL,
-    elevenLabsVoiceId: sonioxConfig.elevenLabsVoiceId || '',
-    hasGeminiKey: hasValidGeminiKey(),
-    geminiBaseUrl: sonioxConfig.geminiBaseUrl || GEMINI_CONFIG.DEFAULT_BASE_URL,
-    geminiModel: sonioxConfig.geminiModel || GEMINI_CONFIG.DEFAULT_MODEL,
-    geminiVoice: sonioxConfig.geminiVoice || GEMINI_CONFIG.DEFAULT_VOICE,
     ttsSpeed: sonioxConfig.ttsSpeed ?? SONIOX_CONFIG.DEFAULT_TTS_SPEED,
     multiSpeakerVoices: sonioxConfig.multiSpeakerVoices !== false,
     translationTerms: normalizeTranslationTerms(sonioxConfig.translationTerms),
@@ -1040,17 +887,11 @@ function ensurePipeline(): TranslationPipelineLike {
         ttsSpeed: sonioxConfig.ttsSpeed,
         multiSpeakerVoices: sonioxConfig.multiSpeakerVoices,
       })
-    : getEffectiveTranslationMode() === 'gemini-sts'
-      ? new GeminiLivePipeline({
-          ...sonioxConfig,
-          targetLanguage,
-          ttsEnabled: playbackController.getSettings().playTranslatedVoice,
-        })
-      : new SonioxTranslationPipeline({
-          ...sonioxConfig,
-          targetLanguage,
-          ttsEnabled: playbackController.getSettings().playTranslatedVoice,
-        });
+    : new SonioxTranslationPipeline({
+        ...sonioxConfig,
+        targetLanguage,
+        ttsEnabled: playbackController.getSettings().playTranslatedVoice,
+      });
   if (!isRemote) {
     next.setCinemaRawPassthrough(cinemaOriginalVoice);
   }
@@ -1071,8 +912,8 @@ function ensurePipeline(): TranslationPipelineLike {
 
   next.on('audio', (evt: TranslatedAudioEvent) => {
     // Only count direct-mode Soniox TTS output toward the user's local Soniox USD stats
-    // (server mode uses the shared server key; Cartesia is billed separately).
-    if (!isRemote && !(next instanceof GeminiLivePipeline) && next.getActiveTtsProvider() === 'soniox') {
+    // (server mode uses the shared server key).
+    if (!isRemote) {
       usageTracker?.recordOutputAudioBytes(evt.pcm24k.length);
     }
     if (typeof evt.latencyMs === 'number') {
@@ -1129,23 +970,13 @@ function ensurePipeline(): TranslationPipelineLike {
     sendToUI('audio:rawPassWindow', win);
   });
 
-  next.on('fallback', (message: string) => {
-    if (!isRemote) {
-      sonioxConfig.ttsProvider = 'soniox';
-      saveSettings();
-    }
-    emitToast('warn', message);
-    broadcastState();
-  });
-
   next.on('error', (err: Error) => {
     if (isRemote) {
       if (pipeline !== next) return;
       emitToast('error', err.message);
       void stopPipeline();
     } else {
-      const prefix = next instanceof GeminiLivePipeline ? 'Gemini Live error' : 'Translation error';
-      emitToast('error', `${prefix}: ${err.message}`);
+      emitToast('error', `Translation error: ${err.message}`);
     }
   });
   next.on('interrupted', () => {
@@ -2294,88 +2125,16 @@ function registerIpcHandlers(): void {
     async (
       _e,
       params: {
-        translationMode?: TranslationMode;
         apiKey?: string;
-        ttsProvider?: TtsProvider;
-        cartesiaApiKey?: string;
-        elevenLabsApiKey?: string;
-        elevenLabsBaseUrl?: string;
-        elevenLabsModel?: string;
-        elevenLabsVoiceId?: string;
-        geminiApiKey?: string;
-        geminiBaseUrl?: string;
-        geminiModel?: string;
-        geminiVoice?: string;
         ttsSpeed?: number;
         translationTerms?: TranslationTerm[];
       }
     ) => {
-      const prevMode = getEffectiveTranslationMode();
       const prevKey = (sonioxConfig.apiKey || '').trim();
       const prevTermsKey = JSON.stringify(normalizeTranslationTerms(sonioxConfig.translationTerms));
-      const prevProvider = getEffectiveTtsProvider();
-      const prevCartesiaKey = (sonioxConfig.cartesiaApiKey || '').trim();
-      const prevElevenKey = (sonioxConfig.elevenLabsApiKey || '').trim();
-      const prevElevenBase = (sonioxConfig.elevenLabsBaseUrl || '').trim();
-      const prevElevenModel = (sonioxConfig.elevenLabsModel || '').trim();
-      const prevElevenVoice = (sonioxConfig.elevenLabsVoiceId || '').trim();
-      const prevGeminiKey = (sonioxConfig.geminiApiKey || '').trim();
-      const prevGeminiBase = (sonioxConfig.geminiBaseUrl || '').trim();
-      const prevGeminiModel = (sonioxConfig.geminiModel || '').trim();
-      const prevGeminiVoice = (sonioxConfig.geminiVoice || '').trim();
 
-      const nextElevenBase =
-        typeof params.elevenLabsBaseUrl === 'string'
-          ? normalizeApiBaseUrl(params.elevenLabsBaseUrl, ELEVENLABS_CONFIG.DEFAULT_BASE_URL)
-          : sonioxConfig.elevenLabsBaseUrl || ELEVENLABS_CONFIG.DEFAULT_BASE_URL;
-      const nextGeminiBase =
-        typeof params.geminiBaseUrl === 'string'
-          ? normalizeApiBaseUrl(params.geminiBaseUrl, GEMINI_CONFIG.DEFAULT_BASE_URL)
-          : sonioxConfig.geminiBaseUrl || GEMINI_CONFIG.DEFAULT_BASE_URL;
-      let nextElevenVoice = sonioxConfig.elevenLabsVoiceId || ELEVENLABS_CONFIG.DEFAULT_VOICE_ID;
-      if (typeof params.elevenLabsVoiceId === 'string') {
-        const trimmedVoice = params.elevenLabsVoiceId.trim();
-        if (trimmedVoice && !isValidElevenLabsVoiceId(trimmedVoice)) {
-          throw new Error('Enter a valid ElevenLabs Voice ID (letters, numbers, - or _).');
-        }
-        nextElevenVoice = trimmedVoice || ELEVENLABS_CONFIG.DEFAULT_VOICE_ID;
-      }
-
-      if (params.translationMode === 'modular' || params.translationMode === 'gemini-sts') {
-        sonioxConfig.translationMode = params.translationMode;
-      }
       if (typeof params.apiKey === 'string' && params.apiKey.trim()) {
         sonioxConfig.apiKey = params.apiKey.trim();
-      }
-      if (typeof params.cartesiaApiKey === 'string' && params.cartesiaApiKey.trim()) {
-        sonioxConfig.cartesiaApiKey = params.cartesiaApiKey.trim();
-      }
-      if (typeof params.elevenLabsApiKey === 'string' && params.elevenLabsApiKey.trim()) {
-        sonioxConfig.elevenLabsApiKey = params.elevenLabsApiKey.trim();
-      }
-      sonioxConfig.elevenLabsBaseUrl = nextElevenBase;
-      if (typeof params.elevenLabsModel === 'string' && params.elevenLabsModel.trim()) {
-        sonioxConfig.elevenLabsModel = params.elevenLabsModel.trim();
-      }
-      if (typeof params.elevenLabsVoiceId === 'string') {
-        sonioxConfig.elevenLabsVoiceId = nextElevenVoice;
-      }
-      if (typeof params.geminiApiKey === 'string' && params.geminiApiKey.trim()) {
-        sonioxConfig.geminiApiKey = params.geminiApiKey.trim();
-      }
-      sonioxConfig.geminiBaseUrl = nextGeminiBase;
-      if (typeof params.geminiModel === 'string') {
-        sonioxConfig.geminiModel = params.geminiModel.trim() || GEMINI_CONFIG.DEFAULT_MODEL;
-      }
-      if (typeof params.geminiVoice === 'string' && params.geminiVoice.trim()) {
-        sonioxConfig.geminiVoice = params.geminiVoice.trim();
-      }
-      if (
-        params.ttsProvider === 'soniox' ||
-        params.ttsProvider === 'cartesia' ||
-        params.ttsProvider === 'elevenlabs'
-      ) {
-        sonioxConfig.ttsProvider = params.ttsProvider;
       }
       if (typeof params.ttsSpeed === 'number' && Number.isFinite(params.ttsSpeed)) {
         sonioxConfig.ttsSpeed = clampTtsSpeed(params.ttsSpeed);
@@ -2384,48 +2143,15 @@ function registerIpcHandlers(): void {
         sonioxConfig.translationTerms = normalizeTranslationTerms(params.translationTerms);
       }
 
-      const modeChanged = getEffectiveTranslationMode() !== prevMode;
       const keyChanged =
-        modeChanged ||
         JSON.stringify(normalizeTranslationTerms(sonioxConfig.translationTerms)) !== prevTermsKey ||
-        (sonioxConfig.apiKey || '').trim() !== prevKey ||
-        getEffectiveTtsProvider() !== prevProvider ||
-        (sonioxConfig.cartesiaApiKey || '').trim() !== prevCartesiaKey ||
-        (sonioxConfig.elevenLabsApiKey || '').trim() !== prevElevenKey ||
-        (sonioxConfig.elevenLabsBaseUrl || '').trim() !== prevElevenBase ||
-        (sonioxConfig.elevenLabsModel || '').trim() !== prevElevenModel ||
-        (sonioxConfig.elevenLabsVoiceId || '').trim() !== prevElevenVoice ||
-        (sonioxConfig.geminiApiKey || '').trim() !== prevGeminiKey ||
-        (sonioxConfig.geminiBaseUrl || '').trim() !== prevGeminiBase ||
-        (sonioxConfig.geminiModel || '').trim() !== prevGeminiModel ||
-        (sonioxConfig.geminiVoice || '').trim() !== prevGeminiVoice;
+        (sonioxConfig.apiKey || '').trim() !== prevKey;
 
       saveSettings();
 
       if (pipeline) {
         try {
-          if (modeChanged && !useServer) {
-            const old = pipeline;
-            pipeline = null;
-            old.removeAllListeners();
-            old.stop();
-            if (isRunning) {
-              if (!hasValidCredentials()) {
-                await stopPipeline();
-                emitToast('warn', 'Translation stopped: enter an API key for the selected mode.');
-              } else {
-                const replacement = ensurePipeline();
-                try {
-                  await replacement.start();
-                } catch (startErr) {
-                  await stopPipeline();
-                  throw startErr;
-                }
-              }
-            }
-          } else {
-            await pipeline.updateConfig(sonioxConfig);
-          }
+          await pipeline.updateConfig(sonioxConfig);
         } catch (err) {
           emitToast('error', `Failed to apply settings: ${err instanceof Error ? err.message : String(err)}`);
         }

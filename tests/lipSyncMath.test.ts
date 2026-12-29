@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { LiveLipSyncMath } from '../src/ui/lipSyncMath';
 
 describe('LiveLipSyncMath (Shared Production & E2E Lip-Sync Controller)', () => {
-  it('clears stale provider samples on setProviderPrior and preserves learned prior only for the same provider', () => {
+  it('preserves learned Soniox prior across resetForNewRun', () => {
     const math = new LiveLipSyncMath();
     // Default Soniox prior = 2450ms
     expect(math.getBreakdown().translationMs).toBe(2450);
@@ -17,20 +17,11 @@ describe('LiveLipSyncMath (Shared Production & E2E Lip-Sync Controller)', () => 
     // Same-provider resetForNewRun preserves learned ~2200ms prior
     math.resetForNewRun(true);
     expect(math.getBreakdown().translationMs).toBe(2200);
-
-    // Switching to Cartesia resets window and adopts Cartesia prior (1550ms), never carrying 2200ms!
-    math.setProviderPrior('cartesia');
-    expect(math.getBreakdown().translationMs).toBe(1550);
     expect(math.getBreakdown().samples).toBe(0);
-
-    // Subsequent resetForNewRun stays on Cartesia 1550ms
-    math.resetForNewRun(true);
-    expect(math.getBreakdown().translationMs).toBe(1550);
   });
 
   it('rejects single noisy startup outliers via prior-anchored warmup median and converges cleanly in 2-3 phrases', () => {
     const math = new LiveLipSyncMath();
-    math.setProviderPrior('soniox');
     const initialTarget = math.getBreakdown().targetQueueDelayMs;
 
     // Single noisy first phrase (3900ms outlier vs 2650ms prior) must NOT jump Aud by +1250ms

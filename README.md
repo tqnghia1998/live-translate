@@ -13,11 +13,10 @@ Captures audio directly from any selected application (Zoom, Chrome, VLC, Teams,
    - **Smooth live switching (apps, languages & settings):** Switching target apps mid-recording (`translator:switchApp`) re-attaches the native audio tap and video relay in `~150 ms` without closing Soniox STT/TTS WebSockets or reloading the AI vocal separator. Switching languages mid-recording opens the new STT socket in the background (Make-Before-Break) and swaps atomically with 0 ms audio drop while keeping the persistent TTS socket open. Changing TTS speed applies immediately with 0 ms interruption; changing API keys hot-swaps both sockets seamlessly.
    - **App picker & pre-warming:** Lists all running applications (with actively playing apps sorted at the top with a live audio indicator) and remembers your last selected app across restarts; choosing an app opens both STT and TTS WebSockets in parallel before you click Start.
    - **Keepalive & silent recovery:** Sends `{"type": "ping"}` every 10 s on STT when audio pauses (preventing Soniox's 20 s idle `408 request_timeout`) and reconnects silently with exponential backoff on drops.
-   - **Mid-sentence forwarding & Multi-Speaker Voices:** Enables `enable_speaker_diarization: true` on `stt-rt-v6` (toggleable live in Settings `⚙` via **Multi-Speaker**), estimates each speaker's vocal pitch (`F0 Hz` via YIN CMNDF on the captured 16 kHz PCM), and locks each detected speaker to a distinct pitch-matched male/female voice across both Cartesia `sonic-3.6` (`Paige`/`Skylar`/`Jacqueline`/`Gemma` & `Daniel`/`Parker`/`Archie`/`Clive`) and Soniox `tts-rt-v2` (`Brooke`/`Logan`/`Wei`/`Kenji`/etc.) over the same single WebSocket. Routes finalized translated tokens (plus same-language passthrough) straight into TTS and locks translated movie subtitles directly to the `pcm-worklet.js` audio playout queue.
+   - **Mid-sentence forwarding & Multi-Speaker Voices:** Enables `enable_speaker_diarization: true` on `stt-rt-v6` (toggleable live in Settings `⚙` via **Multi-Speaker**), estimates each speaker's vocal pitch (`F0 Hz` via YIN CMNDF on the captured 16 kHz PCM), and locks each detected speaker to a distinct pitch-matched male/female voice on Soniox `tts-rt-v2` (`Brooke`/`Logan`/`Wei`/`Kenji`/etc.) over the same single WebSocket. Routes finalized translated tokens (plus same-language passthrough) straight into TTS and locks translated movie subtitles directly to the `pcm-worklet.js` audio playout queue.
 
-2. **Selectable Real-Time TTS (`Soniox tts-rt-v2` or `Cartesia Sonic 3`):**
-   - **Soniox `tts-rt-v2` (default, single API key):** Connects persistently to `wss://tts-rt.soniox.com/tts-websocket` (`TCP_NODELAY`, `perMessageDeflate: false`, `{"keep_alive": true}` every 10 s), using natural conversational voices (**Brooke** EN, **Meilin** ZH, **Sari** ID, **Huong** VI) at 24 kHz Int16LE mono PCM streamed directly into a dedicated 24 kHz Web Audio `AudioWorklet` (`pcm-worklet.js`).
-   - **Cartesia Sonic 3.6 (optional expressive voice in Settings `⚙`, default voice Paige):** Connects persistently to `wss://api.cartesia.ai/tts/websocket` (`sonic-3.6`, `24 kHz` `pcm_s16le` raw mono), buffering full sentences or grammatical clauses (`12 words` / `32 CJK chars` / `minClauseWords: 5` / `260 ms` debounce, strictly word-boundary safe) and pipelining each on its own self-contained `context_id` (`continue: false`) for clean, expressive speech without continuation boundary word repetitions across all 4 languages (`en`, `zh`, `id`, `vi`). Switching voice engines in Settings hot-swaps only the TTS socket live without interrupting STT.
+2. **Real-Time TTS (`Soniox tts-rt-v2`):**
+   - **Soniox `tts-rt-v2` (single API key):** Connects persistently to `wss://tts-rt.soniox.com/tts-websocket` (`TCP_NODELAY`, `perMessageDeflate: false`, `{"keep_alive": true}` every 10 s), using natural conversational voices (**Brooke** EN, **Meilin** ZH, **Sari** ID, **Huong** VI) at 24 kHz Int16LE mono PCM streamed directly into a dedicated 24 kHz Web Audio `AudioWorklet` (`pcm-worklet.js`).
    - `SmartPhraseBuffer` prioritizes full sentences and grammatical clauses (`8 words` / `24 CJK chars` / `minClauseWords: 4` / `220 ms` debounce on Soniox TTS; never splits sub-word tokens mid-word), and strips bilingual hesitation fillers (`uh`, `um`, `er`, `ah`, `hmm`, `嗯`, `呃`, etc.).
    - Each clause opens a fresh `stream_id` with `text_end: true` on the same persistent WebSocket so clauses synthesize in parallel on Soniox GPUs (`~420 ms` warm TTFA, 0% local CPU) and emit strictly in FIFO order, with lossless leading/trailing silence trimming (`< -43.5 dBFS`), lossless inter-clause pause trimming when playout queue exceeds `120 ms`, early-phrase lip-sync alignment padding (`≤ 550 ms`) so short clauses land right on the delayed speaker's lips, and automatic runtime TTS speed boost (up to `1.3×`, without mutating saved settings) to smoothly drain sustained `≥ 750 ms` playout backlogs with 0 ms interruption.
 
@@ -66,9 +65,6 @@ Set your key in `.env` (or enter it in the in-app **Settings (`⚙`)** popover, 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `SONIOX_API_KEY` | *(required)* | Soniox API key sent as `Authorization: Bearer <key>` to `stt-rt-v6` and `tts-rt-v2`. |
-| `TTS_PROVIDER` | `soniox` *(or `cartesia` if key set)* | Voice synthesis engine: `soniox` (`tts-rt-v2`) or `cartesia` (`sonic-3.6`). |
-| `CARTESIA_API_KEY` | *(optional)* | Cartesia API key (`X-API-Key`) for ultra-low-latency Sonic 3.6 TTS (`~40–90 ms` TTFA). |
-| `CARTESIA_VOICE_ID` | Paige UUID | Optional custom/cloned Cartesia multilingual voice UUID. |
 | `DEFAULT_TARGET_LANGUAGE` | `en` | Startup target language: `en`, `zh`, `id`, or `vi`. |
 | `SONIOX_TTS_SPEED` | `1.15` | Speaking speed multiplier (`0.7`–`1.3`; UI presets `1.0`, `1.15`, `1.3`). |
 | `VOCAL_MODEL_DIR` | OS app support dir | Optional custom directory for the downloaded `UVR-MDX-NET-Inst_HQ_4.onnx` model. |
@@ -125,6 +121,6 @@ Verifies the full live pipeline off-screen against real YouTube videos across 5 
 ```bash
 npm run build
 npm run test:e2e                # Fast 2-speaker check (zPC5xVe3Yrk)
-npm run test:e2e:multispeaker   # 3-speaker mixed-gender check (On_OX2oZgZE; pass -- --provider cartesia to test Cartesia)
+npm run test:e2e:multispeaker   # 3-speaker mixed-gender check (On_OX2oZgZE)
 ```
-Requires macOS, a valid `SONIOX_API_KEY` (and `CARTESIA_API_KEY` only if passing `-- --provider cartesia`), and built `dist/` + `native/bin/*`.
+Requires macOS, a valid `SONIOX_API_KEY`, and built `dist/` + `native/bin/*`.

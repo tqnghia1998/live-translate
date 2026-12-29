@@ -50,7 +50,7 @@ describe('Soniox STT protocol errors in shared streams', () => {
 
     try {
       await vi.advanceTimersByTimeAsync(0);
-      expect(status).toHaveBeenLastCalledWith('ready', { ttsProvider: 'soniox' });
+      expect(status).toHaveBeenLastCalledWith('ready');
       const stt = sockets.find((socket) => socket.sent[0]?.model === 'stt-rt-v6')!;
       const tts = sockets.find((socket) => socket !== stt)!;
       stt.receive({
@@ -64,7 +64,7 @@ describe('Soniox STT protocol errors in shared streams', () => {
       expect(sockets[2].sent[0]).toMatchObject({ context: { text: 'Bonjour.' } });
       expect(tts.readyState).toBe(1);
       expect(status).not.toHaveBeenCalledWith('unavailable');
-      expect(status).toHaveBeenLastCalledWith('ready', { ttsProvider: 'soniox' });
+      expect(status).toHaveBeenLastCalledWith('ready');
     } finally {
       session.stop();
       vi.useRealTimers();

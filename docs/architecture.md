@@ -16,7 +16,7 @@ Target App Audio Tree
        │              └─ SonioxSttClient (wss://stt-rt.soniox.com/transcribe-websocket, stt-rt-v6)
        │                   ├─ inputTranscript / outputTranscript ──► IPC translator:subtitle
        │                   └─ translatedFinalChunk (is_final && translation_status === "translation" | same-lang "none")
-       │                        └─ SonioxTtsClient (tts-rt-v2) OR CartesiaTtsClient (sonic-3.6) ──► SmartPhraseBuffer
+       │                        └─ SonioxTtsClient (tts-rt-v2) ──► SmartPhraseBuffer
        │                             └─ persistent 24kHz Int16LE PCM WebSocket ──► IPC audio:translated
        │                                  └─ Renderer 24kHz AudioWorklet (src/ui/pcm-worklet.js)
        └─ stderr: NDJSON events (ready, mute_changed, processes_updated, output_route_changed, error)
@@ -90,14 +90,6 @@ Target App Window (optional Lip-Sync Cinema mode)
   - Send clause: `{"stream_id":"tts-<n>","text":"...","text_end":true}`
 - **Server responses & silence trimming:** JSON frames `{"stream_id":"tts-<n>","audio":"<base64 pcm_s16le 24kHz>","audio_end"?:true,"terminated"?:true}`. Leading/trailing dead air (`< -43.5 dBFS`) is trimmed losslessly (`10 ms` lead-in / `20 ms` breath + micro-fades), `isFirstChunk` is set `true` only on chunk 1 so continuation chunks never pollute latency telemetry, and concurrent streams emit strictly in FIFO `streamOrder`.
 - **Keepalive & idle recovery:** Sends `{"keep_alive":true}` every 10 s when idle (note: STT uses `{"type":"ping"}`, whereas TTS requires `{"keep_alive":true}`); `408 request_timeout` emits `idleTimeout` and reconnects silently without an error toast.
-
-### 5. Cartesia Sonic 3.6 Real-Time TTS WebSocket (`src/tts/cartesiaTtsClient.ts`)
-- **Endpoint:** `wss://api.cartesia.ai/tts/websocket?cartesia_version=2026-08-14` (`X-API-Key` + `Cartesia-Version` headers, `model_id: "sonic-3.6"`, default voice Paige `86faee7e-bf54-4293-bd90-076138544609`, `TCP_NODELAY`, `perMessageDeflate: false`).
-- **Pipelined full-sentence `context_id` streaming:** Buffers complete sentences or substantial clauses (`maxWords: 12`, `maxCjkChars: 32`, `minClauseWords: 5`, `minClauseCjkChars: 12`, `260 ms` debounce, strictly word-boundary safe, flushes immediately on speaker switch, suppresses consecutive verbatim duplicate full sentences) and dispatches each on its own self-contained `context_id` (`continue: false`, normalized terminal punctuation) with a local `MAX_IN_FLIGHT_CONTEXTS = 2` queue to prevent `429` concurrency rejections. Supports per-speaker pitch-matched voices via `voiceResolver` (`src/audio/speakerPitch.ts`), attaches spoken `text` on chunk 1 for audio-locked subtitles, preserves FIFO `contextOrder` emission, trims leading/trailing silence, and sends `{ context_id, cancel: true }` on interruption.
-
-### 6. Gemini Live STS Session Resumption & Compression (`src/gemini/geminiLivePipeline.ts`)
-- **Setup payload (`BidiGenerateContent`):** Enables `contextWindowCompression: { slidingWindow: {} }` on every session and sends `sessionResumption: attemptedHandle ? { handle: attemptedHandle } : {}` so long-running audio sessions compress older turns and reconnect seamlessly.
-- **Handle lifecycle & `goAway` rotation:** Stores `sessionResumptionUpdate.newHandle` in memory only when `resumable !== false` and non-empty. Proactively rotates via `reconnectNow()` on `goAway` (guarded by `goAwayPending`) and retains the handle across unexpected drops. If setup fails while attempting a saved handle, that handle is cleared automatically so the next retry opens a fresh session. Handles are also cleared on `stop()`, `resetSpeakerVoices()` (app switches), `setTargetLanguage()`, and credential/base-URL/model/voice changes in `updateConfig()`.
 
 ---
 

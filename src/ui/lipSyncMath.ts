@@ -1,5 +1,3 @@
-export type LipSyncTtsProvider = 'soniox' | 'cartesia' | 'elevenlabs' | 'gemini-sts';
-
 export interface LipSyncBreakdown {
   translationMs: number;
   playoutMs: number;
@@ -39,10 +37,8 @@ export class LiveLipSyncMath {
   // Paired exact per-phrase end-to-end audio delay: (tap + synthLatency + clampedPrePushWait + hwOut)
   private combinedAudioWindow: number[] = [];
   private latencyWindow: number[] = [];
-  private latencyWindowProvider: LipSyncTtsProvider = 'soniox';
   private smoothedAudioMsEma: number | null = null;
-  private activeProvider: LipSyncTtsProvider = 'soniox';
-  private fallbackTranslationLatencyMs = 2450;
+  private priorTranslationLatencyMs = 2450;
   private liveQueueMs = 0;
   private lastPlayoutWaitMs = 80;
   private webAudioHwMs = 0;
@@ -61,47 +57,18 @@ export class LiveLipSyncMath {
     this.headless = options?.headless === true;
   }
 
-  /**
-   * Switch TTS provider prior cleanly. Clears stale samples from the old provider so
-   * switching Soniox <-> Cartesia (idle, live, or via HTTP 402 fallback) never contaminates
-   * the new provider's delay model or gets overwritten on `resetForNewRun()`.
-   */
-  setProviderPrior(provider: LipSyncTtsProvider): void {
-    if (provider === this.activeProvider) return;
-    this.activeProvider = provider;
-    this.fallbackTranslationLatencyMs =
-      provider === 'gemini-sts'
-        ? 1400
-        : provider === 'cartesia'
-          ? 1550
-          : provider === 'elevenlabs'
-            ? 1650
-            : 2450;
-    this.latencyWindowProvider = provider;
-    this.combinedAudioWindow = [];
-    this.latencyWindow = [];
-    this.smoothedAudioMsEma = null;
-    this.hasInitialLock = false;
-    this.runStartedAtPerf = performance.now();
-  }
-
   resetForNewRun(preserveLearnedPrior = true): void {
-    // Only carry over learned steady-state latency from the SAME TTS provider
-    if (
-      preserveLearnedPrior &&
-      this.latencyWindowProvider === this.activeProvider &&
-      this.latencyWindow.length >= 4
-    ) {
-      const learned = Math.round(this.medianOf(this.latencyWindow, this.fallbackTranslationLatencyMs));
+    // Carry over learned steady-state translation latency across runs
+    if (preserveLearnedPrior && this.latencyWindow.length >= 4) {
+      const learned = Math.round(this.medianOf(this.latencyWindow, this.priorTranslationLatencyMs));
       if (learned >= 900 && learned <= 3600) {
-        this.fallbackTranslationLatencyMs = learned;
+        this.priorTranslationLatencyMs = learned;
       }
     }
     this.hasInitialLock = false;
     this.runStartedAtPerf = performance.now();
     this.combinedAudioWindow = [];
     this.latencyWindow = [];
-    this.latencyWindowProvider = this.activeProvider;
     this.smoothedAudioMsEma = null;
     this.liveQueueMs = 0;
     this.lastPlayoutWaitMs = 80;
@@ -125,7 +92,6 @@ export class LiveLipSyncMath {
 
   recordTranslationLatency(latencyMs: number): void {
     if (!Number.isFinite(latencyMs) || latencyMs < 600 || latencyMs > 4500) return;
-    this.latencyWindowProvider = this.activeProvider;
     this.latencyWindow.push(latencyMs);
     if (this.latencyWindow.length > 11) this.latencyWindow.shift();
 
@@ -134,7 +100,7 @@ export class LiveLipSyncMath {
       const priorTotal = this.computePriorTotalAudioMs();
       const effective =
         this.latencyWindow.length < 3
-          ? [this.fallbackTranslationLatencyMs, ...this.latencyWindow]
+          ? [this.priorTranslationLatencyMs, ...this.latencyWindow]
           : this.latencyWindow;
       const medLat = this.medianOf(effective, latencyMs);
       const total =
@@ -248,7 +214,7 @@ export class LiveLipSyncMath {
   private computePriorTotalAudioMs(): number {
     return (
       this.audioTapOverheadMs +
-      this.fallbackTranslationLatencyMs +
+      this.priorTranslationLatencyMs +
       this.defaultPlayoutWaitMs +
       Math.round(this.audioOutputHwMs)
     );
@@ -264,9 +230,9 @@ export class LiveLipSyncMath {
   getMedianTranslationMs(): number {
     const effective =
       this.latencyWindow.length > 0 && this.latencyWindow.length < 3
-        ? [this.fallbackTranslationLatencyMs, ...this.latencyWindow]
+        ? [this.priorTranslationLatencyMs, ...this.latencyWindow]
         : this.latencyWindow;
-    return this.medianOf(effective, this.fallbackTranslationLatencyMs);
+    return this.medianOf(effective, this.priorTranslationLatencyMs);
   }
 
   getBreakdown(currentQueueDelayMs?: number, decodeLeadAbsorbed = true): LipSyncBreakdown {

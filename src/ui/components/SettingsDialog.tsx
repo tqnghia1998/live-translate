@@ -12,7 +12,6 @@ import {
   IconButton,
   Kbd,
   SegmentedControl,
-  Select,
   Separator,
   Slider,
   Switch,
@@ -23,15 +22,8 @@ import {
 } from '@radix-ui/themes';
 import { ChevronDown, ChevronRight, ExternalLink, RotateCcw, Server, X } from 'lucide-react';
 import {
-  clampElevenLabsSpeed,
-  ELEVENLABS_CONFIG,
-  ELEVENLABS_MODELS,
   formatTranslationTermsText,
-  GEMINI_CONFIG,
-  GEMINI_VOICES,
   parseTranslationTermsText,
-  type TranslationMode,
-  type TtsProvider,
 } from '../../config/constants';
 import type { MediaController, UISnapshot } from '../mediaController';
 
@@ -77,20 +69,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [serverOrigin, setServerOrigin] = useState('');
   const [serverToken, setServerToken] = useState('');
   const [serverError, setServerError] = useState('');
-  const [translationMode, setTranslationMode] = useState<TranslationMode>('modular');
   const [apiKey, setApiKey] = useState('');
-  const [cartesiaKey, setCartesiaKey] = useState('');
-  const [elevenLabsKey, setElevenLabsKey] = useState('');
-  const [elevenLabsBaseUrl, setElevenLabsBaseUrl] = useState<string>(ELEVENLABS_CONFIG.DEFAULT_BASE_URL);
-  const [elevenLabsModel, setElevenLabsModel] = useState<string>(ELEVENLABS_CONFIG.DEFAULT_MODEL);
-  const [elevenLabsVoiceId, setElevenLabsVoiceId] = useState('');
-  const [showElevenAdvanced, setShowElevenAdvanced] = useState(false);
-  const [geminiKey, setGeminiKey] = useState('');
-  const [geminiBaseUrl, setGeminiBaseUrl] = useState<string>(GEMINI_CONFIG.DEFAULT_BASE_URL);
-  const [geminiModel, setGeminiModel] = useState<string>(GEMINI_CONFIG.DEFAULT_MODEL);
-  const [geminiVoice, setGeminiVoice] = useState<string>(GEMINI_CONFIG.DEFAULT_VOICE);
-  const [showGeminiAdvanced, setShowGeminiAdvanced] = useState(false);
-  const [ttsProvider, setTtsProvider] = useState<TtsProvider>('soniox');
   const [ttsSpeed, setTtsSpeed] = useState('1.15');
   const [translationTermsText, setTranslationTermsText] = useState('');
   const [showGlossary, setShowGlossary] = useState(false);
@@ -114,22 +93,9 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     setServerOrigin(state.serverOrigin ?? '');
     setServerToken('');
     setServerError('');
-    setTranslationMode(state.translationMode ?? 'modular');
-    setTtsProvider(state.ttsProvider ?? 'soniox');
     const savedSpeed = state.ttsSpeed ?? 1.15;
     setTtsSpeed(String(savedSpeed));
     setApiKey('');
-    setCartesiaKey('');
-    setElevenLabsKey('');
-    setElevenLabsBaseUrl(state.elevenLabsBaseUrl || ELEVENLABS_CONFIG.DEFAULT_BASE_URL);
-    setElevenLabsModel(state.elevenLabsModel || ELEVENLABS_CONFIG.DEFAULT_MODEL);
-    setElevenLabsVoiceId(state.elevenLabsVoiceId || '');
-    setShowElevenAdvanced(false);
-    setGeminiKey('');
-    setGeminiBaseUrl(state.geminiBaseUrl || GEMINI_CONFIG.DEFAULT_BASE_URL);
-    setGeminiModel(state.geminiModel || GEMINI_CONFIG.DEFAULT_MODEL);
-    setGeminiVoice(state.geminiVoice || GEMINI_CONFIG.DEFAULT_VOICE);
-    setShowGeminiAdvanced(false);
     setTranslationTermsText(formatTranslationTermsText(state.translationTerms));
     setShowGlossary(false);
     void controller.refreshUsage();
@@ -160,18 +126,12 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   }, [open, activeTab, controller]);
 
   const soundMode = state?.playback.removeVoiceOnly ? 'bgm' : 'mute';
-  // Before the server reports a provider, activeTtsProvider can still reflect local settings.
-  const serverProvider = state?.useServer &&
+  const serverConnected = Boolean(
+    state?.useServer &&
     (state.connectionState === 'connected' || state.connectionState === 'reconnecting')
-    ? state.activeTtsProvider
-    : undefined;
-  const activeGemini = (state?.useServer
-    ? serverProvider
-    : state?.activeTtsProvider ?? state?.translationMode) === 'gemini-sts';
-  const canEditGlossary = !state?.useServer && translationMode === 'modular';
-  const isElevenLabs = (state?.useServer ? serverProvider : ttsProvider) === 'elevenlabs';
-  const effectiveTtsSpeed = isElevenLabs ? String(clampElevenLabsSpeed(Number(ttsSpeed))) : ttsSpeed;
-  const speedPresets = ['1', '1.15', isElevenLabs ? String(ELEVENLABS_CONFIG.MAX_TTS_SPEED) : '1.3'];
+  );
+  const canEditGlossary = !state?.useServer;
+  const speedPresets = ['1', '1.15', '1.3'];
 
   const handleSaveEngine = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -220,10 +180,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           setServerToken('');
         }
 
-        if (prevUseServer && serverProvider !== 'gemini-sts') {
+        if (prevUseServer) {
           const ok = await controller.saveCredentials({
-            translationMode,
-            ttsProvider,
             ttsSpeed: Number(ttsSpeed) || 1.15,
           });
           if (!ok) return;
@@ -232,43 +190,14 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         return;
       }
 
-      if (prevUseServer) {
-        if (translationMode === 'gemini-sts') {
-          if (!geminiKey.trim() && !state?.hasGeminiKey) {
-            setServerError('Enter your Gemini API key to switch to Own API Keys.');
-            apiKeyInputRef.current?.focus();
-            return;
-          }
-        } else {
-          if (!apiKey.trim() && !state?.hasApiKey) {
-            setServerError('Enter your Soniox API key to switch to Own API Keys.');
-            apiKeyInputRef.current?.focus();
-            return;
-          }
-          if (ttsProvider === 'cartesia' && !cartesiaKey.trim() && !state?.hasCartesiaKey) {
-            setServerError('Enter your Cartesia API key or choose Soniox voice output.');
-            return;
-          }
-          if (ttsProvider === 'elevenlabs' && !elevenLabsKey.trim() && !state?.hasElevenLabsKey) {
-            setServerError('Enter your ElevenLabs API key or choose Soniox voice output.');
-            return;
-          }
-        }
+      if (prevUseServer && !apiKey.trim() && !state?.hasApiKey) {
+        setServerError('Enter your Soniox API key to switch to Own API Keys.');
+        apiKeyInputRef.current?.focus();
+        return;
       }
 
       const ok = await controller.saveCredentials({
-        translationMode,
         apiKey,
-        ttsProvider,
-        cartesiaApiKey: cartesiaKey,
-        elevenLabsApiKey: elevenLabsKey,
-        elevenLabsBaseUrl,
-        elevenLabsModel,
-        elevenLabsVoiceId,
-        geminiApiKey: geminiKey,
-        geminiBaseUrl,
-        geminiModel,
-        geminiVoice,
         ttsSpeed: Number(ttsSpeed) || 1.15,
         ...(canEditGlossary ? { translationTerms: parseTranslationTermsText(translationTermsText) } : {}),
       });
@@ -283,9 +212,6 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       }
 
       setApiKey('');
-      setCartesiaKey('');
-      setElevenLabsKey('');
-      setGeminiKey('');
       onOpenChange(false);
     } catch (err) {
       setServerError(err instanceof Error ? err.message : String(err));
@@ -321,12 +247,12 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       <SegmentedControl.Root
         size="1"
         aria-label={label}
-        value={effectiveTtsSpeed}
+        value={ttsSpeed}
         onValueChange={setTtsSpeed}
       >
-        {!speedPresets.includes(effectiveTtsSpeed) && (
-          <SegmentedControl.Item value={effectiveTtsSpeed} style={{ cursor: 'pointer' }}>
-            {effectiveTtsSpeed}x
+        {!speedPresets.includes(ttsSpeed) && (
+          <SegmentedControl.Item value={ttsSpeed} style={{ cursor: 'pointer' }}>
+            {ttsSpeed}x
           </SegmentedControl.Item>
         )}
         {speedPresets.map((speed) => (
@@ -485,7 +411,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   state?.playback.playTranslatedVoice !== false,
                   (checked) => void controller.setPlayTranslatedVoice(checked)
                 )}
-                {!activeGemini && renderSwitchRow(
+                {renderSwitchRow(
                   'Multi-Speaker Voices',
                   'Detect speakers and assign pitch-matched voices',
                   state?.multiSpeakerVoices !== false,
@@ -548,7 +474,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   <Text size="1" color="gray">
                     {engineSource === 'server'
                       ? 'Connect to a shared translation server — no personal API keys needed.'
-                      : 'Translate directly using your own Soniox or Gemini credentials.'}
+                      : 'Translate directly using your own Soniox API key.'}
                   </Text>
                 </Flex>
 
@@ -614,53 +540,28 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     </Flex>
                   </Card>
                 ) : (
-                  <>
-                    <Flex direction="column" gap="1">
-                      <Flex align="center" justify="between" gap="3">
-                        <Text size="2" weight="medium">
-                          Pipeline Mode
-                        </Text>
-                        <SegmentedControl.Root
-                          size="1"
-                          value={translationMode}
-                          onValueChange={(val) =>
-                            setTranslationMode(val === 'gemini-sts' ? 'gemini-sts' : 'modular')
-                          }
-                        >
-                          <SegmentedControl.Item value="modular" style={{ cursor: 'pointer' }}>
-                            STT + Voice
-                          </SegmentedControl.Item>
-                          <SegmentedControl.Item value="gemini-sts" style={{ cursor: 'pointer' }}>
-                            Gemini Live STS
-                          </SegmentedControl.Item>
-                        </SegmentedControl.Root>
-                      </Flex>
-                      <Text size="1" color="gray">
-                        {translationMode === 'gemini-sts'
-                          ? 'Direct end-to-end speech-to-speech translation via Gemini Live API.'
-                          : 'Soniox real-time translation paired with your choice of voice engine.'}
-                      </Text>
-                    </Flex>
-
-                {translationMode === 'modular' ? (
-                  <>
-                    <Card size="1" variant="surface">
-                      <Flex direction="column" gap="2">
-                        <Flex align="center" justify="between" gap="2">
-                          <Flex align="center" gap="2">
-                            <Text size="2" weight="medium">
-                              Speech &amp; Translation
-                            </Text>
-                            <Badge size="1" variant="soft" color="gray">
-                              Soniox · stt-rt-v6
-                            </Badge>
-                          </Flex>
-                          {state?.hasApiKey && (
-                            <Badge size="1" variant="soft" color="teal">
-                              Saved
-                            </Badge>
-                          )}
+                  <Card size="1" variant="surface">
+                    <Flex direction="column" gap="3">
+                      <Flex align="center" justify="between" gap="2">
+                        <Flex align="center" gap="2">
+                          <Text size="2" weight="medium">
+                            Soniox
+                          </Text>
+                          <Badge size="1" variant="soft" color="gray">
+                            stt-rt-v6 + tts-rt-v2
+                          </Badge>
                         </Flex>
+                        {state?.hasApiKey && (
+                          <Badge size="1" variant="soft" color="teal">
+                            Saved
+                          </Badge>
+                        )}
+                      </Flex>
+
+                      <Flex direction="column" gap="1">
+                        <Text as="label" size="1" color="gray" htmlFor="soniox-api-key">
+                          API Key
+                        </Text>
                         <TextField.Root
                           ref={apiKeyInputRef}
                           id="soniox-api-key"
@@ -674,322 +575,63 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                               : 'Enter SONIOX_API_KEY'
                           }
                         />
-                        {canEditGlossary ? (() => {
-                          const parsedCount = parseTranslationTermsText(translationTermsText).length;
-                          return (
-                            <Flex direction="column" gap="2">
-                              <Button
-                                type="button"
-                                size="1"
-                                variant="ghost"
-                                color="gray"
-                                onClick={() => setShowGlossary((v) => !v)}
-                                style={{ alignSelf: 'flex-start', cursor: 'pointer' }}
-                              >
-                                {showGlossary ? (
-                                  <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />
-                                ) : (
-                                  <ChevronRight size={14} strokeWidth={1.75} aria-hidden="true" />
-                                )}
-                                <span>
-                                  {parsedCount > 0
-                                    ? `Glossary (${parsedCount} ${parsedCount === 1 ? 'term' : 'terms'})`
-                                    : 'Glossary (optional)'}
-                                </span>
-                              </Button>
-
-                              {showGlossary && (
-                                <Flex direction="column" gap="1">
-                                  <Text as="label" size="1" color="gray" htmlFor="soniox-translation-terms">
-                                    Translation terms (<Code size="1">source -&gt; target</Code>, one per line)
-                                  </Text>
-                                  <TextArea
-                                    id="soniox-translation-terms"
-                                    size="1"
-                                    rows={3}
-                                    value={translationTermsText}
-                                    onChange={(e) => setTranslationTermsText(e.target.value)}
-                                    placeholder={'熔断 -> circuit breaking\n限流 -> rate limiting'}
-                                    style={{ resize: 'vertical' }}
-                                  />
-                                  <Text size="1" color="gray">
-                                    Applies to local STT + Voice only.
-                                  </Text>
-                                </Flex>
-                              )}
-                            </Flex>
-                          );
-                        })() : (
-                          <Text size="1" color="gray">Glossary is available only in local STT + Voice mode.</Text>
-                        )}
                       </Flex>
-                    </Card>
 
-                    <Card size="1" variant="surface">
-                      <Flex direction="column" gap="3">
-                        <Flex align="center" justify="between" gap="2">
-                          <Text size="2" weight="medium">
-                            Voice Output
-                          </Text>
-                          {((ttsProvider === 'soniox' && state?.hasApiKey) ||
-                            (ttsProvider === 'cartesia' && state?.hasCartesiaKey) ||
-                            (ttsProvider === 'elevenlabs' && state?.hasElevenLabsKey)) && (
-                            <Badge size="1" variant="soft" color="teal">
-                              Saved
-                            </Badge>
-                          )}
-                        </Flex>
-
-                        <SegmentedControl.Root
-                          size="1"
-                          value={ttsProvider}
-                          onValueChange={(val) => {
-                            if (val === 'soniox' || val === 'cartesia' || val === 'elevenlabs') {
-                              setTtsProvider(val);
-                            }
-                          }}
-                          style={{ width: '100%' }}
-                        >
-                          <SegmentedControl.Item value="soniox" style={{ cursor: 'pointer' }}>
-                            Soniox
-                          </SegmentedControl.Item>
-                          <SegmentedControl.Item value="cartesia" style={{ cursor: 'pointer' }}>
-                            Cartesia
-                          </SegmentedControl.Item>
-                          <SegmentedControl.Item value="elevenlabs" style={{ cursor: 'pointer' }}>
-                            ElevenLabs
-                          </SegmentedControl.Item>
-                        </SegmentedControl.Root>
-
-                        {ttsProvider === 'soniox' && (
-                          <Text size="1" color="gray">
-                            Uses your Soniox API key above (<Code size="1">tts-rt-v2</Code>).
-                          </Text>
-                        )}
-
-                        {ttsProvider === 'cartesia' && (
-                          <Flex direction="column" gap="1">
-                            <Text as="label" size="1" color="gray" htmlFor="cartesia-api-key">
-                              Cartesia API Key (<Code size="1">sonic-3.6</Code>)
-                            </Text>
-                            <TextField.Root
-                              id="cartesia-api-key"
-                              type="password"
-                              autoComplete="off"
-                              value={cartesiaKey}
-                              onChange={(e) => setCartesiaKey(e.target.value)}
-                              placeholder={
-                                state?.hasCartesiaKey
-                                  ? '•••••••• (saved — enter new key to replace)'
-                                  : 'Enter CARTESIA_API_KEY'
-                              }
-                            />
-                          </Flex>
-                        )}
-
-                        {ttsProvider === 'elevenlabs' && (
+                      {canEditGlossary && (() => {
+                        const parsedCount = parseTranslationTermsText(translationTermsText).length;
+                        return (
                           <Flex direction="column" gap="2">
-                            <Flex direction="column" gap="1">
-                              <Text as="label" size="1" color="gray" htmlFor="elevenlabs-api-key">
-                                ElevenLabs API Key
-                              </Text>
-                              <TextField.Root
-                                id="elevenlabs-api-key"
-                                type="password"
-                                autoComplete="off"
-                                value={elevenLabsKey}
-                                onChange={(e) => setElevenLabsKey(e.target.value)}
-                                placeholder={
-                                  state?.hasElevenLabsKey
-                                    ? '•••••••• (saved — enter new key to replace)'
-                                    : 'Enter ELEVENLABS_API_KEY'
-                                }
-                              />
-                            </Flex>
-
-                            <Flex direction="column" gap="1">
-                              <Text as="label" size="1" color="gray" htmlFor="elevenlabs-base-url">
-                                API Base URL
-                              </Text>
-                              <TextField.Root
-                                id="elevenlabs-base-url"
-                                type="url"
-                                autoComplete="off"
-                                value={elevenLabsBaseUrl}
-                                onChange={(e) => setElevenLabsBaseUrl(e.target.value)}
-                                placeholder={ELEVENLABS_CONFIG.DEFAULT_BASE_URL}
-                              />
-                            </Flex>
-
                             <Button
                               type="button"
                               size="1"
                               variant="ghost"
                               color="gray"
-                              onClick={() => setShowElevenAdvanced((v) => !v)}
+                              onClick={() => setShowGlossary((v) => !v)}
                               style={{ alignSelf: 'flex-start', cursor: 'pointer' }}
                             >
-                              {showElevenAdvanced ? (
+                              {showGlossary ? (
                                 <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />
                               ) : (
                                 <ChevronRight size={14} strokeWidth={1.75} aria-hidden="true" />
                               )}
-                              <span>Advanced (Model &amp; Voice ID)</span>
+                              <span>
+                                {parsedCount > 0
+                                  ? `Glossary (${parsedCount} ${parsedCount === 1 ? 'term' : 'terms'})`
+                                  : 'Glossary (optional)'}
+                              </span>
                             </Button>
 
-                            {showElevenAdvanced && (
-                              <Flex direction="column" gap="2">
-                                <Flex align="center" justify="between" gap="3">
-                                  <Text id="elevenlabs-model-label" size="1" color="gray">
-                                    Model
-                                  </Text>
-                                  <Select.Root
-                                    size="1"
-                                    value={elevenLabsModel}
-                                    onValueChange={setElevenLabsModel}
-                                  >
-                                    <Select.Trigger aria-labelledby="elevenlabs-model-label" variant="soft" color="gray" />
-                                    <Select.Content>
-                                      {ELEVENLABS_MODELS.map((m) => (
-                                        <Select.Item key={m.id} value={m.id}>
-                                          {m.label}
-                                        </Select.Item>
-                                      ))}
-                                    </Select.Content>
-                                  </Select.Root>
-                                </Flex>
-
-                                <Flex direction="column" gap="1">
-                                  <Text as="label" size="1" color="gray" htmlFor="elevenlabs-voice-id">
-                                    Default Voice ID (optional)
-                                  </Text>
-                                  <TextField.Root
-                                    id="elevenlabs-voice-id"
-                                    type="text"
-                                    autoComplete="off"
-                                    value={elevenLabsVoiceId}
-                                    onChange={(e) => setElevenLabsVoiceId(e.target.value)}
-                                    placeholder={ELEVENLABS_CONFIG.DEFAULT_VOICE_ID}
-                                  />
-                                </Flex>
+                            {showGlossary && (
+                              <Flex direction="column" gap="1">
+                                <Text as="label" size="1" color="gray" htmlFor="soniox-translation-terms">
+                                  Translation terms (<Code size="1">source -&gt; target</Code>, one per line)
+                                </Text>
+                                <TextArea
+                                  id="soniox-translation-terms"
+                                  size="1"
+                                  rows={3}
+                                  value={translationTermsText}
+                                  onChange={(e) => setTranslationTermsText(e.target.value)}
+                                  placeholder={'熔断 -> circuit breaking\n限流 -> rate limiting'}
+                                  style={{ resize: 'vertical' }}
+                                />
+                                <Text size="1" color="gray">
+                                  Applies when using your own Soniox API key.
+                                </Text>
                               </Flex>
                             )}
                           </Flex>
-                        )}
+                        );
+                      })()}
 
-                        {!state?.useServer && renderVoiceSpeed('Voice Speed')}
-                      </Flex>
-                    </Card>
-                  </>
-                ) : (
-                  <Card size="1" variant="surface">
-                    <Flex direction="column" gap="3">
-                      <Flex align="center" justify="between" gap="2">
-                        <Flex align="center" gap="2">
-                          <Text size="2" weight="medium">
-                            Gemini Live API
-                          </Text>
-                          <Badge size="1" variant="soft" color="teal">
-                            Speech-to-Speech
-                          </Badge>
-                        </Flex>
-                        {state?.hasGeminiKey && (
-                          <Badge size="1" variant="soft" color="teal">
-                            Saved
-                          </Badge>
-                        )}
-                      </Flex>
-
-                      <Flex direction="column" gap="1">
-                        <Text as="label" size="1" color="gray" htmlFor="gemini-api-key">
-                          Gemini API Key
-                        </Text>
-                        <TextField.Root
-                          ref={apiKeyInputRef}
-                          id="gemini-api-key"
-                          type="password"
-                          autoComplete="off"
-                          value={geminiKey}
-                          onChange={(e) => setGeminiKey(e.target.value)}
-                          placeholder={
-                            state?.hasGeminiKey
-                              ? '•••••••• (saved — enter new key to replace)'
-                              : 'Enter GEMINI_API_KEY'
-                          }
-                        />
-                      </Flex>
-
-                      <Flex align="center" justify="between" gap="3">
-                        <Text id="gemini-voice-label" size="2" weight="medium">
-                          Voice
-                        </Text>
-                        <Select.Root size="1" value={geminiVoice} onValueChange={setGeminiVoice}>
-                          <Select.Trigger aria-labelledby="gemini-voice-label" variant="soft" color="gray" />
-                          <Select.Content>
-                            {GEMINI_VOICES.map((v) => (
-                              <Select.Item key={v} value={v}>
-                                {v}
-                              </Select.Item>
-                            ))}
-                          </Select.Content>
-                        </Select.Root>
-                      </Flex>
-
-                      <Button
-                        type="button"
-                        size="1"
-                        variant="ghost"
-                        color="gray"
-                        onClick={() => setShowGeminiAdvanced((v) => !v)}
-                        style={{ alignSelf: 'flex-start', cursor: 'pointer' }}
-                      >
-                        {showGeminiAdvanced ? (
-                          <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />
-                        ) : (
-                          <ChevronRight size={14} strokeWidth={1.75} aria-hidden="true" />
-                        )}
-                        <span>Advanced (Model &amp; Base URL)</span>
-                      </Button>
-
-                      {showGeminiAdvanced && (
-                        <Flex direction="column" gap="2">
-                          <Flex direction="column" gap="1">
-                            <Text as="label" size="1" color="gray" htmlFor="gemini-model">
-                              Live Model
-                            </Text>
-                            <TextField.Root
-                              id="gemini-model"
-                              type="text"
-                              autoComplete="off"
-                              value={geminiModel}
-                              onChange={(e) => setGeminiModel(e.target.value)}
-                              placeholder={GEMINI_CONFIG.DEFAULT_MODEL}
-                            />
-                          </Flex>
-                          <Flex direction="column" gap="1">
-                            <Text as="label" size="1" color="gray" htmlFor="gemini-base-url">
-                              API Base URL
-                            </Text>
-                            <TextField.Root
-                              id="gemini-base-url"
-                              type="url"
-                              autoComplete="off"
-                              value={geminiBaseUrl}
-                              onChange={(e) => setGeminiBaseUrl(e.target.value)}
-                              placeholder={GEMINI_CONFIG.DEFAULT_BASE_URL}
-                            />
-                          </Flex>
-                        </Flex>
-                      )}
+                      {!state?.useServer && renderVoiceSpeed('Voice Speed')}
                     </Flex>
                   </Card>
                 )}
-                  </>
-                )}
 
-                {state?.useServer && serverProvider !== 'gemini-sts' && (
+                {state?.useServer && (
                   <Card size="1" variant="surface">
-                    {renderVoiceSpeed(serverProvider ? 'Server Voice Speed' : 'Preferred Server Voice Speed')}
+                    {renderVoiceSpeed(serverConnected ? 'Server Voice Speed' : 'Preferred Server Voice Speed')}
                   </Card>
                 )}
 

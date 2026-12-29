@@ -1,6 +1,5 @@
 import WebSocket from 'ws';
-import type { ActiveVoiceProvider, SupportedLanguage } from '../config/constants';
-import { GeminiLivePipeline } from '../gemini/geminiLivePipeline';
+import type { SupportedLanguage } from '../config/constants';
 import { applyTranslationControls } from '../soniox/controls';
 import { SonioxTranslationPipeline, type SonioxPipelineOptions } from '../soniox/pipeline';
 import type {
@@ -25,15 +24,10 @@ export interface SharedAudio {
 
 export type TranslationControls = TranslationRuntimeControls;
 
-export interface ProviderMeta {
-  ttsProvider?: ActiveVoiceProvider;
-}
-
 export interface PersonalTranslation extends TranslationControls {
   transcript(kind: 'source' | 'translated', evt: TranscriptEvent): void;
   sameLangWindow(window: { startWallMs: number; endWallMs: number }): void;
   telemetry?(telemetry: HandshakeTelemetry): void;
-  fallback?(message: string): void;
 }
 
 export interface TranslationSession {
@@ -48,14 +42,14 @@ export interface TranslationSession {
 export type StartTranslation = (
   language: SupportedLanguage,
   audio: (event: SharedAudio) => void,
-  status: (state: ProviderStatus, meta?: ProviderMeta) => void,
+  status: (state: ProviderStatus) => void,
   personal?: PersonalTranslation,
 ) => TranslationSession;
 
 export type SonioxTranslationOptions = Pick<SonioxPipelineOptions, 'wsFactory' | 'ttsClientFactory'>;
 
 const TERMINAL_PROVIDER_ERROR =
-  /\b(?:401|402|403)\b|unauthori[sz]ed|invalid api key|credits exhausted|Gemini Live authentication failed/i;
+  /\b(?:401|402|403)\b|unauthori[sz]ed|invalid api key|credits exhausted/i;
 
 export function sonioxTranslation(
   configOrKey: SonioxEndpointConfig | string,
@@ -93,24 +87,16 @@ export function sonioxTranslation(
         socket.once('close', () => sockets.delete(socket as WebSocket));
         return socket;
       };
-      const client: TranslationPipelineLike =
-        sessionEndpointConfig.translationMode === 'gemini-sts'
-          ? new GeminiLivePipeline({
-              ...sessionEndpointConfig,
-              targetLanguage: activeLanguage,
-              ttsEnabled: controls.ttsEnabled,
-              wsFactory,
-            })
-          : new SonioxTranslationPipeline({
-              ...sessionEndpointConfig,
-              targetLanguage: activeLanguage,
-              multiSpeakerVoices:
-                controls.multiSpeakerVoices ?? (personal ? sessionEndpointConfig.multiSpeakerVoices ?? true : false),
-              ttsEnabled: controls.ttsEnabled,
-              ttsSpeed: controls.ttsSpeed ?? sessionEndpointConfig.ttsSpeed,
-              ttsClientFactory: pipelineOptions?.ttsClientFactory,
-              wsFactory,
-            });
+      const client: TranslationPipelineLike = new SonioxTranslationPipeline({
+        ...sessionEndpointConfig,
+        targetLanguage: activeLanguage,
+        multiSpeakerVoices:
+          controls.multiSpeakerVoices ?? (personal ? sessionEndpointConfig.multiSpeakerVoices ?? true : false),
+        ttsEnabled: controls.ttsEnabled,
+        ttsSpeed: controls.ttsSpeed ?? sessionEndpointConfig.ttsSpeed,
+        ttsClientFactory: pipelineOptions?.ttsClientFactory,
+        wsFactory,
+      });
       pipeline = client;
       // Apply synchronous runtime flags before `start()` so TTS creation sees the exact speed override.
       // Original, same-language speech is already audible in the call for Rooms.
@@ -141,7 +127,7 @@ export function sonioxTranslation(
       client.on('status', (event) => {
         if (pipeline !== client) return;
         if (event.state === 'connected' && event.sttConnected && event.ttsConnected) {
-          status('ready', { ttsProvider: client.getActiveTtsProvider() });
+          status('ready');
         } else if (event.state === 'reconnecting') {
           status('connecting');
         } else if (event.state === 'error') {
@@ -164,13 +150,6 @@ export function sonioxTranslation(
           streamId: event.streamId,
           latencyMs: event.latencyMs,
         });
-      });
-      client.on('fallback', (message: string) => {
-        if (pipeline !== client) return;
-        // Persist the fallback for reconnects within this session; `status('ready', ...)`
-        // will be emitted by `client.on('status')` once fallback Soniox TTS finishes connecting.
-        sessionEndpointConfig = { ...sessionEndpointConfig, ttsProvider: 'soniox' };
-        personal?.fallback?.(message);
       });
       if (personal) {
         client.on('telemetry', (evt: HandshakeTelemetry) => {

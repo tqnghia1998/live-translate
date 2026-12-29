@@ -1,23 +1,14 @@
 import { EventEmitter } from 'node:events';
 import { SpeakerVoiceAssigner, SpeakerVoiceSlot } from '../audio/speakerPitch';
 import {
-  CARTESIA_CONFIG,
-  CARTESIA_VOICE_POOLS,
   clampTtsSpeed,
   DEFAULT_TARGET_LANGUAGE,
-  ELEVENLABS_CONFIG,
-  ELEVENLABS_VOICE_POOLS,
   isSupportedLanguage,
-  isValidCartesiaApiKey,
-  isValidElevenLabsApiKey,
   normalizeTranslationTerms,
   SONIOX_CONFIG,
   SONIOX_VOICE_POOLS,
   SupportedLanguage,
-  TtsProvider,
 } from '../config/constants';
-import { CartesiaTtsClient } from '../tts/cartesiaTtsClient';
-import { ElevenLabsTtsClient } from '../tts/elevenLabsTtsClient';
 import { appendRollingContext, SonioxSttClient, WebSocketFactory } from './sttClient';
 import { SonioxTtsClient, SonioxTtsClientOptions } from './ttsClient';
 import {
@@ -61,11 +52,11 @@ export interface SonioxPipelineOptions extends SonioxEndpointConfig {
 }
 
 /**
- * Orchestrates Soniox Real-Time STT Translation (`stt-rt-v6`) paired with either
- * Soniox Real-Time TTS (`tts-rt-v2`) or Cartesia Sonic 3 (`sonic-3`).
+ * Orchestrates Soniox Real-Time STT Translation (`stt-rt-v6`) paired with
+ * Soniox Real-Time TTS (`tts-rt-v2`).
  *
- * Supports make-before-break hot-swapping when changing languages, TTS provider, or credentials
- * during a live recording so zero audio frames are dropped and playback continues seamlessly.
+ * Supports make-before-break hot-swapping when changing languages, glossary terms,
+ * diarization, or the Soniox API key during a live recording so zero audio frames are dropped.
  */
 export class SonioxTranslationPipeline extends EventEmitter implements TranslationPipelineLike {
   private config: SonioxEndpointConfig;
@@ -81,14 +72,11 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
   private sttClient: SonioxSttClient | null = null;
   private ttsClient: TtsClientLike | null = null;
   private pendingTtsClient: TtsClientLike | null = null;
-  private readonly exhaustedTtsClients = new WeakMap<TtsClientLike, 'cartesia' | 'elevenlabs'>();
-  private ttsSettingsSwapSeq: number | null = null;
   private started = false;
   private lastTelemetry: HandshakeTelemetry | null = null;
   private pendingConnect: Promise<HandshakeTelemetry> | null = null;
   private startupSettingsSwap: {
     sttChanged: boolean;
-    ttsChanged: boolean;
     sonioxKeyChanged: boolean;
     done: Promise<void>;
   } | null = null;
@@ -118,24 +106,14 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     super();
     this.ttsEnabled = options.ttsEnabled ?? true;
     this.config = {
-      translationMode: options.translationMode ?? 'modular',
       apiKey: options.apiKey,
-      ttsProvider: options.ttsProvider ?? 'soniox',
-      cartesiaApiKey: options.cartesiaApiKey ?? '',
-      cartesiaVoiceId: options.cartesiaVoiceId || CARTESIA_CONFIG.DEFAULT_VOICE_ID,
-      elevenLabsApiKey: options.elevenLabsApiKey ?? '',
-      elevenLabsBaseUrl: options.elevenLabsBaseUrl || ELEVENLABS_CONFIG.DEFAULT_BASE_URL,
-      elevenLabsModel: options.elevenLabsModel || ELEVENLABS_CONFIG.DEFAULT_MODEL,
-      elevenLabsVoiceId: options.elevenLabsVoiceId || ELEVENLABS_CONFIG.DEFAULT_VOICE_ID,
       ttsSpeed: options.ttsSpeed ?? SONIOX_CONFIG.DEFAULT_TTS_SPEED,
       multiSpeakerVoices: options.multiSpeakerVoices ?? true,
       translationTerms: normalizeTranslationTerms(options.translationTerms),
       sttModel: options.sttModel || SONIOX_CONFIG.STT_MODEL,
       ttsModel: options.ttsModel || SONIOX_CONFIG.TTS_MODEL,
-      cartesiaModel: options.cartesiaModel || CARTESIA_CONFIG.TTS_MODEL,
       sttWsUrl: options.sttWsUrl,
       ttsWsUrl: options.ttsWsUrl,
-      cartesiaWsUrl: options.cartesiaWsUrl,
     };
     this.speakerAssigner = new SpeakerVoiceAssigner(this.config.multiSpeakerVoices !== false);
     this.targetLanguage = isSupportedLanguage(options.targetLanguage)
@@ -144,16 +122,6 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     this.keepaliveIntervalMs = options.keepaliveIntervalMs;
     this.wsFactory = options.wsFactory;
     this.customTtsClientFactory = options.ttsClientFactory;
-  }
-
-  getActiveTtsProvider(): TtsProvider {
-    if (this.config.ttsProvider === 'elevenlabs' && isValidElevenLabsApiKey(this.config.elevenLabsApiKey)) {
-      return 'elevenlabs';
-    }
-    if (this.config.ttsProvider === 'cartesia' && isValidCartesiaApiKey(this.config.cartesiaApiKey)) {
-      return 'cartesia';
-    }
-    return 'soniox';
   }
 
   isMultiSpeakerEnabled(): boolean {
@@ -191,18 +159,11 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
   /**
    * Update settings smoothly:
    * - Speed changes apply live on the open TTS socket with 0ms interruption.
-   * - TTS provider / Cartesia key / voice changes hot-swap ONLY the TTS socket (STT stays uninterrupted!).
+   * - Diarization or glossary changes hot-swap ONLY the STT socket (TTS stays uninterrupted!).
    * - Soniox API key changes perform a make-before-break hot-swap of both sockets without dropping audio.
    */
   async updateConfig(patch: Partial<SonioxEndpointConfig>): Promise<void> {
     const prevKey = (this.config.apiKey || '').trim();
-    const prevProvider = this.getActiveTtsProvider();
-    const prevCartesiaKey = (this.config.cartesiaApiKey || '').trim();
-    const prevCartesiaVoice = (this.config.cartesiaVoiceId || '').trim();
-    const prevElevenKey = (this.config.elevenLabsApiKey || '').trim();
-    const prevElevenBase = (this.config.elevenLabsBaseUrl || '').trim();
-    const prevElevenModel = (this.config.elevenLabsModel || '').trim();
-    const prevElevenVoice = (this.config.elevenLabsVoiceId || '').trim();
     const prevMultiSpeaker = this.isMultiSpeakerEnabled();
     const prevTermsKey = JSON.stringify(normalizeTranslationTerms(this.config.translationTerms));
 
@@ -215,28 +176,12 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     };
 
     const nextKey = (this.config.apiKey || '').trim();
-    const nextProvider = this.getActiveTtsProvider();
-    const nextCartesiaKey = (this.config.cartesiaApiKey || '').trim();
-    const nextCartesiaVoice = (this.config.cartesiaVoiceId || '').trim();
-    const nextElevenKey = (this.config.elevenLabsApiKey || '').trim();
-    const nextElevenBase = (this.config.elevenLabsBaseUrl || '').trim();
-    const nextElevenModel = (this.config.elevenLabsModel || '').trim();
-    const nextElevenVoice = (this.config.elevenLabsVoiceId || '').trim();
     const nextMultiSpeaker = this.isMultiSpeakerEnabled();
     const nextTermsKey = JSON.stringify(normalizeTranslationTerms(this.config.translationTerms));
 
     const sonioxKeyChanged = Boolean(nextKey) && nextKey !== prevKey;
     const multiSpeakerChanged = nextMultiSpeaker !== prevMultiSpeaker;
     const translationTermsChanged = nextTermsKey !== prevTermsKey;
-    const ttsChanged =
-      nextProvider !== prevProvider ||
-      (nextProvider === 'cartesia' &&
-        (nextCartesiaKey !== prevCartesiaKey || nextCartesiaVoice !== prevCartesiaVoice)) ||
-      (nextProvider === 'elevenlabs' &&
-        (nextElevenKey !== prevElevenKey ||
-          nextElevenBase !== prevElevenBase ||
-          nextElevenModel !== prevElevenModel ||
-          nextElevenVoice !== prevElevenVoice));
 
     if (multiSpeakerChanged) {
       this.speakerAssigner.setEnabled(nextMultiSpeaker);
@@ -253,25 +198,22 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
 
     if (this.started) {
       const sttChanged = multiSpeakerChanged || translationTermsChanged;
-      if (!sonioxKeyChanged && !sttChanged && !ttsChanged) return;
+      if (!sonioxKeyChanged && !sttChanged) return;
 
       if (this.pendingConnect) {
-        // Startup owns both handshakes. Merge reconnect needs while it is still pending.
         if (this.startupSettingsSwap) {
           this.startupSettingsSwap.sttChanged ||= sttChanged;
-          this.startupSettingsSwap.ttsChanged ||= ttsChanged;
           this.startupSettingsSwap.sonioxKeyChanged ||= sonioxKeyChanged;
           return this.startupSettingsSwap.done;
         }
         const epoch = this.lifecycleEpoch;
         const swap = {
           sttChanged,
-          ttsChanged,
           sonioxKeyChanged,
           done: this.pendingConnect.then(async () => {
             if (epoch !== this.lifecycleEpoch || !this.started) return;
             this.startupSettingsSwap = null;
-            await this.applyConnectionSettings(swap.sonioxKeyChanged, swap.sttChanged, swap.ttsChanged);
+            await this.applyConnectionSettings(swap.sonioxKeyChanged, swap.sttChanged);
           }, () => {
             // The settings are saved; the next Start will use them after a failed startup.
           }),
@@ -279,32 +221,20 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
         this.startupSettingsSwap = swap;
         return swap.done;
       }
-      await this.applyConnectionSettings(sonioxKeyChanged, sttChanged, ttsChanged);
+      await this.applyConnectionSettings(sonioxKeyChanged, sttChanged);
     }
   }
 
   private async applyConnectionSettings(
     sonioxKeyChanged: boolean,
     sttChanged: boolean,
-    ttsChanged: boolean,
   ): Promise<void> {
     if (sonioxKeyChanged) {
       await this.hotSwapBothClients();
       return;
     }
-    // Claim TTS before awaiting STT so quota events are retained throughout the save.
-    const epoch = this.lifecycleEpoch;
-    const ttsSeq = ttsChanged ? this.beginTtsSettingsSwap() : null;
     if (sttChanged) {
-      try {
-        await this.hotSwapSttClient();
-      } catch (err) {
-        if (ttsSeq !== null) this.recoverFailedTtsSettingsSwap(epoch, ttsSeq);
-        throw err;
-      }
-    }
-    if (ttsSeq !== null && this.isCurrentTtsAttempt(epoch, ttsSeq)) {
-      await this.hotSwapTtsClient(epoch, ttsSeq);
+      await this.hotSwapSttClient();
     }
   }
 
@@ -534,12 +464,7 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
       prevStt.close();
     }
 
-    if (
-      !this.ttsClient?.isReady() &&
-      this.ttsSettingsSwapSeq !== this.ttsSeq &&
-      !this.pendingTtsClient &&
-      !this.ttsReconnectTimer
-    ) {
+    if (!this.ttsClient?.isReady() && !this.pendingTtsClient && !this.ttsReconnectTimer) {
       await this.openTtsClient(epoch);
     }
     if (this.started && epoch === this.lifecycleEpoch) {
@@ -558,42 +483,6 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
         speed: effectiveSpeed,
         model: this.config.ttsModel,
         wsUrl: this.config.ttsWsUrl,
-        keepaliveIntervalMs: this.keepaliveIntervalMs,
-        wsFactory: this.wsFactory,
-      });
-    }
-
-    if (this.getActiveTtsProvider() === 'elevenlabs') {
-      return new ElevenLabsTtsClient({
-        apiKey: (this.config.elevenLabsApiKey || '').trim(),
-        initialLanguage: this.targetLanguage,
-        baseUrl: this.config.elevenLabsBaseUrl,
-        model: this.config.elevenLabsModel,
-        voiceId: this.config.elevenLabsVoiceId,
-        speed: effectiveSpeed,
-        voiceResolver: (speakerId) => {
-          const slot = this.speakerAssigner.resolveSlot(speakerId);
-          if (!slot) return undefined;
-          const pool = ELEVENLABS_VOICE_POOLS[slot.gender];
-          return pool[slot.index % pool.length];
-        },
-      });
-    }
-
-    if (this.getActiveTtsProvider() === 'cartesia') {
-      return new CartesiaTtsClient({
-        apiKey: (this.config.cartesiaApiKey || '').trim(),
-        initialLanguage: this.targetLanguage,
-        speed: effectiveSpeed,
-        model: this.config.cartesiaModel,
-        voiceId: this.config.cartesiaVoiceId,
-        voiceResolver: (speakerId) => {
-          const slot = this.speakerAssigner.resolveSlot(speakerId);
-          if (!slot) return undefined;
-          const pool = CARTESIA_VOICE_POOLS[slot.gender];
-          return pool[slot.index % pool.length];
-        },
-        wsUrl: this.config.cartesiaWsUrl,
         keepaliveIntervalMs: this.keepaliveIntervalMs,
         wsFactory: this.wsFactory,
       });
@@ -626,14 +515,13 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     client?.close();
   }
 
-  private async connectTts(): Promise<{ client: TtsClientLike; handshakeMs: number; provider: TtsProvider }> {
+  private async connectTts(): Promise<{ client: TtsClientLike; handshakeMs: number }> {
     this.cancelPendingTtsConnect();
-    const provider = this.getActiveTtsProvider();
     const client = this.createTtsClient();
     this.pendingTtsClient = client;
     try {
       const { handshakeMs } = await client.connect();
-      return { client, handshakeMs, provider };
+      return { client, handshakeMs };
     } catch (err) {
       if (this.pendingTtsClient === client) client.close();
       throw err;
@@ -642,85 +530,13 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     }
   }
 
-  private async connectTtsWithFallback(epoch: number, seq: number): Promise<{
-    client: TtsClientLike;
-    handshakeMs: number;
-    provider: TtsProvider;
-  }> {
-    while (true) {
-      const provider = this.getActiveTtsProvider();
-      const cartesiaKey = (this.config.cartesiaApiKey || '').trim();
-      try {
-        return await this.connectTts();
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (!this.isCurrentTtsAttempt(epoch, seq) || provider !== 'cartesia' || !/\b402\b/.test(msg)) {
-          throw err;
-        }
-        if (
-          this.getActiveTtsProvider() !== provider ||
-          (this.config.cartesiaApiKey || '').trim() !== cartesiaKey
-        ) {
-          // Startup keeps ownership of the handshake. Consume only the queued TTS change
-          // here; STT changes and any saves during the retry still apply after startup.
-          const swap = this.startupSettingsSwap;
-          if (!swap?.ttsChanged) throw err;
-          swap.ttsChanged = false;
-          continue;
-        }
-        if ((this.config.apiKey || '').trim()) {
-          this.config = { ...this.config, ttsProvider: 'soniox' };
-          this.emit(
-            'fallback',
-            'Cartesia credits exhausted (HTTP 402) — switched automatically to Soniox TTS (tts-rt-v2).'
-          );
-          if (this.isCurrentTtsAttempt(epoch, seq)) {
-            return this.connectTts();
-          }
-        }
-        throw err;
-      }
-    }
-  }
-
-  private beginTtsSettingsSwap(): number {
-    const seq = ++this.ttsSeq;
-    this.ttsSettingsSwapSeq = seq;
-    this.clearTtsReconnectTimer();
-    this.cancelPendingTtsConnect();
-    return seq;
-  }
-
-  private async hotSwapTtsClient(epoch: number, seq: number): Promise<void> {
-    const { client: nextTts, provider } = await this.connectTtsWithFallback(epoch, seq).catch((err) => {
-      this.recoverFailedTtsSettingsSwap(epoch, seq);
-      throw err;
-    });
-
-    if (this.ttsSettingsSwapSeq === seq) this.ttsSettingsSwapSeq = null;
-    if (!this.isCurrentTtsAttempt(epoch, seq)) {
-      nextTts.removeAllListeners();
-      nextTts.close();
-      return;
-    }
-
-    const prevTts = this.ttsClient;
-    this.attachTtsEvents(nextTts, provider);
-    this.ttsClient = nextTts;
-    this.ttsReconnectAttempts = 0;
-
-    if (prevTts) {
-      prevTts.removeAllListeners();
-      prevTts.close();
-    }
-    this.emitStatus('connected');
-  }
-
   private async hotSwapBothClients(): Promise<void> {
     const epoch = this.lifecycleEpoch;
     const sttSeq = ++this.sttSeq;
-    const ttsSeq = this.beginTtsSettingsSwap();
+    const ttsSeq = ++this.ttsSeq;
     this.clearSttReconnectTimer();
+    this.clearTtsReconnectTimer();
+    this.cancelPendingTtsConnect();
 
     const nextStt = new SonioxSttClient({
       apiKey: this.config.apiKey,
@@ -735,7 +551,7 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
 
     const [sttSettled, ttsSettled] = await Promise.allSettled([
       nextStt.connect(),
-      this.connectTtsWithFallback(epoch, ttsSeq),
+      this.connectTts(),
     ]);
 
     if (sttSettled.status === 'rejected' || ttsSettled.status === 'rejected') {
@@ -745,7 +561,9 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
         ttsSettled.value.client.removeAllListeners();
         ttsSettled.value.client.close();
       }
-      this.recoverFailedTtsSettingsSwap(epoch, ttsSeq);
+      if (this.isCurrentTtsAttempt(epoch, ttsSeq) && !this.ttsClient?.isReady()) {
+        this.scheduleTtsReconnect();
+      }
       throw sttSettled.status === 'rejected' ? sttSettled.reason : (ttsSettled as PromiseRejectedResult).reason;
     }
 
@@ -760,10 +578,8 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
       nextStt.close();
       nextTts.removeAllListeners();
       nextTts.close();
-      this.recoverFailedTtsSettingsSwap(epoch, ttsSeq);
       return;
     }
-    this.ttsSettingsSwapSeq = null;
 
     const prevStt = this.sttClient;
     const prevTts = this.ttsClient;
@@ -771,7 +587,7 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     this.resetSttClockState();
     this.rollingOriginalContext = '';
     this.attachSttEvents(nextStt);
-    this.attachTtsEvents(nextTts, ttsSettled.value.provider);
+    this.attachTtsEvents(nextTts);
     this.sttClient = nextStt;
     this.ttsClient = nextTts;
     this.sttReconnectAttempts = 0;
@@ -789,9 +605,6 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
   }
 
   private getRegionLabel(): string {
-    const provider = this.getActiveTtsProvider();
-    if (provider === 'elevenlabs') return `soniox:stt-v6+elevenlabs:${this.config.elevenLabsModel || ELEVENLABS_CONFIG.DEFAULT_MODEL}`;
-    if (provider === 'cartesia') return 'soniox:stt-v6+cartesia:sonic-3.6';
     return 'soniox:stt-v6+tts-v2';
   }
 
@@ -803,39 +616,6 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
       this.ttsClient.stopSpeaking();
       this.ttsClient.close();
       this.ttsClient = null;
-    }
-  }
-
-  private recoverFailedTtsSettingsSwap(epoch: number, seq: number): void {
-    if (this.ttsSettingsSwapSeq === seq) this.ttsSettingsSwapSeq = null;
-    if (!this.isCurrentTtsAttempt(epoch, seq)) return;
-    const exhaustedProvider = this.ttsClient && this.exhaustedTtsClients.get(this.ttsClient);
-    if (exhaustedProvider) {
-      if (exhaustedProvider === this.getActiveTtsProvider() && (this.config.apiKey || '').trim()) {
-        this.fallBackFromExhaustedTts(exhaustedProvider);
-        return;
-      }
-      // A newer provider choice wins, but the exhausted client cannot serve as its backup.
-      this.teardownTtsClient();
-    }
-    if (!this.ttsClient?.isReady()) this.scheduleTtsReconnect();
-  }
-
-  private fallBackFromExhaustedTts(provider: 'cartesia' | 'elevenlabs'): void {
-    const epoch = this.lifecycleEpoch;
-    const seq = this.ttsSeq;
-    const label = provider === 'elevenlabs' ? 'ElevenLabs' : 'Cartesia';
-    this.config = { ...this.config, ttsProvider: 'soniox' };
-    // A credit-exhausted client can still report ready, but cannot synthesize.
-    this.teardownTtsClient();
-    this.ttsReconnectAttempts = 0;
-    this.emit(
-      'fallback',
-      `${label} credits exhausted — switched automatically to Soniox TTS (tts-rt-v2).`
-    );
-    if (this.isCurrentTtsAttempt(epoch, seq)) {
-      this.reconnectTts(epoch);
-      this.emitStatus('reconnecting', 'Connecting to Soniox TTS...');
     }
   }
 
@@ -926,7 +706,7 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
 
   private async openTtsClient(epoch: number, seq = ++this.ttsSeq): Promise<{ handshakeMs: number }> {
     this.teardownTtsClient();
-    const { client, handshakeMs, provider } = await this.connectTtsWithFallback(epoch, seq);
+    const { client, handshakeMs } = await this.connectTts();
 
     if (!this.isCurrentTtsAttempt(epoch, seq)) {
       client.removeAllListeners();
@@ -934,7 +714,7 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
       client.close();
       return { handshakeMs };
     }
-    this.attachTtsEvents(client, provider);
+    this.attachTtsEvents(client);
     this.ttsClient = client;
     this.ttsReconnectAttempts = 0;
     return { handshakeMs };
@@ -1094,7 +874,7 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
     });
   }
 
-  private attachTtsEvents(client: TtsClientLike, provider: TtsProvider): void {
+  private attachTtsEvents(client: TtsClientLike): void {
     client.on('audio', (evt: TranslatedAudioEvent) => {
       const now = Date.now();
       let latencyMs: number | undefined;
@@ -1109,22 +889,6 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
         this.lastAudioOutAtMs = now;
       }
       this.emit('audio', { ...evt, latencyMs });
-    });
-
-    client.on('creditsExhausted', () => {
-      if (this.ttsClient !== client || !this.started) return;
-      if (provider !== 'cartesia' && provider !== 'elevenlabs') return;
-      if (this.ttsSettingsSwapSeq === this.ttsSeq) {
-        this.exhaustedTtsClients.set(client, provider);
-        return;
-      }
-      if (
-        provider === this.getActiveTtsProvider() &&
-        !this.pendingTtsClient &&
-        (this.config.apiKey || '').trim()
-      ) {
-        this.fallBackFromExhaustedTts(provider);
-      }
     });
 
     client.on('idleTimeout', () => {
@@ -1189,7 +953,7 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
   }
 
   private scheduleTtsReconnect(): void {
-    if (!this.started || this.ttsSettingsSwapSeq === this.ttsSeq) return;
+    if (!this.started) return;
     const epoch = this.lifecycleEpoch;
     const seq = this.ttsSeq;
     this.clearTtsReconnectTimer();
@@ -1198,13 +962,10 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
       SONIOX_CONFIG.RECONNECT_BASE_MS * Math.pow(2, this.ttsReconnectAttempts - 1),
       SONIOX_CONFIG.RECONNECT_MAX_MS
     );
-    const activeTts = this.getActiveTtsProvider();
-    const ttsLabel =
-      activeTts === 'elevenlabs' ? 'ElevenLabs TTS' : activeTts === 'cartesia' ? 'Cartesia TTS' : 'Soniox TTS';
     this.ttsReconnectTimer = setTimeout(() => {
       if (this.isCurrentTtsAttempt(epoch, seq)) this.reconnectTts(epoch);
     }, delay);
-    this.emitStatus('reconnecting', `Reconnecting ${ttsLabel} in ${Math.round(delay / 1000)}s...`);
+    this.emitStatus('reconnecting', `Reconnecting Soniox TTS in ${Math.round(delay / 1000)}s...`);
   }
 
   private reconnectTts(epoch: number): void {
