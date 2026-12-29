@@ -1,6 +1,6 @@
 [package]
 name = "live-translator"
-version = "1.0.0"
+version = "1.1.0"
 description = "Universal Per-App Live Multilingual Audio & Video Translator powered by Soniox Real-Time STT Translation + Real-Time TTS"
 authors = ["Nghia Trinh"]
 license = "MIT"

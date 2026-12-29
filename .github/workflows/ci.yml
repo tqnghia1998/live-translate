@@ -48,6 +48,11 @@ jobs:
         with:
           workspaces: src-tauri
 
+      - name: Build native helpers & ensure frontend dist dir
+        run: |
+          mkdir -p dist/ui
+          node scripts/build-native.mjs
+
       - name: Run Rust unit tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
