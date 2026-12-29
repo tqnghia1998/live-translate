@@ -21,12 +21,14 @@ const dmgName = `Live-Translator-${version}-mac-arm64.dmg`;
 const dmgPath = path.join(releaseDir, dmgName);
 
 const env = { ...process.env };
-if (!env.CSC_LINK) {
+if (!env.CSC_LINK?.trim()) {
+  delete env.CSC_LINK;
+  delete env.CSC_KEY_PASSWORD;
   env.CSC_IDENTITY_AUTO_DISCOVERY = 'false';
 }
 
 console.log('[dist:mac] Packaging Live Translator.app (arm64)...');
-execSync('npx electron-builder --mac dir --arm64', { cwd: root, env, stdio: 'inherit' });
+execSync('npx electron-builder --mac dir --arm64 --publish never', { cwd: root, env, stdio: 'inherit' });
 
 if (!fs.existsSync(appPath)) {
   console.error(`[dist:mac] Expected app bundle not found at ${appPath}`);
