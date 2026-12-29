@@ -1,0 +1,58 @@
+name: Bug Report
+description: Report an unexpected bug, crash, audio mute issue, or lip-sync regression
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for taking the time to report a bug! Please fill in the details below so we can reproduce and fix it quickly.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Select source app (e.g., Chrome tab / Zoom Shared Screen)
+        2. Set target language to ...
+        3. Click Start and ...
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Windows 11
+        - Windows 10 (Build 20348+)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: os_version
+    attributes:
+      label: OS & Node.js version
+      placeholder: "e.g., macOS 15.3, Node 22.12.0"
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Active Mode
+      options:
+        - Cinema Mode (Keep BGM)
+        - Cinema Mode (Mute Original)
+        - Stick to Video Overlay
+        - Audio Only
+        - Shared Audio Room (Host or Listener)
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant console logs
+      description: Paste any `[Telemetry]`, `[AudioTap]`, `[AudioRoute]`, or `[VocalAI]` logs (redact any API keys or tokens).
+      render: shell

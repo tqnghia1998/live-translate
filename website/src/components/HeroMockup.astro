@@ -1,0 +1,613 @@
+---
+// Faithful interactive replica of the real Live Translator desktop app (TopBar.tsx + SourcePicker.tsx + Stage.tsx + StickyOverlay.tsx)
+---
+
+<div class="real-window" role="region" aria-label="Interactive preview of Live Translator">
+  <div class="real-window-clip">
+    <!-- Exact 52px TopBar -->
+    <div class="real-topbar">
+      <div class="rtb-left">
+        <span class="mac-dots" aria-hidden="true">
+          <span></span><span></span><span></span>
+        </span>
+        <button
+          type="button"
+          class="rx-btn rx-soft-gray source-trigger-btn"
+          id="mock-source-btn"
+          aria-expanded="false"
+        >
+          <span class="app-badge-icon chrome" id="mock-source-icon" aria-hidden="true">C</span>
+          <span class="source-trigger-label" id="mock-source-label">Google Chrome — Keynote Talk</span>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" opacity="0.7" aria-hidden="true">
+            <path d="m6 9 6 6 6-6" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="rtb-right">
+        <!-- Paused badge (only when paused) -->
+        <span class="rx-btn rx-soft-amber" id="mock-paused-badge" style="display:none;cursor:default;">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <rect x="6" y="4" width="4" height="16" rx="1" />
+            <rect x="14" y="4" width="4" height="16" rx="1" />
+          </svg>
+          <span>Paused</span>
+        </span>
+
+        <!-- Live sync metrics (shown while running & not paused) -->
+        <div id="mock-live-metrics" style="display:inline-flex;align-items:center;gap:6px;">
+          <button type="button" class="rx-btn rx-soft-teal" id="mock-sync-btn" title="Click to adjust audio timing">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+              <path d="M20 6 9 17l-5-5" />
+            </svg>
+            <span id="mock-sync-text">Synced</span>
+          </button>
+
+          <span class="rx-badge rtb-hide-sm">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" opacity="0.7" aria-hidden="true">
+              <circle cx="12" cy="12" r="10" />
+              <path d="M12 6v6l4 2" />
+            </svg>
+            <span>1.2s</span>
+          </span>
+
+          <span class="rx-badge rtb-hide-md">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" opacity="0.7" aria-hidden="true">
+              <path d="M22 12h-2.5l-2.5 8-5-16-2.5 8H2" />
+            </svg>
+            <span>60 fps</span>
+          </span>
+        </div>
+
+        <span class="rx-sep rtb-hide-sm" id="mock-metrics-sep"></span>
+
+        <!-- Target Language Select (exact Radix Select from TopBar.tsx) -->
+        <div class="rx-select-wrap">
+          <svg class="rx-select-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <path d="m5 8 6 6" />
+            <path d="m4 14 6-6 2-3" />
+            <path d="M2 5h12" />
+            <path d="M7 2h1" />
+            <path d="m22 22-5-10-5 10" />
+            <path d="M14 18h6" />
+          </svg>
+          <select class="rx-select" id="mock-lang-select" aria-label="Target language">
+            <option value="en" selected>English</option>
+            <option value="zh">Chinese</option>
+            <option value="id">Indonesian</option>
+            <option value="vi">Vietnamese</option>
+          </select>
+          <svg class="rx-select-chev" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <path d="m6 9 6 6 6-6" />
+          </svg>
+        </div>
+
+        <!-- Pause / Resume button (only while running) -->
+        <button type="button" class="rx-btn rx-soft-gray rtb-hide-sm" id="mock-pause-btn">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <rect x="6" y="4" width="4" height="16" rx="1" />
+            <rect x="14" y="4" width="4" height="16" rx="1" />
+          </svg>
+          <span id="mock-pause-text">Pause</span>
+        </button>
+
+        <!-- Start (teal) / Stop (red) primary button -->
+        <button type="button" class="rx-btn rx-solid-red" id="mock-startstop-btn" style="min-width:82px;">
+          <svg id="mock-startstop-icon" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <rect x="4" y="4" width="16" height="16" rx="2" />
+          </svg>
+          <span id="mock-startstop-text">Stop</span>
+        </button>
+
+        <span class="rx-sep rtb-hide-sm"></span>
+
+        <!-- Stick to Video icon button -->
+        <button
+          type="button"
+          class="rx-btn rx-ghost rtb-hide-sm"
+          id="mock-sticky-btn"
+          title="Stick to Video (⌘⇧O)"
+          aria-label="Toggle Stick to Video"
+          aria-pressed="false"
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <path d="M21 9V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v10c0 1.1.9 2 2 2h4" />
+            <rect width="10" height="7" x="12" y="13" rx="2" />
+          </svg>
+        </button>
+
+        <!-- Settings icon button -->
+        <button
+          type="button"
+          class="rx-btn rx-ghost rtb-hide-sm"
+          id="mock-bgm-shortcut"
+          title="Toggle Keep BGM"
+          aria-label="Settings"
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <line x1="21" x2="14" y1="4" y2="4" />
+            <line x1="10" x2="3" y1="4" y2="4" />
+            <line x1="21" x2="12" y1="12" y2="12" />
+            <line x1="8" x2="3" y1="12" y2="12" />
+            <line x1="21" x2="16" y1="20" y2="20" />
+            <line x1="12" x2="3" y1="20" y2="20" />
+            <line x1="14" x2="14" y1="2" y2="6" />
+            <line x1="8" x2="8" y1="10" y2="14" />
+            <line x1="16" x2="16" y1="18" y2="22" />
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- Real Full-Bleed Stage (Cinema / Stick-to-Video / Paused / Idle) -->
+    <div class="real-stage" id="mock-stage">
+      <!-- Hover HUD shown when Stick to Video is active -->
+      <div class="real-sticky-hud">
+        <span style="display:inline-flex;align-items:center;gap:8px;">
+          <span class="soft-tag" style="padding:2px 8px;">✓ Synced</span>
+          <span id="mock-sticky-label">Pinned over Chrome player — drag &amp; seek still work</span>
+        </span>
+        <button type="button" class="rx-btn rx-soft-gray" id="mock-exit-sticky" style="height:26px;font-size:0.76rem;padding:0 9px;">
+          Back to Cinema
+        </button>
+      </div>
+
+      <!-- Full-bleed video stage -->
+      <div class="cinema-frame" id="mock-cinema-frame">
+        <div class="video-scene">
+          <div class="video-slide-canvas">
+            <div>
+              <div class="video-slide-label" id="mock-slide-label">YouTube · Keynote Talk</div>
+              <div class="video-slide-heading" id="mock-slide-heading">Building Fast, Natural Live Speech</div>
+              <p class="video-slide-sub" id="mock-slide-sub">Keeping audio and video aligned in real time</p>
+            </div>
+            <div class="video-slide-lines" aria-hidden="true">
+              <span style="width:82%"></span>
+              <span style="width:64%"></span>
+              <span style="width:48%"></span>
+            </div>
+          </div>
+
+          <div class="video-presenter-tile">
+            <div class="presenter-ring" id="mock-avatar">KT</div>
+            <div class="presenter-nametag">
+              <span class="teal-dot" aria-hidden="true"></span>
+              <span id="mock-speaker-name">Kenji</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Exact Movie-Style Dual-Line Subtitles from app.css -->
+      <div class="real-subtitles" id="mock-subtitles" aria-live="polite">
+        <div class="real-sub-source" id="mock-sub-orig">
+          「音声と映像のタイミングを自動で揃えることで、自然な体験になります。」
+        </div>
+        <div class="real-sub-translated" id="mock-sub-trans">
+          “When the video stays in step with the translated voice, watching feels completely natural.”
+        </div>
+      </div>
+
+      <!-- Bottom seek-bar peek shown only in Stick-to-Video mode -->
+      <div class="sticky-player-peek">
+        <span id="mock-peek-left">▶ 14:28 / 42:10</span>
+        <span class="peek-bar"><span></span></span>
+        <span>Player controls stay clickable</span>
+      </div>
+
+      <!-- Exact Paused Overlay from Stage.tsx -->
+      <div class="real-paused-screen">
+        <span class="rx-btn rx-soft-amber" style="height:28px;font-size:0.8rem;cursor:default;">Paused</span>
+        <p class="idle-sub" style="margin:0;">Original audio active.</p>
+        <div style="display:flex;gap:8px;margin-top:4px;">
+          <button type="button" class="rx-btn rx-solid-teal" id="mock-resume-btn">Resume</button>
+          <button type="button" class="rx-btn rx-soft-gray" id="mock-paused-stop-btn">Stop</button>
+        </div>
+      </div>
+
+      <!-- Exact Idle Stage from Stage.tsx (shown when user clicks Stop) -->
+      <div class="real-idle-screen">
+        <div class="idle-icon-box">
+          <span class="app-badge-icon chrome" id="mock-idle-icon" style="width:32px;height:32px;font-size:0.95rem;border-radius:8px;">C</span>
+        </div>
+        <h3 class="idle-title" id="mock-idle-title">Google Chrome</h3>
+        <p class="idle-sub" id="mock-idle-sub">Keynote Talk · English</p>
+        <button type="button" class="rx-btn rx-solid-teal" id="mock-idle-start-btn" style="height:38px;min-width:140px;font-size:0.92rem;">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <polygon points="6 3 20 12 6 21 6 3" />
+          </svg>
+          <span>Start</span>
+        </button>
+        <button type="button" class="rx-btn rx-soft-gray" id="mock-idle-bgm-btn" style="height:28px;font-size:0.78rem;padding:0 11px;">
+          Keep BGM
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Real Two-Pane Source Picker Popover (SourcePicker.tsx) -->
+  <div class="real-popover source-popover" id="mock-source-popover">
+    <div class="sp-grid">
+      <div class="sp-pane">
+        <div class="sp-head">
+          <span>Apps</span>
+          <span style="opacity:0.65;">Playing first</span>
+        </div>
+        <div class="sp-list">
+          <button type="button" class="sp-row is-selected" data-pick-app="chrome">
+            <span class="app-badge-icon chrome" aria-hidden="true">C</span>
+            <span class="sp-row-name">Google Chrome</span>
+            <span class="teal-dot" aria-label="Playing audio"></span>
+          </button>
+          <button type="button" class="sp-row" data-pick-app="zoom">
+            <span class="app-badge-icon zoom" aria-hidden="true">Z</span>
+            <span class="sp-row-name">Zoom</span>
+            <span class="teal-dot" aria-label="Playing audio"></span>
+          </button>
+          <button type="button" class="sp-row" data-pick-app="vlc">
+            <span class="app-badge-icon vlc" aria-hidden="true">V</span>
+            <span class="sp-row-name">VLC</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="sp-pane">
+        <div class="sp-head">
+          <span id="sp-right-title">Chrome Tabs</span>
+          <span class="soft-tag" id="sp-right-badge" style="padding:2px 7px;font-size:0.7rem;">Connected</span>
+        </div>
+        <div class="sp-list" id="sp-right-list">
+          <button type="button" class="sp-row is-selected" data-pick-sub="chrome-tab">
+            <span class="sp-row-name">Keynote Talk — YouTube</span>
+            <span class="teal-dot"></span>
+          </button>
+          <button type="button" class="sp-row" data-pick-sub="chrome-window">
+            <span class="sp-row-name">Whole Window</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Real Audio Timing Popover (TopBar.tsx) -->
+  <div class="real-popover timing-popover" id="mock-timing-popover">
+    <div class="timing-head">
+      <span>Audio timing</span>
+      <button type="button" id="mock-timing-reset" style="border:0;background:transparent;color:#5eead4;font-size:0.76rem;padding:0;">
+        Reset
+      </button>
+    </div>
+    <div class="timing-controls">
+      <button type="button" class="rx-btn rx-soft-gray" id="mock-timing-minus" style="width:30px;height:30px;padding:0;">−</button>
+      <span class="timing-value" id="mock-timing-val">0.0s</span>
+      <button type="button" class="rx-btn rx-soft-gray" id="mock-timing-plus" style="width:30px;height:30px;padding:0;">+</button>
+    </div>
+  </div>
+</div>
+
+<div class="mockup-hint">
+  <span>Try the preview: switch source, change language, nudge audio timing, pause/stop, or pin Stick to Video.</span>
+</div>
+
+<script>
+  const SCENES = {
+    chrome: {
+      appName: 'Google Chrome',
+      triggerLabel: 'Google Chrome — Keynote Talk',
+      idleSubPrefix: 'Keynote Talk',
+      iconClass: 'chrome',
+      iconLetter: 'C',
+      slideLabel: 'YouTube · Keynote Talk',
+      slideHeading: 'Building Fast, Natural Live Speech',
+      slideSub: 'Keeping audio and video aligned in real time',
+      avatar: 'KT',
+      speakerName: 'Kenji',
+      stickyLabel: 'Pinned over Chrome player — video controls stay clickable',
+      peekLeft: '▶ 14:28 / 42:10',
+      orig: '「音声と映像のタイミングを自動で揃えることで、自然な体験になります。」',
+      translations: {
+        en: '“When the video stays in step with the translated voice, watching feels completely natural.”',
+        zh: '“当画面与翻译语音自动保持同步时，观看体验就会非常自然。”',
+        id: '“Saat video tetap selaras dengan suara terjemahan, menonton terasa benar-benar alami.”',
+        vi: '“Khi hình ảnh tự động khớp với giọng dịch, việc xem trở nên hoàn toàn tự nhiên.”',
+      },
+    },
+    zoom: {
+      appName: 'Zoom',
+      triggerLabel: 'Zoom — Shared Screen',
+      idleSubPrefix: 'Shared Screen',
+      iconClass: 'zoom',
+      iconLetter: 'Z',
+      slideLabel: 'Zoom · Team Review',
+      slideHeading: 'Q4 Launch Plan & Demo',
+      slideSub: 'Shared screen automatically cropped to the meeting stage',
+      avatar: 'LW',
+      speakerName: 'Lin Wei',
+      stickyLabel: 'Pinned over Zoom stage — Chat sidebar and buttons stay clickable',
+      peekLeft: 'Zoom meeting · Shared room (6 listeners)',
+      orig: '“现在大家可以用同一个房间链接一起听翻译，不需要每个人单独设置。”',
+      translations: {
+        en: '“Now everyone can listen through one shared room link without setting up their own key.”',
+        zh: '“现在大家可以用同一个房间链接一起听翻译，不需要每个人单独设置。”',
+        id: '“Sekarang semua orang bisa mendengarkan lewat satu tautan ruangan tanpa perlu pengaturan sendiri.”',
+        vi: '“Giờ mọi người có thể nghe chung qua một đường link phòng mà không cần tự cài đặt.”',
+      },
+    },
+  };
+
+  const LANG_NAMES = {
+    en: 'English',
+    zh: 'Chinese',
+    id: 'Indonesian',
+    vi: 'Vietnamese',
+  };
+
+  let source = 'chrome';
+  let lang = 'en';
+  let running = true;
+  let paused = false;
+  let sticky = false;
+  let keepBgm = true;
+  let offsetTenths = 0;
+
+  const stage = document.getElementById('mock-stage');
+  const sourceBtn = document.getElementById('mock-source-btn');
+  const sourcePopover = document.getElementById('mock-source-popover');
+  const syncBtn = document.getElementById('mock-sync-btn');
+  const timingPopover = document.getElementById('mock-timing-popover');
+  const langSelect = document.getElementById('mock-lang-select');
+  const pauseBtn = document.getElementById('mock-pause-btn');
+  const startStopBtn = document.getElementById('mock-startstop-btn');
+  const stickyBtn = document.getElementById('mock-sticky-btn');
+
+  function formatOffset(tenths) {
+    if (tenths === 0) return '0.0s';
+    const sign = tenths > 0 ? '+' : '−';
+    return `${sign}${(Math.abs(tenths) / 10).toFixed(1)}s`;
+  }
+
+  function render() {
+    const s = SCENES[source];
+    const iconEl = document.getElementById('mock-source-icon');
+    const labelEl = document.getElementById('mock-source-label');
+    const idleIconEl = document.getElementById('mock-idle-icon');
+    const idleTitleEl = document.getElementById('mock-idle-title');
+    const idleSubEl = document.getElementById('mock-idle-sub');
+    const idleBgmEl = document.getElementById('mock-idle-bgm-btn');
+    const frameEl = document.getElementById('mock-cinema-frame');
+    const slideLabelEl = document.getElementById('mock-slide-label');
+    const slideHeadEl = document.getElementById('mock-slide-heading');
+    const slideSubEl = document.getElementById('mock-slide-sub');
+    const avatarEl = document.getElementById('mock-avatar');
+    const speakerEl = document.getElementById('mock-speaker-name');
+    const origEl = document.getElementById('mock-sub-orig');
+    const transEl = document.getElementById('mock-sub-trans');
+    const stickyLabelEl = document.getElementById('mock-sticky-label');
+    const peekLeftEl = document.getElementById('mock-peek-left');
+
+    if (iconEl) {
+      iconEl.className = `app-badge-icon ${s.iconClass}`;
+      iconEl.textContent = s.iconLetter;
+    }
+    if (labelEl) labelEl.textContent = s.triggerLabel;
+    if (idleIconEl) {
+      idleIconEl.className = `app-badge-icon ${s.iconClass}`;
+      idleIconEl.textContent = s.iconLetter;
+    }
+    if (idleTitleEl) idleTitleEl.textContent = s.appName;
+    if (idleSubEl) idleSubEl.textContent = `${s.idleSubPrefix} · ${LANG_NAMES[lang]}`;
+    if (idleBgmEl) idleBgmEl.textContent = keepBgm ? 'Keep BGM' : 'Muted';
+    if (frameEl) frameEl.classList.toggle('is-zoom', source === 'zoom');
+    if (slideLabelEl) slideLabelEl.textContent = s.slideLabel;
+    if (slideHeadEl) slideHeadEl.textContent = s.slideHeading;
+    if (slideSubEl) slideSubEl.textContent = s.slideSub;
+    if (avatarEl) avatarEl.textContent = s.avatar;
+    if (speakerEl) speakerEl.textContent = s.speakerName;
+    if (origEl) origEl.textContent = s.orig;
+    if (transEl) transEl.textContent = s.translations[lang];
+    if (stickyLabelEl) stickyLabelEl.textContent = s.stickyLabel;
+    if (peekLeftEl) peekLeftEl.textContent = s.peekLeft;
+
+    const metricsEl = document.getElementById('mock-live-metrics');
+    const sepEl = document.getElementById('mock-metrics-sep');
+    const pausedBadge = document.getElementById('mock-paused-badge');
+    const pauseText = document.getElementById('mock-pause-text');
+    const startStopText = document.getElementById('mock-startstop-text');
+    const startStopIcon = document.getElementById('mock-startstop-icon');
+    const syncText = document.getElementById('mock-sync-text');
+    const timingVal = document.getElementById('mock-timing-val');
+
+    if (metricsEl) metricsEl.style.display = running && !paused ? 'inline-flex' : 'none';
+    if (pausedBadge) pausedBadge.style.display = running && paused ? 'inline-flex' : 'none';
+    if (sepEl) sepEl.style.display = running ? 'block' : 'none';
+    if (pauseBtn) {
+      pauseBtn.style.display = running ? 'inline-flex' : 'none';
+      pauseBtn.className = `rx-btn ${paused ? 'rx-solid-teal' : 'rx-soft-gray'} rtb-hide-sm`;
+    }
+    if (pauseText) pauseText.textContent = paused ? 'Resume' : 'Pause';
+
+    if (startStopBtn) {
+      startStopBtn.className = `rx-btn ${running ? 'rx-solid-red' : 'rx-solid-teal'}`;
+    }
+    if (startStopText) startStopText.textContent = running ? 'Stop' : 'Start';
+    if (startStopIcon) {
+      startStopIcon.innerHTML = running
+        ? '<rect x="4" y="4" width="16" height="16" rx="2" />'
+        : '<polygon points="6 3 20 12 6 21 6 3" />';
+    }
+
+    if (syncText) syncText.textContent = offsetTenths === 0 ? 'Synced' : `Synced ${formatOffset(offsetTenths)}`;
+    if (timingVal) timingVal.textContent = formatOffset(offsetTenths);
+
+    if (stickyBtn) {
+      stickyBtn.classList.toggle('is-teal', sticky);
+      stickyBtn.setAttribute('aria-pressed', String(sticky));
+    }
+
+    if (stage) {
+      stage.classList.toggle('is-idle', !running);
+      stage.classList.toggle('is-paused', running && paused);
+      stage.classList.toggle('is-sticky', running && !paused && sticky);
+    }
+
+    document.querySelectorAll('[data-pick-app]').forEach((row) => {
+      row.classList.toggle('is-selected', row.getAttribute('data-pick-app') === source);
+    });
+
+    const rightTitle = document.getElementById('sp-right-title');
+    const rightBadge = document.getElementById('sp-right-badge');
+    const rightList = document.getElementById('sp-right-list');
+    if (rightTitle && rightBadge && rightList) {
+      if (source === 'zoom') {
+        rightTitle.textContent = 'Zoom Source';
+        rightBadge.textContent = 'Share ready';
+        rightList.innerHTML = `
+          <button type="button" class="sp-row is-selected" data-pick-sub="zoom">
+            <span class="sp-row-name">Shared Screen</span>
+            <span class="teal-dot"></span>
+          </button>
+          <button type="button" class="sp-row" data-pick-sub="zoom">
+            <span class="sp-row-name">Whole Window</span>
+          </button>
+        `;
+      } else {
+        rightTitle.textContent = 'Chrome Tabs';
+        rightBadge.textContent = 'Connected';
+        rightList.innerHTML = `
+          <button type="button" class="sp-row is-selected" data-pick-sub="chrome">
+            <span class="sp-row-name">Keynote Talk — YouTube</span>
+            <span class="teal-dot"></span>
+          </button>
+          <button type="button" class="sp-row" data-pick-sub="chrome">
+            <span class="sp-row-name">Whole Window</span>
+          </button>
+        `;
+      }
+      rightList.querySelectorAll('[data-pick-sub]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          closePopovers();
+          render();
+        });
+      });
+    }
+  }
+
+  function closePopovers() {
+    sourcePopover?.classList.remove('is-open');
+    timingPopover?.classList.remove('is-open');
+    sourceBtn?.setAttribute('aria-expanded', 'false');
+  }
+
+  sourceBtn?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const opening = !sourcePopover?.classList.contains('is-open');
+    closePopovers();
+    if (opening) {
+      sourcePopover?.classList.add('is-open');
+      sourceBtn.setAttribute('aria-expanded', 'true');
+    }
+  });
+
+  syncBtn?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const opening = !timingPopover?.classList.contains('is-open');
+    closePopovers();
+    if (opening) timingPopover?.classList.add('is-open');
+  });
+
+  document.querySelectorAll('[data-pick-app]').forEach((row) => {
+    row.addEventListener('click', () => {
+      const next = row.getAttribute('data-pick-app');
+      if (next === 'chrome' || next === 'zoom') {
+        source = next;
+        closePopovers();
+        render();
+      }
+    });
+  });
+
+  langSelect?.addEventListener('change', (e) => {
+    const val = e.target.value;
+    if (val in LANG_NAMES) {
+      lang = val;
+      render();
+    }
+  });
+
+  pauseBtn?.addEventListener('click', () => {
+    paused = !paused;
+    closePopovers();
+    render();
+  });
+
+  startStopBtn?.addEventListener('click', () => {
+    running = !running;
+    if (!running) {
+      paused = false;
+      sticky = false;
+    }
+    closePopovers();
+    render();
+  });
+
+  document.getElementById('mock-idle-start-btn')?.addEventListener('click', () => {
+    running = true;
+    paused = false;
+    render();
+  });
+
+  document.getElementById('mock-resume-btn')?.addEventListener('click', () => {
+    paused = false;
+    render();
+  });
+
+  document.getElementById('mock-paused-stop-btn')?.addEventListener('click', () => {
+    running = false;
+    paused = false;
+    render();
+  });
+
+  document.getElementById('mock-idle-bgm-btn')?.addEventListener('click', () => {
+    keepBgm = !keepBgm;
+    render();
+  });
+
+  stickyBtn?.addEventListener('click', () => {
+    if (!running) running = true;
+    paused = false;
+    sticky = !sticky;
+    closePopovers();
+    render();
+  });
+
+  document.getElementById('mock-exit-sticky')?.addEventListener('click', () => {
+    sticky = false;
+    render();
+  });
+
+  document.getElementById('mock-timing-minus')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    offsetTenths = Math.max(-10, offsetTenths - 1);
+    render();
+  });
+
+  document.getElementById('mock-timing-plus')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    offsetTenths = Math.min(10, offsetTenths + 1);
+    render();
+  });
+
+  document.getElementById('mock-timing-reset')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    offsetTenths = 0;
+    render();
+  });
+
+  document.addEventListener('click', (e) => {
+    if (!sourcePopover?.contains(e.target) && !timingPopover?.contains(e.target)) {
+      closePopovers();
+    }
+  });
+
+  render();
+</script>

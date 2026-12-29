@@ -1,0 +1,465 @@
+---
+// Interactive & deterministic 60fps animation explaining Live Translation + Auto Video Delay = Real-Time Lip-Sync
+---
+
+<section class="sync-explainer" id="how-sync-works">
+  <div class="wrap">
+    <div class="sync-header">
+      <div>
+        <h2 class="section-heading" style="margin-bottom:10px;">Why it feels natural — not delayed</h2>
+        <p class="sync-sub">
+          Translating speech takes about a second. Instead of letting the voice fall behind, Live Translator gently
+          holds the video to match — so the speaker's lips and translated voice arrive together.
+        </p>
+      </div>
+
+      <div class="sync-tabs" role="tablist" aria-label="Compare translation modes">
+        <button type="button" class="sync-tab" data-sync-mode="normal" role="tab" aria-selected="false">
+          Without delay
+        </button>
+        <button type="button" class="sync-tab is-active" data-sync-mode="synced" role="tab" aria-selected="true">
+          With Live Translator
+        </button>
+      </div>
+    </div>
+
+    <div class="sync-stage-card" id="sync-anim-card">
+      <div class="sync-stage-bar">
+        <span class="sync-act-label" id="sync-act-label">With Live Translator · Auto video delay matches translation</span>
+        <span class="sync-status-pill is-synced" id="sync-status-pill">✓ Synced · Lips &amp; voice match</span>
+      </div>
+
+      <div class="sync-canvas-wrap">
+        <svg
+          id="sync-svg"
+          viewBox="0 0 1040 360"
+          width="1040"
+          height="360"
+          role="img"
+          aria-label="Animation comparing normal out-of-sync live translation against Live Translator's auto video delay lip-sync"
+        >
+          <defs>
+            <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#14181c" />
+              <stop offset="100%" stop-color="#0f1215" />
+            </linearGradient>
+            <linearGradient id="tealGrad" x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0%" stop-color="#12a594" />
+              <stop offset="100%" stop-color="#38bdf8" />
+            </linearGradient>
+            <filter id="glowTeal" x="-40%" y="-40%" width="180%" height="180%">
+              <feGaussianBlur stdDeviation="5" result="blur" />
+              <feMerge>
+                <feMergeNode in="blur" />
+                <feMergeNode in="SourceGraphic" />
+              </feMerge>
+            </filter>
+            <filter id="glowRed" x="-40%" y="-40%" width="180%" height="180%">
+              <feGaussianBlur stdDeviation="5" result="blur" />
+              <feMerge>
+                <feMergeNode in="blur" />
+                <feMergeNode in="SourceGraphic" />
+              </feMerge>
+            </filter>
+          </defs>
+
+          <!-- Background -->
+          <rect x="0" y="0" width="1040" height="360" rx="12" fill="url(#bgGrad)" />
+
+          <!-- Subtle grid lines -->
+          <line x1="226" y1="28" x2="226" y2="332" stroke="#222830" stroke-dasharray="4 6" />
+          <line x1="766" y1="28" x2="766" y2="332" stroke="#222830" stroke-dasharray="4 6" />
+
+          <!-- LEFT PANEL: Original App -->
+          <g transform="translate(24, 34)">
+            <rect x="0" y="0" width="184" height="292" rx="12" fill="#181b1f" stroke="#2a3038" />
+            <text x="92" y="28" text-anchor="middle" fill="#8b96a3" font-size="12" font-weight="600" letter-spacing="0.06em">ORIGINAL APP</text>
+
+            <!-- Speaker circle -->
+            <circle cx="92" cy="116" r="44" fill="#12161a" stroke="#313a44" stroke-width="1.5" />
+            <!-- Head + expressive animated mouth -->
+            <circle cx="92" cy="108" r="21" fill="#232c35" />
+            <circle cx="85" cy="104" r="2.2" fill="#dbe4ec" />
+            <circle cx="99" cy="104" r="2.2" fill="#dbe4ec" />
+            <ellipse id="src-mouth" cx="92" cy="116" rx="7" ry="2" fill="#5eead4" />
+
+            <!-- Speech bubble -->
+            <g id="src-bubble" opacity="0">
+              <rect x="26" y="176" width="132" height="34" rx="9" fill="#1e252c" stroke="#33414d" />
+              <text x="92" y="198" text-anchor="middle" fill="#e8eef4" font-size="13" font-weight="600">「こんにちは！」</text>
+            </g>
+
+            <!-- Clock badge -->
+            <rect x="34" y="236" width="116" height="30" rx="8" fill="#121519" stroke="#262d35" />
+            <text id="src-clock" x="92" y="255" text-anchor="middle" fill="#9aa6b2" font-size="12" font-family="JetBrains Mono Variable, monospace">t = 0.0s</text>
+          </g>
+
+          <!-- MIDDLE: Video Track (Top) -->
+          <g>
+            <text x="248" y="66" fill="#9aa6b2" font-size="12" font-weight="600" letter-spacing="0.05em">VIDEO</text>
+            <line x1="248" y1="112" x2="744" y2="112" stroke="#262e37" stroke-width="4" stroke-linecap="round" />
+
+            <!-- Auto Delay Box (highlighted in Live Translator mode, dimmed/bypassed in Normal mode) -->
+            <g id="delay-box">
+              <rect id="delay-box-rect" x="414" y="82" width="166" height="60" rx="11" fill="#132524" stroke="#2dd4bf" stroke-width="1.5" />
+              <text id="delay-box-title" x="497" y="108" text-anchor="middle" fill="#5eead4" font-size="13" font-weight="700">Auto Video Delay</text>
+              <text id="delay-box-sub" x="497" y="127" text-anchor="middle" fill="#93c5be" font-size="11.5">Holds video ~1.2s</text>
+            </g>
+
+            <!-- Moving Video Packet -->
+            <g id="video-packet" transform="translate(248, 112)">
+              <rect x="-24" y="-15" width="48" height="30" rx="8" fill="#1f2d3a" stroke="#38bdf8" stroke-width="1.8" filter="url(#glowTeal)" />
+              <!-- Play triangle -->
+              <polygon points="-5,-6 8,0 -5,6" fill="#7dd3fc" />
+            </g>
+          </g>
+
+          <!-- MIDDLE: Audio Track (Bottom) -->
+          <g>
+            <text x="248" y="212" fill="#9aa6b2" font-size="12" font-weight="600" letter-spacing="0.05em">VOICE</text>
+            <line x1="248" y1="256" x2="744" y2="256" stroke="#262e37" stroke-width="4" stroke-linecap="round" />
+
+            <!-- Live Translate Box -->
+            <g>
+              <rect x="414" y="226" width="166" height="60" rx="11" fill="#181f26" stroke="#35424f" stroke-width="1.5" />
+              <text x="497" y="252" text-anchor="middle" fill="#f3f6f8" font-size="13" font-weight="700">Live Translate</text>
+              <text x="497" y="271" text-anchor="middle" fill="#8b96a3" font-size="11.5">Hear + Speak (~1.2s)</text>
+            </g>
+
+            <!-- Moving Audio Packet -->
+            <g id="audio-packet" transform="translate(248, 256)">
+              <rect id="audio-packet-bg" x="-34" y="-16" width="68" height="32" rx="9" fill="#13322f" stroke="#2dd4bf" stroke-width="1.8" filter="url(#glowTeal)" />
+              <text id="audio-packet-txt" x="0" y="4" text-anchor="middle" fill="#e6fffa" font-size="11.5" font-weight="700">JP</text>
+            </g>
+          </g>
+
+          <!-- Alignment Line connecting both arriving packets -->
+          <line id="align-beam" x1="744" y1="112" x2="744" y2="256" stroke="#2dd4bf" stroke-width="2" stroke-dasharray="5 5" opacity="0" />
+          <circle id="sync-ring-top" cx="744" cy="112" r="14" fill="none" stroke="#2dd4bf" stroke-width="2.5" opacity="0" />
+          <circle id="sync-ring-bot" cx="744" cy="256" r="14" fill="none" stroke="#2dd4bf" stroke-width="2.5" opacity="0" />
+
+          <!-- RIGHT PANEL: Your Screen -->
+          <g transform="translate(786, 34)">
+            <rect id="dst-card" x="0" y="0" width="230" height="292" rx="12" fill="#181b1f" stroke="#2a3038" stroke-width="1.5" />
+            <text x="115" y="28" text-anchor="middle" fill="#8b96a3" font-size="12" font-weight="600" letter-spacing="0.06em">YOUR SCREEN</text>
+
+            <!-- Mini Cinema Screen -->
+            <rect x="18" y="44" width="194" height="148" rx="10" fill="#0f1317" stroke="#283039" />
+
+            <!-- Screen Speaker -->
+            <circle cx="115" cy="100" r="34" fill="#151b21" stroke="#2c3742" stroke-width="1.4" />
+            <circle cx="115" cy="94" r="17" fill="#232c35" />
+            <circle cx="109" cy="90" r="2" fill="#dbe4ec" />
+            <circle cx="121" cy="90" r="2" fill="#dbe4ec" />
+            <ellipse id="dst-mouth" cx="115" cy="100" rx="6" ry="1.8" fill="#7dd3fc" />
+
+            <!-- Movie Subtitle inside Mini Screen -->
+            <g id="dst-subtitle" opacity="0">
+              <rect x="34" y="150" width="162" height="30" rx="6" fill="rgba(0,0,0,0.75)" />
+              <text x="115" y="170" text-anchor="middle" fill="#ffffff" font-size="13.5" font-weight="700">“Hello there!”</text>
+            </g>
+
+            <!-- Spoken Voice Wave Indicator -->
+            <g id="dst-audio-bars" transform="translate(65, 208)" opacity="0.25">
+              <rect x="0" y="6" width="5" height="12" rx="2.5" fill="#2dd4bf" />
+              <rect x="10" y="2" width="5" height="20" rx="2.5" fill="#2dd4bf" />
+              <rect x="20" y="5" width="5" height="14" rx="2.5" fill="#2dd4bf" />
+              <rect x="30" y="0" width="5" height="24" rx="2.5" fill="#2dd4bf" />
+              <rect x="40" y="4" width="5" height="16" rx="2.5" fill="#2dd4bf" />
+              <text x="54" y="16" fill="#d4dee8" font-size="12" font-weight="600">Voice</text>
+            </g>
+
+            <!-- Result Verdict Pill inside Screen Panel -->
+            <g id="dst-verdict" transform="translate(22, 244)">
+              <rect id="dst-verdict-bg" x="0" y="0" width="186" height="32" rx="8" fill="#122b28" stroke="#2dd4bf" stroke-opacity="0.45" />
+              <text id="dst-verdict-txt" x="93" y="20" text-anchor="middle" fill="#5eead4" font-size="12" font-weight="700">Waiting…</text>
+            </g>
+          </g>
+        </svg>
+      </div>
+
+      <div class="sync-progress-track" aria-hidden="true">
+        <div class="sync-progress-fill" id="sync-progress-fill"></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+  const CYCLE_SEC = 4.6;
+  let mode = 'synced'; // 'synced' | 'normal'
+  let autoCycle = true;
+  let manualFrameLock = false;
+  let elapsed = 0;
+  let lastTs = 0;
+
+  const tabs = document.querySelectorAll('[data-sync-mode]');
+  const actLabel = document.getElementById('sync-act-label');
+  const statusPill = document.getElementById('sync-status-pill');
+  const progressFill = document.getElementById('sync-progress-fill');
+
+  const srcMouth = document.getElementById('src-mouth');
+  const srcBubble = document.getElementById('src-bubble');
+  const srcClock = document.getElementById('src-clock');
+
+  const delayBoxRect = document.getElementById('delay-box-rect');
+  const delayBoxTitle = document.getElementById('delay-box-title');
+  const delayBoxSub = document.getElementById('delay-box-sub');
+
+  const videoPacket = document.getElementById('video-packet');
+  const audioPacket = document.getElementById('audio-packet');
+  const audioPacketBg = document.getElementById('audio-packet-bg');
+  const audioPacketTxt = document.getElementById('audio-packet-txt');
+
+  const alignBeam = document.getElementById('align-beam');
+  const syncRingTop = document.getElementById('sync-ring-top');
+  const syncRingBot = document.getElementById('sync-ring-bot');
+
+  const dstCard = document.getElementById('dst-card');
+  const dstMouth = document.getElementById('dst-mouth');
+  const dstSubtitle = document.getElementById('dst-subtitle');
+  const dstAudioBars = document.getElementById('dst-audio-bars');
+  const dstVerdictBg = document.getElementById('dst-verdict-bg');
+  const dstVerdictTxt = document.getElementById('dst-verdict-txt');
+
+  function clamp01(v) {
+    return Math.max(0, Math.min(1, v));
+  }
+
+  function lerp(a, b, t) {
+    return a + (b - a) * t;
+  }
+
+  function mouthRy(active, t) {
+    if (!active) return 1.8;
+    return 2.4 + Math.abs(Math.sin(t * 18)) * 5.2;
+  }
+
+  function applyModeChrome() {
+    tabs.forEach((btn) => {
+      const isSelected = btn.getAttribute('data-sync-mode') === mode;
+      btn.classList.toggle('is-active', isSelected);
+      btn.setAttribute('aria-selected', String(isSelected));
+    });
+
+    if (mode === 'synced') {
+      if (actLabel) actLabel.textContent = 'With Live Translator · Auto video delay matches translation';
+      if (statusPill) {
+        statusPill.textContent = '✓ Synced · Lips & voice match';
+        statusPill.className = 'sync-status-pill is-synced';
+      }
+      if (delayBoxRect) {
+        delayBoxRect.setAttribute('fill', '#132524');
+        delayBoxRect.setAttribute('stroke', '#2dd4bf');
+        delayBoxRect.setAttribute('stroke-dasharray', '');
+      }
+      if (delayBoxTitle) {
+        delayBoxTitle.textContent = 'Auto Video Delay';
+        delayBoxTitle.setAttribute('fill', '#5eead4');
+      }
+      if (delayBoxSub) {
+        delayBoxSub.textContent = 'Holds video ~1.2s';
+        delayBoxSub.setAttribute('fill', '#93c5be');
+      }
+    } else {
+      if (actLabel) actLabel.textContent = 'Without delay · Video plays right away, voice arrives late';
+      if (statusPill) {
+        statusPill.textContent = 'Out of sync · Voice 1.2s late';
+        statusPill.className = 'sync-status-pill is-warn';
+      }
+      if (delayBoxRect) {
+        delayBoxRect.setAttribute('fill', '#16191d');
+        delayBoxRect.setAttribute('stroke', '#363d47');
+        delayBoxRect.setAttribute('stroke-dasharray', '5 4');
+      }
+      if (delayBoxTitle) {
+        delayBoxTitle.textContent = 'No Video Delay';
+        delayBoxTitle.setAttribute('fill', '#7d8994');
+      }
+      if (delayBoxSub) {
+        delayBoxSub.textContent = 'Video rushes ahead';
+        delayBoxSub.setAttribute('fill', '#66717c');
+      }
+    }
+  }
+
+  // Deterministic frame renderer exposed on window for exact GIF export too
+  function renderFrame(currentMode, t) {
+    if (mode !== currentMode) {
+      mode = currentMode;
+      applyModeChrome();
+    }
+
+    const startX = 256;
+    const midEnterX = 434;
+    const midExitX = 560;
+    const endX = 744;
+
+    // Speaker speaks from t = 0.2s to 1.4s
+    const srcSpeaking = t >= 0.2 && t <= 1.45;
+    srcMouth?.setAttribute('ry', mouthRy(srcSpeaking, t).toFixed(1));
+    srcBubble?.setAttribute('opacity', srcSpeaking ? '1' : '0.16');
+    if (srcClock) srcClock.textContent = `t = ${Math.min(t, 4.0).toFixed(1)}s`;
+
+    // Audio ALWAYS takes ~1.2s inside Live Translate (starts at 0.3s, translates 0.7..1.9s, arrives at 2.3s)
+    let audioX = startX;
+    let audioOpacity = 0;
+    let translated = false;
+    if (t >= 0.25 && t <= 2.35) {
+      audioOpacity = 1;
+      if (t < 0.75) {
+        audioX = lerp(startX, midEnterX, clamp01((t - 0.25) / 0.5));
+      } else if (t < 1.95) {
+        audioX = lerp(midEnterX, midExitX, clamp01((t - 0.75) / 1.2));
+        translated = t > 1.35;
+      } else {
+        audioX = lerp(midExitX, endX, clamp01((t - 1.95) / 0.4));
+        translated = true;
+      }
+    }
+    audioPacket?.setAttribute('transform', `translate(${audioX.toFixed(1)}, 256)`);
+    audioPacket?.setAttribute('opacity', String(audioOpacity));
+    if (audioPacketTxt) audioPacketTxt.textContent = translated ? 'Hello!' : 'JP';
+    if (audioPacketBg) {
+      audioPacketBg.setAttribute('stroke', translated ? '#2dd4bf' : '#7c8b99');
+      audioPacketBg.setAttribute('fill', translated ? '#12332f' : '#1d232a');
+    }
+
+    // Video timing differs by mode!
+    let videoX = startX;
+    let videoOpacity = 0;
+    let dstLipsMoving = false;
+    let dstAudioPlaying = t >= 2.3 && t <= 3.7;
+
+    if (mode === 'normal') {
+      // Video rushes straight across (0.25s -> 0.95s), arrives WAY before voice!
+      if (t >= 0.25 && t <= 0.95) {
+        videoOpacity = 1;
+        videoX = lerp(startX, endX, clamp01((t - 0.25) / 0.7));
+      }
+      dstLipsMoving = t >= 0.92 && t <= 2.0;
+    } else {
+      // With Live Translator: video holds inside Auto Delay and arrives at 2.3s — exact same instant as audio!
+      if (t >= 0.25 && t <= 2.35) {
+        videoOpacity = 1;
+        if (t < 0.75) {
+          videoX = lerp(startX, midEnterX, clamp01((t - 0.25) / 0.5));
+        } else if (t < 1.95) {
+          videoX = lerp(midEnterX, midExitX, clamp01((t - 0.75) / 1.2));
+        } else {
+          videoX = lerp(midExitX, endX, clamp01((t - 1.95) / 0.4));
+        }
+      }
+      dstLipsMoving = t >= 2.3 && t <= 3.7;
+    }
+
+    videoPacket?.setAttribute('transform', `translate(${videoX.toFixed(1)}, 112)`);
+    videoPacket?.setAttribute('opacity', String(videoOpacity));
+
+    // Destination mouth, subtitle, voice bars
+    dstMouth?.setAttribute('ry', mouthRy(dstLipsMoving, t).toFixed(1));
+    dstMouth?.setAttribute('fill', dstLipsMoving && dstAudioPlaying ? '#5eead4' : '#7dd3fc');
+    dstSubtitle?.setAttribute('opacity', dstAudioPlaying ? '1' : '0');
+    dstAudioBars?.setAttribute('opacity', dstAudioPlaying ? '1' : '0.2');
+
+    // Sync arrival pulse
+    const arrivalPulse = mode === 'synced' && t >= 2.25 && t <= 2.95 ? 1 - (t - 2.25) / 0.7 : 0;
+    alignBeam?.setAttribute('opacity', mode === 'synced' && t >= 2.25 && t <= 3.7 ? '0.65' : '0');
+    syncRingTop?.setAttribute('opacity', arrivalPulse.toFixed(2));
+    syncRingBot?.setAttribute('opacity', arrivalPulse.toFixed(2));
+    syncRingTop?.setAttribute('r', (12 + (1 - arrivalPulse) * 18).toFixed(1));
+    syncRingBot?.setAttribute('r', (12 + (1 - arrivalPulse) * 18).toFixed(1));
+
+    // Destination verdict box
+    if (mode === 'normal') {
+      if (dstLipsMoving) {
+        dstVerdictBg?.setAttribute('fill', '#2a2216');
+        dstVerdictBg?.setAttribute('stroke', '#f59e0b');
+        dstVerdictTxt?.setAttribute('fill', '#fbbf24');
+        if (dstVerdictTxt) dstVerdictTxt.textContent = 'Lips moving — no voice yet';
+        dstCard?.setAttribute('stroke', '#443622');
+      } else if (dstAudioPlaying) {
+        dstVerdictBg?.setAttribute('fill', '#31191d');
+        dstVerdictBg?.setAttribute('stroke', '#e5484d');
+        dstVerdictTxt?.setAttribute('fill', '#ff8c91');
+        if (dstVerdictTxt) dstVerdictTxt.textContent = '1.2s late — out of sync';
+        dstCard?.setAttribute('stroke', '#57282e');
+      } else {
+        dstVerdictBg?.setAttribute('fill', '#161a1f');
+        dstVerdictBg?.setAttribute('stroke', '#2a3038');
+        dstVerdictTxt?.setAttribute('fill', '#8b96a3');
+        if (dstVerdictTxt) dstVerdictTxt.textContent = 'Waiting for speaker…';
+        dstCard?.setAttribute('stroke', '#2a3038');
+      }
+    } else {
+      if (dstLipsMoving && dstAudioPlaying) {
+        dstVerdictBg?.setAttribute('fill', '#11302c');
+        dstVerdictBg?.setAttribute('stroke', '#2dd4bf');
+        dstVerdictTxt?.setAttribute('fill', '#5eead4');
+        if (dstVerdictTxt) dstVerdictTxt.textContent = '✓ Lips & voice arrive together';
+        dstCard?.setAttribute('stroke', '#24665e');
+      } else if (t >= 0.7 && t < 2.3) {
+        dstVerdictBg?.setAttribute('fill', '#142327');
+        dstVerdictBg?.setAttribute('stroke', '#2b525c');
+        dstVerdictTxt?.setAttribute('fill', '#93c5be');
+        if (dstVerdictTxt) dstVerdictTxt.textContent = 'Aligning video & voice…';
+        dstCard?.setAttribute('stroke', '#2a3038');
+      } else {
+        dstVerdictBg?.setAttribute('fill', '#161a1f');
+        dstVerdictBg?.setAttribute('stroke', '#2a3038');
+        dstVerdictTxt?.setAttribute('fill', '#8b96a3');
+        if (dstVerdictTxt) dstVerdictTxt.textContent = 'Ready · Auto lip-sync on';
+        dstCard?.setAttribute('stroke', '#2a3038');
+      }
+    }
+
+    if (progressFill) {
+      progressFill.style.width = `${(clamp01(t / CYCLE_SEC) * 100).toFixed(1)}%`;
+      progressFill.style.background = mode === 'synced' ? '#12a594' : '#e5484d';
+    }
+  }
+
+  window.__setSyncAnimFrame = (forcedMode, forcedT) => {
+    autoCycle = false;
+    manualFrameLock = true;
+    renderFrame(forcedMode, forcedT);
+  };
+
+  tabs.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = btn.getAttribute('data-sync-mode');
+      if (next === 'normal' || next === 'synced') {
+        autoCycle = false;
+        manualFrameLock = false;
+        mode = next;
+        elapsed = 0;
+        applyModeChrome();
+        renderFrame(mode, 0);
+      }
+    });
+  });
+
+  function tick(ts) {
+    if (manualFrameLock) {
+      lastTs = ts;
+      requestAnimationFrame(tick);
+      return;
+    }
+    if (!lastTs) lastTs = ts;
+    const dt = Math.min(0.05, (ts - lastTs) / 1000);
+    lastTs = ts;
+    elapsed += dt;
+    if (elapsed >= CYCLE_SEC) {
+      elapsed = 0;
+      if (autoCycle) {
+        mode = mode === 'synced' ? 'normal' : 'synced';
+        applyModeChrome();
+      }
+    }
+    renderFrame(mode, elapsed);
+    requestAnimationFrame(tick);
+  }
+
+  applyModeChrome();
+  requestAnimationFrame(tick);
+</script>

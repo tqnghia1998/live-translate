@@ -1,0 +1,426 @@
+---
+import '@fontsource-variable/schibsted-grotesk';
+import '@fontsource-variable/jetbrains-mono';
+import '../styles/landing.css';
+import HeroMockup from '../components/HeroMockup.astro';
+import SyncExplainer from '../components/SyncExplainer.astro';
+import PillarVisuals from '../components/PillarVisuals.astro';
+
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const url = (path: string) => `${base}${path}`;
+const repoUrl = 'https://github.com/tqnghia1998/live-translate';
+const releaseUrl = 'https://github.com/tqnghia1998/live-translate/releases/latest';
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Live Translator — Any app. Any language. In sync.</title>
+    <meta
+      name="description"
+      content="Free, open-source desktop app for macOS and Windows that translates audio and video from any app in real time, keeps background music, and stays in lip-sync."
+    />
+    <link rel="icon" type="image/png" href={url('/icon.png')} />
+  </head>
+  <body>
+    <header class="nav">
+      <div class="wrap nav-inner">
+        <a class="brand" href={url('/')}>
+          <img src={url('/icon.png')} alt="Live Translator" width="28" height="28" />
+          <span>Live Translator</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="#how-sync-works">How It Works</a>
+          <a href="#features">Features</a>
+          <a class="nav-docs" href={url('/docs/')}>Docs</a>
+          <a href={repoUrl} target="_blank" rel="noreferrer">GitHub</a>
+          <a class="nav-cta" href={releaseUrl} target="_blank" rel="noreferrer">Download</a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <!-- Hero -->
+      <section class="hero">
+        <div class="wrap">
+          <div class="pill-strip" aria-label="Highlights">
+            <span class="pill">macOS &amp; Windows</span>
+            <span class="pill">Any App</span>
+            <span class="pill">Auto Lip-Sync</span>
+            <span class="pill">Keep Music</span>
+            <span class="pill">Multi-Speaker</span>
+            <span class="pill is-featured">Shared Rooms</span>
+          </div>
+
+          <h1>
+            Any <span class="accent-word">app.</span><br />
+            Any <span class="accent-word">language.</span><br />
+            In <span class="accent-word">sync.</span>
+          </h1>
+
+          <p class="hero-lead">
+            Pick any app on your screen — Zoom, Chrome, Edge, VLC, or anything else. Live Translator mutes the original
+            voice, speaks the translation aloud, and keeps the video in sync with the speaker's lips.
+          </p>
+
+          <div class="btn-row">
+            <a class="btn btn-primary" href={releaseUrl} target="_blank" rel="noreferrer">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" x2="12" y1="15" y2="3" />
+              </svg>
+              <span>Download for macOS</span>
+            </a>
+            <a class="btn btn-secondary" href={url('/docs/getting-started/quick-start/')}>Build from source</a>
+            <a class="text-link" style="margin-left:6px;" href={repoUrl} target="_blank" rel="noreferrer">View on GitHub</a>
+          </div>
+
+          <p class="hero-meta">
+            Apple Silicon (M1–M4) .dmg · Free &amp; open source (MIT) · On Intel Mac or Windows?{' '}
+            <a href={url('/docs/getting-started/quick-start/')} style="color:var(--text-sub);text-decoration:underline;text-underline-offset:3px;">Build from source</a>
+          </p>
+
+          <HeroMockup />
+        </div>
+      </section>
+
+      <!-- Live Sync Explainer Animation -->
+      <SyncExplainer />
+
+      <!-- Pillar 1 -->
+      <section class="pillar" id="features">
+        <div class="wrap pillar-grid">
+          <div class="pillar-copy">
+            <h2>Keep the music, replace only the voice</h2>
+            <p class="pillar-lead">
+              Translate one app at a time without changing your system audio settings. Turn on{' '}
+              <strong>Keep BGM</strong> to remove only the human voice right on your computer, so background music and
+              sound effects stay crisp and in sync.
+            </p>
+            <ul class="pillar-list">
+              <li>Works with Zoom, Chrome, Edge, VLC, and any other app</li>
+              <li>Removes spoken voices locally while keeping music and sound effects</li>
+              <li>Always restores the app's original sound when you stop or quit</li>
+            </ul>
+            <a class="text-link" href={url('/docs/features/ai-vocal-removal/')}>Learn about Keep BGM</a>
+          </div>
+          <div class="pillar-visual">
+            <PillarVisuals kind="audio" />
+          </div>
+        </div>
+      </section>
+
+      <!-- Pillar 2 -->
+      <section class="pillar is-flipped" id="lip-sync">
+        <div class="wrap pillar-grid">
+          <div class="pillar-copy">
+            <h2>Video that stays in sync with every word</h2>
+            <p class="pillar-lead">
+              Real-time translation takes a brief moment to hear and speak. Live Translator smoothly delays the video to
+              match, pairing natural speech with clean movie-style subtitles.
+            </p>
+            <ul class="pillar-list">
+              <li>Smooth 60 fps playback with no mouse cursor in the way</li>
+              <li>Nudge audio timing anytime with one click (−0.1s / +0.1s)</li>
+              <li>Pin <strong>Stick to Video</strong> directly over Chrome, Edge, or Zoom</li>
+            </ul>
+            <a class="text-link" href={url('/docs/features/lip-sync-and-modes/')}>See view modes &amp; lip-sync</a>
+          </div>
+          <div class="pillar-visual">
+            <PillarVisuals kind="lipsync" />
+          </div>
+        </div>
+      </section>
+
+      <!-- Pillar 3 -->
+      <section class="pillar" id="voices">
+        <div class="wrap pillar-grid">
+          <div class="pillar-copy">
+            <h2>A different voice for every speaker</h2>
+            <p class="pillar-lead">
+              Follow meetings, interviews, and podcasts without losing track of who is talking. Each speaker gets their
+              own natural voice automatically — and when someone already speaks your language, you hear their real
+              voice.
+            </p>
+            <ul class="pillar-list">
+              <li>Detects any spoken language and translates to English, Chinese, Indonesian, or Vietnamese</li>
+              <li>Matches each speaker to a distinct voice automatically</li>
+              <li>Switch languages live or add custom words without stopping</li>
+            </ul>
+            <a class="text-link" href={url('/docs/features/multi-speaker-and-glossary/')}>Voices &amp; custom words</a>
+          </div>
+          <div class="pillar-visual">
+            <PillarVisuals kind="speakers" />
+          </div>
+        </div>
+      </section>
+
+      <!-- Pillar 4 -->
+      <section class="pillar is-flipped" id="rooms">
+        <div class="wrap pillar-grid">
+          <div class="pillar-copy">
+            <h2>Translate once, share with the whole team</h2>
+            <p class="pillar-lead">
+              In a team meeting or all-hands, one person can host a shared room and send an invite link. Everyone else
+              listens in their own language without setting up an API key.
+            </p>
+            <ul class="pillar-list">
+              <li>Teammates using the desktop app still get full lip-synced video</li>
+              <li>Anyone else can open the link in a browser for live audio and captions</li>
+              <li>One session serves the whole room — nothing is sent back into the call</li>
+            </ul>
+            <a class="text-link" href={url('/docs/features/shared-rooms/')}>Set up Shared Rooms</a>
+          </div>
+          <div class="pillar-visual">
+            <PillarVisuals kind="rooms" />
+          </div>
+        </div>
+      </section>
+
+      <!-- Spotlight Band -->
+      <section class="spotlight" id="browser-zoom">
+        <div class="wrap">
+          <div class="spotlight-box">
+            <div>
+              <h2>Works right inside Chrome, Edge, and Zoom.</h2>
+              <p>
+                Any app window works out of the box. Install our small browser extension to translate background tabs,
+                or pick Zoom's Shared Screen mode to keep your meeting controls clickable.
+              </p>
+              <a class="text-link" href={url('/docs/getting-started/browser-extension/')}>Chrome, Edge &amp; Zoom setup</a>
+            </div>
+
+            <div class="spotlight-items">
+              <div class="spotlight-item">
+                <h3>Background browser tabs</h3>
+                <p>Keeps translating the video tab even while you browse or take notes in another tab.</p>
+              </div>
+              <div class="spotlight-item">
+                <h3>Zoom meeting stage</h3>
+                <p>Focuses on the shared screen so Chat, Participants, and meeting buttons stay clickable.</p>
+              </div>
+              <div class="spotlight-item">
+                <h3>Stick to Video</h3>
+                <p>Pins translated video and subtitles directly over the player while keeping the seek bar usable.</p>
+              </div>
+              <div class="spotlight-item">
+                <h3>Remembers your setup</h3>
+                <p>Picks up your last app, tab, and language automatically next time you open it.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3-Step Quick Start -->
+      <section class="steps" id="quick-start">
+        <div class="wrap">
+          <h2 class="section-heading">Up and running in three steps</h2>
+
+          <div class="steps-grid">
+            <div class="step-col">
+              <div class="step-num">1</div>
+              <h3>Install and connect</h3>
+              <p>
+                Clone the project, run the install command, and paste your Soniox API key in Settings — or paste a
+                teammate's room invite link with no key needed.
+              </p>
+            </div>
+            <div class="step-col">
+              <div class="step-num">2</div>
+              <h3>Choose an app or tab</h3>
+              <p>
+                Open the Source Picker at the top left. Apps that are currently playing sound appear right at the top.
+              </p>
+            </div>
+            <div class="step-col">
+              <div class="step-num">3</div>
+              <h3>Press Start</h3>
+              <p>
+                Watch in Cinema view, toggle Keep BGM for music, switch languages anytime, or pin Stick to Video over
+                your player.
+              </p>
+            </div>
+          </div>
+
+          <div class="cmd-box">
+            <code>
+              <span class="cmd-prompt">$</span>git clone https://github.com/tqnghia1998/live-translate.git &amp;&amp; cd live-translate &amp;&amp; npm install &amp;&amp; npm run dev
+            </code>
+            <button type="button" class="copy-btn" id="copy-quickstart-btn">Copy</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Principles -->
+      <section class="principles">
+        <div class="wrap">
+          <h2 class="section-heading">Built to stay simple and safe</h2>
+
+          <div class="principles-grid">
+            <div class="principle-cell">
+              <h3>Never leaves an app muted</h3>
+              <p>
+                Whether you click Stop, close the window, or quit the app, Live Translator immediately restores your
+                original app's sound.
+              </p>
+            </div>
+            <div class="principle-cell">
+              <h3>Private on your device</h3>
+              <p>
+                Your API key, settings, and live usage counter are saved locally on your computer with zero tracking or
+                analytics.
+              </p>
+            </div>
+            <div class="principle-cell">
+              <h3>Voice removal runs locally</h3>
+              <p>
+                Background music separation runs right on your machine and frees its memory automatically when you
+                switch back to Mute.
+              </p>
+            </div>
+            <div class="principle-cell">
+              <h3>Free &amp; open source (MIT)</h3>
+              <p>
+                Full source code on GitHub under the MIT License — inspect how it works, customize it, or host shared
+                rooms for your team.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- FAQ -->
+      <section class="faq" id="faq">
+        <div class="wrap">
+          <h2 class="section-heading">Questions</h2>
+
+          <div class="faq-list">
+            <details class="faq-item">
+              <summary>
+                <span>What computers does it work on?</span>
+                <span class="faq-plus" aria-hidden="true">+</span>
+              </summary>
+              <div class="faq-answer">
+                <strong>macOS 14.2 or newer</strong> (Apple Silicon and Intel) and{' '}
+                <strong>Windows 10 / 11</strong>. Per-app audio translation and window capture work on both; browser
+                tab capture, Zoom Shared Screen, and Stick to Video are currently macOS-only.
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>
+                <span>Which languages are supported?</span>
+                <span class="faq-plus" aria-hidden="true">+</span>
+              </summary>
+              <div class="faq-answer">
+                Live Translator detects any spoken language automatically and translates into{' '}
+                <strong>English</strong>, <strong>Chinese</strong>, <strong>Indonesian</strong>, or{' '}
+                <strong>Vietnamese</strong> with natural male and female voices.
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>
+                <span>Do I need my own API key?</span>
+                <span class="faq-plus" aria-hidden="true">+</span>
+              </summary>
+              <div class="faq-answer">
+                To translate on your own, you just need a Soniox API key (usage is shown live in Settings, typically
+                under $0.90/hour of active speech). If a teammate shares a room link with you, you can join with no API
+                key at all.
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>
+                <span>Why does macOS ask for Screen &amp; System Audio permission?</span>
+                <span class="faq-plus" aria-hidden="true">+</span>
+              </summary>
+              <div class="faq-answer">
+                macOS requires this single permission to capture audio and video from another app. Live Translator only
+                reads the specific app you choose and never records or uploads your screen.
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>
+                <span>Does it work with Zoom, YouTube, and protected streaming sites?</span>
+                <span class="faq-plus" aria-hidden="true">+</span>
+              </summary>
+              <div class="faq-answer">
+                Yes for Zoom, YouTube, and regular web video players — even in background tabs. Copy-protected streaming
+                sites (like Netflix) block video preview, so audio translation continues while the video preview pauses
+                cleanly.
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>
+                <span>Where are my settings and keys saved?</span>
+                <span class="faq-plus" aria-hidden="true">+</span>
+              </summary>
+              <div class="faq-answer">
+                Everything stays in a private local folder on your computer. When you first turn on Keep BGM, a small
+                local voice-removal model (59 MB) is downloaded once and kept on your machine.
+              </div>
+            </details>
+          </div>
+        </div>
+      </section>
+
+      <!-- Closing CTA -->
+      <section class="closing">
+        <div class="wrap">
+          <h2>Watch the world in your language — without losing the moment.</h2>
+          <div class="btn-row">
+            <a class="btn btn-primary" href={releaseUrl} target="_blank" rel="noreferrer">Download for macOS</a>
+            <a class="btn btn-secondary" href={url('/docs/getting-started/quick-start/')}>Build from source</a>
+          </div>
+          <p class="hero-meta" style="margin:14px 0 0;">
+            Prebuilt .dmg for Apple Silicon (M1–M4). Using Intel Mac or Windows? Build it yourself in three commands.
+          </p>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="wrap footer-inner">
+        <span class="footer-brand">
+          <img src={url('/icon.png')} alt="" width="20" height="20" />
+          <span>Live Translator 1.0.0</span>
+        </span>
+
+        <div class="footer-links">
+          <a href={url('/docs/')}>Docs</a>
+          <a href={url('/docs/getting-started/quick-start/')}>Quick Start</a>
+          <a href={url('/docs/reference/architecture/')}>Architecture</a>
+          <a href={url('/docs/reference/troubleshooting/')}>Troubleshooting</a>
+          <a href={repoUrl} target="_blank" rel="noreferrer">GitHub</a>
+        </div>
+
+        <span>MIT License · Copyright (c) 2026 Nghia Trinh</span>
+      </div>
+    </footer>
+
+    <script>
+      const copyBtn = document.getElementById('copy-quickstart-btn');
+      const cmd =
+        'git clone https://github.com/tqnghia1998/live-translate.git && cd live-translate && npm install && npm run dev';
+      copyBtn?.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(cmd);
+          copyBtn.textContent = 'Copied!';
+          setTimeout(() => {
+            copyBtn.textContent = 'Copy';
+          }, 1800);
+        } catch {
+          copyBtn.textContent = 'Select & copy';
+        }
+      });
+    </script>
+  </body>
+</html>

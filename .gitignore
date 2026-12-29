@@ -1,8 +1,12 @@
 node_modules/
 dist/
+release/
 native/bin/
 .env
 *.log
 .DS_Store
 .tmp/
 extensions/youtube-player/local.json
+website/node_modules/
+website/dist/
+website/.astro/

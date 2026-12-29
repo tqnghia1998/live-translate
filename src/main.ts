@@ -10,6 +10,7 @@ import {
   shell,
 } from 'electron';
 import dotenv from 'dotenv';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -2208,8 +2209,36 @@ function registerIpcHandlers(): void {
     }
   );
 
+  const resolveBrowserExtensionKeyPath = (): string => {
+    if (!app.isPackaged) {
+      return path.resolve(__dirname, '../extensions/youtube-player/local.json');
+    }
+    const bundledDir = path.resolve(__dirname, '../extensions/youtube-player');
+    const userExtDir = path.join(app.getPath('userData'), 'extensions', 'youtube-player');
+    fs.mkdirSync(userExtDir, { recursive: true });
+    if (fs.existsSync(bundledDir)) {
+      fs.cpSync(bundledDir, userExtDir, {
+        recursive: true,
+        force: true,
+        filter: (src) => path.basename(src) !== 'local.json',
+      });
+    }
+    const keyFile = path.join(userExtDir, 'local.json');
+    if (!fs.existsSync(keyFile)) {
+      fs.writeFileSync(keyFile, JSON.stringify({ key: randomBytes(32).toString('hex') }), {
+        mode: 0o600,
+      });
+    }
+    try {
+      fs.chmodSync(keyFile, 0o600);
+    } catch {
+      // Ignore chmod errors on filesystems that don't support POSIX modes
+    }
+    return keyFile;
+  };
+
   const readBrowserBridgeKey = (): Buffer => {
-    const { key } = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../extensions/youtube-player/local.json'), 'utf8'));
+    const { key } = JSON.parse(fs.readFileSync(resolveBrowserExtensionKeyPath(), 'utf8'));
     if (typeof key !== 'string' || !/^[0-9a-f]{64}$/.test(key)) {
       throw new Error('Rebuild the app to configure the local browser video connection.');
     }

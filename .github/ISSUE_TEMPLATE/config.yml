@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation & Guides
+    url: https://tqnghia1998.github.io/live-translate/docs/
+    about: Read setup guides, OS permission notes, browser extension steps, and architecture reference.
+  - name: Security Vulnerability Report
+    url: https://github.com/tqnghia1998/live-translate/security/advisories/new
+    about: Privately report security issues instead of opening a public issue.
