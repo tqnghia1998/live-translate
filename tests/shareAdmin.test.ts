@@ -1,5 +1,6 @@
 import { setImmediate } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
+import { crc32, inflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import {
   ADMIN_CSS,
@@ -233,7 +234,30 @@ describe('share hosted admin UI', () => {
     expect(ADMIN_HTML).not.toMatch(/gemini|cartesia|elevenlabs|translationMode|ttsProvider/i);
     expect(ADMIN_JS).not.toMatch(/gemini|cartesia|elevenlabs|translationMode|ttsProvider/i);
     expect(ADMIN_CSS.length).toBeGreaterThan(100);
-    expect(ADMIN_FAVICON_PNG.subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    expect(ADMIN_FAVICON_PNG.subarray(0, 8)).toEqual(
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    );
+    // Verify every PNG chunk CRC and IDAT decompression so corrupt icons fail CI
+    let offset = 8;
+    const idatChunks: Buffer[] = [];
+    let sawIend = false;
+    while (offset + 12 <= ADMIN_FAVICON_PNG.length) {
+      const length = ADMIN_FAVICON_PNG.readUInt32BE(offset);
+      const type = ADMIN_FAVICON_PNG.subarray(offset + 4, offset + 8).toString('ascii');
+      const data = ADMIN_FAVICON_PNG.subarray(offset + 8, offset + 8 + length);
+      const expectedCrc = ADMIN_FAVICON_PNG.readUInt32BE(offset + 8 + length);
+      const actualCrc = crc32(ADMIN_FAVICON_PNG.subarray(offset + 4, offset + 8 + length)) >>> 0;
+      expect(actualCrc).toBe(expectedCrc);
+      if (type === 'IDAT') idatChunks.push(data);
+      offset += 12 + length;
+      if (type === 'IEND') {
+        sawIend = true;
+        break;
+      }
+    }
+    expect(sawIend).toBe(true);
+    expect(offset).toBe(ADMIN_FAVICON_PNG.length);
+    expect(inflateSync(Buffer.concat(idatChunks)).length).toBe(128 * (1 + 128 * 4));
   });
 
   it('preserves a saved custom speed and submits preset speeds as numbers', async () => {
