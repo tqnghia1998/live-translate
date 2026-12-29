@@ -23,7 +23,6 @@ import {
   PictureInPicture2,
   Play,
   Plus,
-  RefreshCw,
   RotateCcw,
   SlidersHorizontal,
   Square,
@@ -84,14 +83,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   const stickySupported = controller.appSupportsSticky(snapshot.selectedApp);
   const busy = startStopPending !== null || pausePending !== null;
 
-  const badgeColor: 'teal' | 'amber' | 'red' | 'gray' =
-    syncStatus.severity === 'synced'
-      ? 'teal'
-      : syncStatus.severity === 'warn'
-        ? 'amber'
-        : syncStatus.severity === 'lag'
-          ? 'red'
-          : 'gray';
+  const badgeColor: 'red' | 'gray' = syncStatus.severity === 'lag' ? 'red' : 'gray';
 
   const handleLanguageChange = async (value: string) => {
     setLangBusy(true);
@@ -154,12 +146,10 @@ export const TopBar: React.FC<TopBarProps> = ({
                         aria-label="Audio sync status and timing"
                         style={{ height: 32, padding: '0 10px', cursor: 'pointer' }}
                       >
-                        {syncStatus.severity === 'synced' ? (
-                          <Check size={13} strokeWidth={2.1} aria-hidden="true" />
-                        ) : syncStatus.severity === 'warn' ? (
-                          <RefreshCw size={12} strokeWidth={1.9} aria-hidden="true" />
-                        ) : (
+                        {syncStatus.severity === 'lag' ? (
                           <AlertTriangle size={13} strokeWidth={1.9} aria-hidden="true" />
+                        ) : (
+                          <Check size={13} strokeWidth={2.1} aria-hidden="true" />
                         )}
                         <span>
                           {audioSyncOffsetMs !== 0

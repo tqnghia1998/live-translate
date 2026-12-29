@@ -10,7 +10,6 @@ import {
   Pause,
   Play,
   Plus,
-  RefreshCw,
   RotateCcw,
   SlidersHorizontal,
   Square,
@@ -707,13 +706,7 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
   const busy = startStopPending !== null || pausePending !== null;
   const appLabel = snapshot.selectedApp?.name || state?.selectedAppName || 'Browser';
   const syncChipClass =
-    syncStatus.severity === 'synced'
-      ? 'sticky-chip sticky-chip-synced'
-      : syncStatus.severity === 'warn'
-        ? 'sticky-chip sticky-chip-warn'
-        : syncStatus.severity === 'lag'
-          ? 'sticky-chip sticky-chip-lag'
-          : 'sticky-chip';
+    syncStatus.severity === 'lag' ? 'sticky-chip sticky-chip-lag' : 'sticky-chip';
 
   return createPortal(
     <>
@@ -753,12 +746,10 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
                     data-tooltip={syncStatus.syncTooltip || undefined}
                     title={syncStatus.syncTooltip}
                   >
-                    {syncStatus.severity === 'synced' ? (
-                      <Check size={12} strokeWidth={2.3} aria-hidden="true" />
-                    ) : syncStatus.severity === 'warn' ? (
-                      <RefreshCw size={11} strokeWidth={2} aria-hidden="true" />
-                    ) : (
+                    {syncStatus.severity === 'lag' ? (
                       <AlertTriangle size={12} strokeWidth={2} aria-hidden="true" />
+                    ) : (
+                      <Check size={12} strokeWidth={2.3} aria-hidden="true" />
                     )}
                     <span>{syncStatus.syncLabel}</span>
                   </span>

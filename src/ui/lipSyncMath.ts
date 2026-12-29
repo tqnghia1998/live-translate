@@ -3,6 +3,54 @@ export const AUDIO_SYNC_OFFSET_MAX_MS = 2000;
 export const AUDIO_SYNC_OFFSET_STEP_MS = 500;
 export const MAX_VIDEO_QUEUE_DELAY_MS = 6500;
 
+export type SyncPillSeverity = 'synced' | 'lag';
+
+/**
+ * Time-hysteresis (dwell) filter for the top-bar lip-sync status badge.
+ * Stays calmly in `synced` through brief startup slews or transient fast-speaker
+ * bursts and only surfaces `Off sync` (`lag`) when drift remains >= 450ms for 6s.
+ */
+export class SyncSeverityDwellTracker {
+  private severity: SyncPillSeverity = 'synced';
+  private lagSinceMs: number | null = null;
+
+  constructor(
+    private readonly options = {
+      lagEnterMs: 450,
+      lagRecoverMs: 320,
+      lagDwellMs: 6000,
+    }
+  ) {}
+
+  reset(): void {
+    this.severity = 'synced';
+    this.lagSinceMs = null;
+  }
+
+  update(absDeltaMs: number, nowMs = performance.now()): SyncPillSeverity {
+    const abs = Number.isFinite(absDeltaMs) ? Math.abs(absDeltaMs) : 0;
+    const o = this.options;
+
+    if (this.severity === 'lag') {
+      if (abs <= o.lagRecoverMs) {
+        this.reset();
+      }
+      return this.severity;
+    }
+
+    if (abs >= o.lagEnterMs) {
+      if (this.lagSinceMs === null) this.lagSinceMs = nowMs;
+      if (nowMs - this.lagSinceMs >= o.lagDwellMs) {
+        this.severity = 'lag';
+      }
+    } else {
+      this.lagSinceMs = null;
+    }
+
+    return this.severity;
+  }
+}
+
 export function formatAudioSyncOffset(ms: number): string {
   const rounded = Math.round(ms);
   if (rounded === 0) return '0.0s';
@@ -52,6 +100,7 @@ export class LiveLipSyncMath {
   private combinedAudioWindow: number[] = [];
   private latencyWindow: number[] = [];
   private smoothedAudioMsEma: number | null = null;
+  private expectedTtsProvider: 'soniox' | 'inworld' = 'soniox';
   private priorTranslationLatencyMs = 2450;
   private audioSyncOffsetMs = 0;
   private manualOffsetBurstUntilPerf = 0;
@@ -73,11 +122,18 @@ export class LiveLipSyncMath {
     this.headless = options?.headless === true;
   }
 
+  setExpectedTtsProvider(provider: 'soniox' | 'inworld'): void {
+    if (provider === this.expectedTtsProvider) return;
+    this.expectedTtsProvider = provider;
+    // Reset default startup prior when switching TTS engine (Inworld TTS-2 Flash is ~350-400ms faster than Soniox TTS)
+    this.priorTranslationLatencyMs = provider === 'inworld' ? 2050 : 2450;
+  }
+
   resetForNewRun(preserveLearnedPrior = true): void {
     // Carry over learned steady-state translation latency across runs
     if (preserveLearnedPrior && this.latencyWindow.length >= 4) {
       const learned = Math.round(this.medianOf(this.latencyWindow, this.priorTranslationLatencyMs));
-      if (learned >= 900 && learned <= 3600) {
+      if (learned >= 600 && learned <= 3600) {
         this.priorTranslationLatencyMs = learned;
       }
     }
@@ -127,7 +183,7 @@ export class LiveLipSyncMath {
   }
 
   recordTranslationLatency(latencyMs: number): void {
-    if (!Number.isFinite(latencyMs) || latencyMs < 600 || latencyMs > 4500) return;
+    if (!Number.isFinite(latencyMs) || latencyMs < 400 || latencyMs > 4500) return;
     this.latencyWindow.push(latencyMs);
     if (this.latencyWindow.length > 11) this.latencyWindow.shift();
 
@@ -173,7 +229,7 @@ export class LiveLipSyncMath {
       if (
         typeof synthLatencyMs === 'number' &&
         Number.isFinite(synthLatencyMs) &&
-        synthLatencyMs >= 600 &&
+        synthLatencyMs >= 400 &&
         synthLatencyMs <= 4500
       ) {
         const pairedTotal =

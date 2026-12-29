@@ -4,6 +4,7 @@ import {
   AUDIO_SYNC_OFFSET_MIN_MS,
   formatAudioSyncOffset,
   LiveLipSyncMath,
+  SyncSeverityDwellTracker,
 } from '../src/ui/lipSyncMath';
 
 describe('LiveLipSyncMath (Shared Production & E2E Lip-Sync Controller)', () => {
@@ -149,5 +150,59 @@ describe('LiveLipSyncMath (Shared Production & E2E Lip-Sync Controller)', () => 
     math.setAudioSyncOffsetMs(-800);
     math.resetForNewRun(true);
     expect(math.getAudioSyncOffsetMs()).toBe(-800);
+  });
+
+  it('accepts fast Inworld TTS latency samples (>=400ms) and adapts startup prior when provider changes', () => {
+    const math = new LiveLipSyncMath();
+    expect(math.getBreakdown().translationMs).toBe(2450);
+
+    math.setExpectedTtsProvider('inworld');
+    expect(math.getBreakdown().translationMs).toBe(2050);
+
+    // Feed fast Inworld Flash samples (~480ms); previously dropped by >=600ms floor
+    for (let i = 0; i < 6; i++) {
+      math.recordTranslationLatency(480);
+      math.recordAudioPlayoutQueue(60, 15, 60, 480);
+    }
+    expect(math.getBreakdown().translationMs).toBe(480);
+    expect(math.getBreakdown().samples).toBe(6);
+
+    // Switching back to Soniox resets the prior to 2450ms when no samples are active
+    math.resetForNewRun(false);
+    math.setExpectedTtsProvider('soniox');
+    expect(math.getBreakdown().translationMs).toBe(2450);
+  });
+});
+
+describe('SyncSeverityDwellTracker', () => {
+  it('stays synced for moderate drift (<450ms) and brief spikes shorter than 6s', () => {
+    const tracker = new SyncSeverityDwellTracker();
+    expect(tracker.update(40, 0)).toBe('synced');
+    // Moderate drift below 450ms never triggers Off sync even when sustained
+    expect(tracker.update(320, 1000)).toBe('synced');
+    expect(tracker.update(420, 20000)).toBe('synced');
+    // Brief >=450ms spike shorter than 6s stays synced and resets dwell when it dips below 450ms
+    expect(tracker.update(550, 21000)).toBe('synced');
+    expect(tracker.update(550, 26999)).toBe('synced');
+    expect(tracker.update(380, 27000)).toBe('synced');
+    expect(tracker.update(550, 28000)).toBe('synced');
+    expect(tracker.update(550, 33999)).toBe('synced');
+    // Full 6s continuous >=450ms escalates to lag ("Off sync")
+    expect(tracker.update(550, 34000)).toBe('lag');
+  });
+
+  it('uses hysteresis to clear Off sync once drift recovers to <=320ms and resets cleanly', () => {
+    const tracker = new SyncSeverityDwellTracker();
+    expect(tracker.update(500, 1000)).toBe('synced');
+    expect(tracker.update(500, 7000)).toBe('lag');
+    // Still between 320ms and 450ms -> stays lag to avoid flicker
+    expect(tracker.update(400, 7500)).toBe('lag');
+    // Drops to <=320ms -> clears immediately back to synced
+    expect(tracker.update(320, 7600)).toBe('synced');
+    // Reset also clears lag immediately
+    expect(tracker.update(600, 8000)).toBe('synced');
+    expect(tracker.update(600, 14000)).toBe('lag');
+    tracker.reset();
+    expect(tracker.update(400, 14100)).toBe('synced');
   });
 });

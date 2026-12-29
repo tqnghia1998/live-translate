@@ -29,6 +29,7 @@ import {
   formatAudioSyncOffset,
   LiveLipSyncMath,
   MAX_VIDEO_QUEUE_DELAY_MS,
+  SyncSeverityDwellTracker,
   type LipSyncBreakdown,
 } from './lipSyncMath';
 import { WebAudioPlaybackEngine } from './audioEngine';
@@ -56,7 +57,7 @@ export const SUPPORTED_BROWSERS: readonly SupportedBrowserBundleId[] = [
 
 export interface SyncStatus {
   visible: boolean;
-  severity: 'neutral' | 'synced' | 'warn' | 'lag';
+  severity: 'neutral' | 'synced' | 'lag';
   syncLabel: string;
   delayLabel: string;
   fpsLabel: string;
@@ -424,7 +425,7 @@ export class MediaController {
   private lastStatusUiUpdateMs = 0;
   private lastStickyStatusUiUpdateMs = 0;
   private lastSentStickyDelayMs = -1;
-  private lastPillSeverity: 'synced' | 'warn' | 'lag' = 'synced';
+  private readonly syncSeverityTracker = new SyncSeverityDwellTracker();
   private currentFps = 0;
   private hasRenderedFirstFrame = false;
   private readonly encodeStartTimes = new Map<number, number>();
@@ -953,6 +954,7 @@ export class MediaController {
       this.audioEngine.flushAll();
       this.clearBacklogSpeedBoost();
       this.lipSyncMath.resetForNewRun();
+      this.syncSeverityTracker.reset();
       this.emitChange();
 
       const tapPromise = this.api.switchApp({ pid: app.pid, appName: app.name });
@@ -1180,6 +1182,7 @@ export class MediaController {
 
   setAudioSyncOffsetMs(ms: number): void {
     this.lipSyncMath.setAudioSyncOffsetMs(ms);
+    this.syncSeverityTracker.reset();
     const b = this.lipSyncMath.getBreakdown(this.delayQueue.getDelayMs());
     if (this.cinemaOpen) {
       if (!this.hasRenderedFirstFrame) {
@@ -1331,21 +1334,33 @@ export class MediaController {
 
   async saveCredentials(params: {
     apiKey?: string;
+    ttsProvider?: 'soniox' | 'inworld';
+    inworldApiKey?: string;
+    inworldModel?: 'inworld-tts-2-flash' | 'inworld-tts-2';
     ttsSpeed: number;
     translationTerms?: TranslationTerm[];
     forServer?: boolean;
   }): Promise<boolean> {
     const key = params.apiKey?.trim() || '';
+    const inworldKey = params.inworldApiKey?.trim() || '';
     const isServerMode = params.forServer ?? Boolean(this.state?.useServer);
+    const nextTtsProvider = params.ttsProvider ?? this.state?.ttsProvider ?? 'soniox';
 
     if (!isServerMode && !key && !this.state?.hasApiKey) {
       this.showToast('warn', 'Enter your Soniox API key first.');
+      return false;
+    }
+    if (!isServerMode && nextTtsProvider === 'inworld' && !inworldKey && !this.state?.hasInworldApiKey) {
+      this.showToast('warn', 'Enter your Inworld API key first.');
       return false;
     }
 
     try {
       const res = await this.api.setCredentials({
         apiKey: key || undefined,
+        ...(params.ttsProvider !== undefined ? { ttsProvider: params.ttsProvider } : {}),
+        ...(inworldKey ? { inworldApiKey: inworldKey } : {}),
+        ...(params.inworldModel !== undefined ? { inworldModel: params.inworldModel } : {}),
         ttsSpeed: params.ttsSpeed,
         ...(params.translationTerms !== undefined
           ? { translationTerms: params.translationTerms }
@@ -1674,6 +1689,10 @@ export class MediaController {
     }
     this.audioEngine.setBackgroundGain(bgGain);
 
+    this.lipSyncMath?.setExpectedTtsProvider?.(
+      snapshot.ttsProvider === 'inworld' ? 'inworld' : 'soniox'
+    );
+
     const wasRunning = this.lastRunningState;
     const wasPaused = this.lastPausedState;
     this.lastRunningState = snapshot.running;
@@ -1692,6 +1711,7 @@ export class MediaController {
       this.stageMessage = 'Translation paused.';
     } else if (!snapshot.paused && wasPaused) {
       this.lipSyncMath.resetForNewRun(true);
+      this.syncSeverityTracker?.reset();
       if (this.cinemaOpen) {
         this.primeCinemaAudioDelay();
       }
@@ -1703,6 +1723,7 @@ export class MediaController {
       }
     } else if (!wasRunning && !snapshot.paused && this.cinemaOpen && this.selectedApp) {
       this.lipSyncMath.resetForNewRun(true);
+      this.syncSeverityTracker?.reset();
       this.primeCinemaAudioDelay();
       this.audioEngine.warmUp();
       void this.syncVideoToApp(this.selectedApp, false, true);
@@ -2312,7 +2333,7 @@ export class MediaController {
 
   private updateSyncStatusTooltip(): void {
     if (!this.state?.running) {
-      this.lastPillSeverity = 'synced';
+      this.syncSeverityTracker.reset();
       if (this.syncStatus.visible) {
         this.syncStatus = EMPTY_SYNC_STATUS;
         this.emitChange();
@@ -2328,20 +2349,9 @@ export class MediaController {
 
     if (this.cinemaOpen && this.hasRenderedFirstFrame) {
       const absDelta = Math.abs(b.avDeltaMs);
-      let severity: 'synced' | 'warn' | 'lag' = this.lastPillSeverity;
-      if (absDelta <= 125) {
-        severity = 'synced';
-      } else if (absDelta >= 360) {
-        severity = 'lag';
-      } else if (this.lastPillSeverity === 'synced' && absDelta > 165) {
-        severity = 'warn';
-      } else if (this.lastPillSeverity === 'lag' && absDelta <= 290) {
-        severity = 'warn';
-      }
-      this.lastPillSeverity = severity;
+      const severity = this.syncSeverityTracker.update(absDelta, performance.now());
 
-      const syncLabel =
-        severity === 'synced' ? 'Synced' : severity === 'warn' ? 'Syncing' : 'Off sync';
+      const syncLabel = severity === 'lag' ? 'Off sync' : 'Synced';
       const delayLabel = `${delayShortSec}s`;
       const fpsLabel = this.currentFps > 0 ? `${this.currentFps} fps` : '';
       const offsetDesc =
@@ -2739,6 +2749,7 @@ export class MediaController {
     if (runId !== this.captureRunId || !this.cinemaOpen || !this.state?.running || this.state?.paused) return;
     if (!preserveLipSync) {
       this.lipSyncMath.resetForNewRun();
+      this.syncSeverityTracker.reset();
     }
     if (gateAudio) {
       this.audioEngine.setVideoBufferingGate(true);
@@ -3152,6 +3163,7 @@ export class MediaController {
     if (!sourceId) return;
     if (!preserveLipSync) {
       this.lipSyncMath.resetForNewRun();
+      this.syncSeverityTracker.reset();
     }
     if (gateAudio) {
       this.audioEngine.setVideoBufferingGate(true);
