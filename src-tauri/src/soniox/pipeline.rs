@@ -1,0 +1,810 @@
+use crate::audio::speaker_pitch::{SpeakerGender, SpeakerVoiceAssigner};
+use crate::config::{
+    clamp_tts_speed, SupportedLanguage, RECONNECT_BASE_MS, RECONNECT_MAX_MS,
+};
+use crate::soniox::stt_client::{
+    append_rolling_context, connect_soniox_stt, SonioxSttHandle, SttConnectOptions, SttEvent,
+};
+use crate::soniox::tts_client::{
+    connect_soniox_tts, SonioxTtsHandle, TtsConnectOptions, TtsEvent, VoiceResolver,
+};
+use crate::soniox::types::{
+    HandshakeTelemetry, PipelineEvent, PoolStatusEvent, SonioxEndpointConfig,
+};
+use parking_lot::Mutex;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+struct ClockAnchor {
+    stream_ms: f64,
+    wall_ms: f64,
+}
+
+struct PipelineInner {
+    config: SonioxEndpointConfig,
+    target_language: SupportedLanguage,
+    tts_enabled: bool,
+    cinema_raw_passthrough: bool,
+    started: bool,
+    lifecycle_epoch: u64,
+    stt_seq: u64,
+    tts_seq: u64,
+    stt: Option<SonioxSttHandle>,
+    tts: Option<SonioxTtsHandle>,
+    last_telemetry: Option<HandshakeTelemetry>,
+    speaker_assigner: Arc<Mutex<SpeakerVoiceAssigner>>,
+    pending_speech_onset_ms: Option<f64>,
+    latest_final_source_wall_ms: Option<f64>,
+    awaiting_new_utterance: bool,
+    last_audio_out_at_ms: f64,
+    sent_audio_stream_ms: f64,
+    last_audio_frame_wall_ms: f64,
+    audio_clock_samples: VecDeque<ClockAnchor>,
+    runtime_speed_override: Option<f64>,
+    rolling_original_context: String,
+    stt_reconnect_attempts: u32,
+    tts_reconnect_attempts: u32,
+    event_tx: mpsc::UnboundedSender<PipelineEvent>,
+}
+
+impl PipelineInner {
+    fn effective_speed(&self) -> f64 {
+        self.runtime_speed_override
+            .unwrap_or(self.config.tts_speed)
+    }
+
+    fn reset_stt_clock_state(&mut self) {
+        self.pending_speech_onset_ms = None;
+        self.latest_final_source_wall_ms = None;
+        self.awaiting_new_utterance = true;
+        self.sent_audio_stream_ms = 0.0;
+        self.last_audio_frame_wall_ms = 0.0;
+        self.audio_clock_samples.clear();
+        self.speaker_assigner.lock().reset();
+    }
+
+    fn lookup_wall_ms(&self, target_stream_ms: f64) -> Option<f64> {
+        if self.audio_clock_samples.is_empty() {
+            return None;
+        }
+        let mut best = &self.audio_clock_samples[0];
+        for s in self.audio_clock_samples.iter().rev() {
+            if s.stream_ms <= target_stream_ms {
+                best = s;
+                break;
+            }
+        }
+        Some(best.wall_ms + (target_stream_ms - best.stream_ms))
+    }
+
+    fn emit_status(&self, state: &str, message: Option<String>) {
+        let _ = self.event_tx.send(PipelineEvent::Status(PoolStatusEvent {
+            target_language: self.target_language,
+            state: state.to_string(),
+            stt_connected: self.stt.as_ref().is_some_and(|s| s.is_ready()),
+            tts_connected: self.tts.as_ref().is_some_and(|t| t.is_ready()),
+            region_label: Some(
+                self.last_telemetry
+                    .as_ref()
+                    .map(|t| t.region_label.clone())
+                    .unwrap_or_else(|| "soniox:stt-v6+tts-v2".to_string()),
+            ),
+            handshake_ms: self.last_telemetry.as_ref().map(|t| t.handshake_ms),
+            message,
+        }));
+    }
+}
+
+#[derive(Clone)]
+pub struct SonioxTranslationPipeline {
+    inner: Arc<Mutex<PipelineInner>>,
+}
+
+impl SonioxTranslationPipeline {
+    pub fn new(
+        config: SonioxEndpointConfig,
+        target_language: SupportedLanguage,
+        tts_enabled: bool,
+        event_tx: mpsc::UnboundedSender<PipelineEvent>,
+    ) -> Self {
+        let multi = config.multi_speaker_voices;
+        Self {
+            inner: Arc::new(Mutex::new(PipelineInner {
+                config,
+                target_language,
+                tts_enabled,
+                cinema_raw_passthrough: false,
+                started: false,
+                lifecycle_epoch: 0,
+                stt_seq: 0,
+                tts_seq: 0,
+                stt: None,
+                tts: None,
+                last_telemetry: None,
+                speaker_assigner: Arc::new(Mutex::new(SpeakerVoiceAssigner::new(multi))),
+                pending_speech_onset_ms: None,
+                latest_final_source_wall_ms: None,
+                awaiting_new_utterance: true,
+                last_audio_out_at_ms: 0.0,
+                sent_audio_stream_ms: 0.0,
+                last_audio_frame_wall_ms: 0.0,
+                audio_clock_samples: VecDeque::with_capacity(300),
+                runtime_speed_override: None,
+                rolling_original_context: String::new(),
+                stt_reconnect_attempts: 0,
+                tts_reconnect_attempts: 0,
+                event_tx,
+            })),
+        }
+    }
+
+    pub fn is_warmed(&self) -> bool {
+        let g = self.inner.lock();
+        g.started
+            && g.stt.as_ref().is_some_and(|s| s.is_ready())
+            && g.tts.as_ref().is_some_and(|t| t.is_ready())
+    }
+
+    pub fn target_language(&self) -> SupportedLanguage {
+        self.inner.lock().target_language
+    }
+
+    pub fn last_telemetry(&self) -> Option<HandshakeTelemetry> {
+        self.inner.lock().last_telemetry.clone()
+    }
+
+    pub fn reset_speaker_voices(&self) {
+        let mut g = self.inner.lock();
+        g.speaker_assigner.lock().reset_speakers_only();
+        if let Some(stt) = &g.stt {
+            stt.reset_speaker_state();
+        }
+        if let Some(tts) = &g.tts {
+            tts.clear_pending_buffer();
+        }
+        g.latest_final_source_wall_ms = None;
+        g.pending_speech_onset_ms = None;
+        g.awaiting_new_utterance = true;
+        g.rolling_original_context.clear();
+    }
+
+    pub fn set_tts_enabled(&self, enabled: bool) {
+        let mut g = self.inner.lock();
+        g.tts_enabled = enabled;
+        if !enabled {
+            g.latest_final_source_wall_ms = None;
+            g.pending_speech_onset_ms = None;
+            if let Some(tts) = &g.tts {
+                tts.stop_speaking();
+            }
+        }
+    }
+
+    pub fn set_cinema_raw_passthrough(&self, enabled: bool) {
+        self.inner.lock().cinema_raw_passthrough = enabled;
+    }
+
+    pub fn set_runtime_speed_override(&self, speed: Option<f64>) {
+        let mut g = self.inner.lock();
+        g.runtime_speed_override = speed.filter(|v| v.is_finite()).map(clamp_tts_speed);
+        let eff = g.effective_speed();
+        if let Some(tts) = &g.tts {
+            tts.set_speed(eff);
+        }
+    }
+
+    pub fn mark_speech_onset(&self) {
+        let now = chrono::Utc::now().timestamp_millis() as f64;
+        let mut g = self.inner.lock();
+        let tts_quiet = now - g.last_audio_out_at_ms;
+        if g.last_audio_out_at_ms > 0.0 && tts_quiet < 600.0 {
+            return;
+        }
+        if !g.awaiting_new_utterance && tts_quiet >= 600.0 {
+            g.awaiting_new_utterance = true;
+        }
+        if g.awaiting_new_utterance && g.pending_speech_onset_ms.is_none() {
+            g.pending_speech_onset_ms = Some(now);
+        }
+    }
+
+    pub fn send_audio_frame(&self, pcm16k: Vec<u8>) {
+        let mut g = self.inner.lock();
+        let bytes = pcm16k.len();
+        if bytes == 0 {
+            return;
+        }
+        let sent = if let Some(stt) = &g.stt {
+            if stt.is_ready() {
+                g.speaker_assigner.lock().push_audio_frame(&pcm16k);
+                stt.send_audio_frame(pcm16k)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if sent {
+            // Record exact audio-stream <-> wall-clock anchor synchronously at capture/send time
+            // (identical to TS pipeline.ts) so async TLS/network jitter never biases lookup_wall_ms!
+            let now = chrono::Utc::now().timestamp_millis() as f64;
+            let frame_ms = bytes as f64 / 32.0;
+            let start_stream_ms = g.sent_audio_stream_ms;
+            g.sent_audio_stream_ms += frame_ms;
+            let wall_jump = if g.last_audio_frame_wall_ms > 0.0 {
+                (now - g.last_audio_frame_wall_ms - frame_ms).abs()
+            } else {
+                0.0
+            };
+            g.last_audio_frame_wall_ms = now;
+            let need_anchor = g
+                .audio_clock_samples
+                .back()
+                .map_or(true, |a| start_stream_ms - a.stream_ms >= 100.0 || wall_jump > 60.0);
+            if need_anchor {
+                g.audio_clock_samples.push_back(ClockAnchor {
+                    stream_ms: start_stream_ms,
+                    wall_ms: now - frame_ms,
+                });
+                if g.audio_clock_samples.len() > 300 {
+                    g.audio_clock_samples.pop_front();
+                }
+            }
+            let _ = g.event_tx.send(PipelineEvent::InputAudio { bytes });
+        }
+    }
+
+    pub async fn prewarm(&self) -> Result<HandshakeTelemetry, String> {
+        if self.is_warmed() {
+            if let Some(t) = self.last_telemetry() {
+                return Ok(t);
+            }
+        }
+        self.start_internal("prewarming", "Pre-warming Soniox STT + TTS...").await
+    }
+
+    pub async fn start(&self) -> Result<HandshakeTelemetry, String> {
+        if self.is_warmed() {
+            let g = self.inner.lock();
+            g.emit_status("connected", None);
+            if let Some(t) = g.last_telemetry.clone() {
+                return Ok(t);
+            }
+        }
+        self.start_internal("connecting", "Connecting to Soniox STT + TTS...").await
+    }
+
+    async fn start_internal(
+        &self,
+        initial_state: &str,
+        msg: &str,
+    ) -> Result<HandshakeTelemetry, String> {
+        let epoch = {
+            let mut g = self.inner.lock();
+            g.lifecycle_epoch += 1;
+            g.started = true;
+            g.emit_status(initial_state, Some(msg.to_string()));
+            g.lifecycle_epoch
+        };
+
+        let start = std::time::Instant::now();
+        let (stt_res, tts_res) = tokio::join!(self.open_stt(epoch), self.open_tts(epoch));
+
+        let (stt_ms, nodelay) = match stt_res {
+            Ok(v) => v,
+            Err(e) => {
+                self.stop();
+                return Err(e);
+            }
+        };
+        let tts_ms = match tts_res {
+            Ok(v) => v,
+            Err(e) => {
+                self.stop();
+                return Err(e);
+            }
+        };
+
+        let total_ready_ms = start.elapsed().as_millis().max(1) as u64;
+        let telemetry = HandshakeTelemetry {
+            provider: "soniox".to_string(),
+            region_label: "soniox:stt-v6+tts-v2".to_string(),
+            stt_handshake_ms: stt_ms,
+            tts_handshake_ms: tts_ms,
+            handshake_ms: stt_ms.max(tts_ms),
+            total_ready_ms,
+            tcp_no_delay_applied: nodelay,
+            per_message_deflate: false,
+        };
+
+        let mut g = self.inner.lock();
+        if g.started && g.lifecycle_epoch == epoch {
+            g.last_telemetry = Some(telemetry.clone());
+            let _ = g.event_tx.send(PipelineEvent::Telemetry(telemetry.clone()));
+            g.emit_status("connected", None);
+        }
+        Ok(telemetry)
+    }
+
+    pub async fn set_target_language(&self, next: SupportedLanguage) -> Result<(), String> {
+        let (started, prev) = {
+            let mut g = self.inner.lock();
+            if g.target_language == next {
+                return Ok(());
+            }
+            let prev = g.target_language;
+            g.target_language = next;
+            if !g.started {
+                g.emit_status("disconnected", None);
+                return Ok(());
+            }
+            (g.started, prev)
+        };
+        if !started {
+            return Ok(());
+        }
+        if let Err(e) = self.hot_swap_stt().await {
+            self.inner.lock().target_language = prev;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub async fn update_config(
+        &self,
+        new_cfg: SonioxEndpointConfig,
+        speed_explicit: bool,
+    ) -> Result<(), String> {
+        let (started, key_changed, stt_changed) = {
+            let mut g = self.inner.lock();
+            let prev_key = g.config.api_key.trim().to_string();
+            let prev_multi = g.config.multi_speaker_voices;
+            let prev_terms = g.config.translation_terms.clone();
+
+            g.config = new_cfg;
+            let next_key = g.config.api_key.trim().to_string();
+            let key_changed = !next_key.is_empty() && next_key != prev_key;
+            let multi_changed = g.config.multi_speaker_voices != prev_multi;
+            let terms_changed = g.config.translation_terms != prev_terms;
+
+            if multi_changed {
+                let mut sa = g.speaker_assigner.lock();
+                sa.set_enabled(g.config.multi_speaker_voices);
+                if !g.config.multi_speaker_voices {
+                    sa.reset();
+                }
+            }
+            if speed_explicit {
+                g.runtime_speed_override = None;
+                let s = g.effective_speed();
+                if let Some(tts) = &g.tts {
+                    tts.set_speed(s);
+                }
+            }
+            (g.started, key_changed, multi_changed || terms_changed)
+        };
+
+        if !started {
+            return Ok(());
+        }
+        if key_changed {
+            let epoch = self.inner.lock().lifecycle_epoch;
+            let _ = tokio::try_join!(self.open_stt(epoch), self.open_tts(epoch))?;
+            self.inner.lock().emit_status("connected", None);
+        } else if stt_changed {
+            self.hot_swap_stt().await?;
+        }
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        let mut g = self.inner.lock();
+        g.lifecycle_epoch += 1;
+        g.stt_seq += 1;
+        g.tts_seq += 1;
+        g.started = false;
+        g.pending_speech_onset_ms = None;
+        g.latest_final_source_wall_ms = None;
+        g.awaiting_new_utterance = true;
+        g.last_audio_out_at_ms = 0.0;
+        g.sent_audio_stream_ms = 0.0;
+        g.last_audio_frame_wall_ms = 0.0;
+        g.audio_clock_samples.clear();
+        g.runtime_speed_override = None;
+        g.rolling_original_context.clear();
+        g.speaker_assigner.lock().reset();
+        g.stt_reconnect_attempts = 0;
+        g.tts_reconnect_attempts = 0;
+
+        if let Some(stt) = g.stt.take() {
+            stt.close();
+        }
+        if let Some(tts) = g.tts.take() {
+            tts.stop_speaking();
+            tts.close();
+        }
+        g.emit_status("disconnected", None);
+    }
+
+    async fn hot_swap_stt(&self) -> Result<(), String> {
+        let epoch = self.inner.lock().lifecycle_epoch;
+        self.open_stt(epoch).await?;
+        let g = self.inner.lock();
+        if let Some(tts) = &g.tts {
+            tts.clear_pending_buffer();
+        }
+        let state = if g.tts.as_ref().is_some_and(|t| t.is_ready()) {
+            "connected"
+        } else {
+            "reconnecting"
+        };
+        g.emit_status(state, None);
+        Ok(())
+    }
+
+    async fn open_stt(&self, epoch: u64) -> Result<(u64, bool), String> {
+        let (seq, opts) = {
+            let mut g = self.inner.lock();
+            g.stt_seq += 1;
+            let seq = g.stt_seq;
+            let opts = SttConnectOptions {
+                api_key: g.config.api_key.clone(),
+                target_language: g.target_language,
+                enable_speaker_diarization: g.config.multi_speaker_voices,
+                context_text: if g.rolling_original_context.is_empty() {
+                    None
+                } else {
+                    Some(g.rolling_original_context.clone())
+                },
+                translation_terms: g.config.translation_terms.clone(),
+                model: g.config.stt_model.clone(),
+                ws_url: g.config.stt_ws_url.clone(),
+            };
+            (seq, opts)
+        };
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<SttEvent>();
+        let (handle, handshake_ms, nodelay) = connect_soniox_stt(opts, tx).await?;
+
+        {
+            let mut g = self.inner.lock();
+            if !g.started || g.lifecycle_epoch != epoch || g.stt_seq != seq {
+                handle.close();
+                return Ok((handshake_ms, nodelay));
+            }
+            let prev = g.stt.replace(handle);
+            g.reset_stt_clock_state();
+            g.stt_reconnect_attempts = 0;
+            if let Some(old) = prev {
+                old.close();
+            }
+        }
+
+        let this = self.clone();
+        tokio::spawn(async move {
+            while let Some(evt) = rx.recv().await {
+                let mut should_reconnect = false;
+                {
+                    let mut g = this.inner.lock();
+                    if g.lifecycle_epoch != epoch || g.stt_seq != seq {
+                        break;
+                    }
+                    match evt {
+                        SttEvent::InputAudio { .. } => {
+                            // Clock anchor and usage accounting are recorded synchronously inside send_audio_frame
+                        }
+                        SttEvent::SpeakerSegment(seg) => {
+                            g.speaker_assigner.lock().observe_speaker_segment(
+                                &seg.speaker,
+                                seg.start_ms,
+                                seg.end_ms,
+                            );
+                        }
+                        SttEvent::SameLangWindow(win) => {
+                            let now = chrono::Utc::now().timestamp_millis() as f64;
+                            let start_wall = win
+                                .start_ms
+                                .and_then(|ms| g.lookup_wall_ms(ms))
+                                .unwrap_or(now - 1100.0);
+                            let end_wall = win
+                                .end_ms
+                                .and_then(|ms| g.lookup_wall_ms(ms))
+                                .unwrap_or(now)
+                                .max(start_wall + 200.0);
+                            let _ = g.event_tx.send(PipelineEvent::SameLangWindow {
+                                start_wall_ms: start_wall - 180.0,
+                                end_wall_ms: end_wall + if win.is_final { 380.0 } else { 550.0 },
+                            });
+                        }
+                        SttEvent::InputTranscript(mut evt) => {
+                            let now = chrono::Utc::now().timestamp_millis() as f64;
+                            if !evt.final_text.is_empty() {
+                                g.rolling_original_context = append_rolling_context(
+                                    &g.rolling_original_context,
+                                    &evt.final_text,
+                                );
+                            }
+                            let exact_wall = evt
+                                .first_token_start_ms
+                                .and_then(|ms| g.lookup_wall_ms(ms));
+                            if !evt.final_text.is_empty() {
+                                if let Some(ew) = exact_wall {
+                                    if g.latest_final_source_wall_ms
+                                        .map_or(true, |prev| now - prev > 4500.0)
+                                    {
+                                        g.latest_final_source_wall_ms = Some(ew);
+                                    }
+                                    if g.awaiting_new_utterance {
+                                        g.pending_speech_onset_ms = Some(ew);
+                                    }
+                                }
+                            }
+                            evt.source_captured_at_ms = exact_wall;
+                            let _ = g.event_tx.send(PipelineEvent::InputTranscript(evt));
+                        }
+                        SttEvent::OutputTranscript(mut evt) => {
+                            if evt.is_same_target_lang == Some(true) {
+                                evt.source_captured_at_ms = evt
+                                    .first_token_start_ms
+                                    .and_then(|ms| g.lookup_wall_ms(ms));
+                            }
+                            let _ = g.event_tx.send(PipelineEvent::OutputTranscript(evt));
+                        }
+                        SttEvent::TranslatedFinalChunk(evt) => {
+                            if !g.tts_enabled {
+                                continue;
+                            }
+                            if evt.is_same_target_lang && g.cinema_raw_passthrough {
+                                continue;
+                            }
+                            let now = chrono::Utc::now().timestamp_millis() as f64;
+                            let mut onset: Option<f64> = None;
+                            if let Some(latest) = g.latest_final_source_wall_ms {
+                                let age = now - latest;
+                                if (80.0..=4500.0).contains(&age) {
+                                    onset = Some(latest);
+                                } else if age > 4500.0 {
+                                    g.latest_final_source_wall_ms = None;
+                                }
+                            }
+                            if onset.is_none() {
+                                if let Some(s_ms) = evt.source_start_ms {
+                                    if let Some(mapped) = g.lookup_wall_ms(s_ms) {
+                                        let age = now - mapped;
+                                        if (80.0..=4500.0).contains(&age) {
+                                            onset = Some(mapped);
+                                        }
+                                    }
+                                }
+                            }
+                            if onset.is_none() {
+                                if let Some(p) = g.pending_speech_onset_ms {
+                                    let age = now - p;
+                                    if (80.0..=4500.0).contains(&age) {
+                                        onset = Some(p);
+                                    }
+                                }
+                            }
+                            if onset.is_some() {
+                                g.pending_speech_onset_ms = None;
+                                g.latest_final_source_wall_ms = None;
+                                g.awaiting_new_utterance = false;
+                            }
+                            if let Some(tts) = &g.tts {
+                                if tts.is_ready() {
+                                    tts.send_text_chunk(
+                                        evt.text,
+                                        evt.target_language,
+                                        onset,
+                                        evt.speaker,
+                                    );
+                                }
+                            }
+                        }
+                        SttEvent::Endpoint => {
+                            g.awaiting_new_utterance = true;
+                            g.pending_speech_onset_ms = None;
+                            g.latest_final_source_wall_ms = None;
+                            if let Some(tts) = &g.tts {
+                                tts.flush_pending_buffer();
+                            }
+                        }
+                        SttEvent::IdleTimeout(_) => {
+                            g.stt_reconnect_attempts = 0;
+                        }
+                        SttEvent::Error(e) => {
+                            let _ = g.event_tx.send(PipelineEvent::Error(e));
+                        }
+                        SttEvent::Closed { manual } => {
+                            g.stt = None;
+                            if g.started && !manual {
+                                should_reconnect = true;
+                            }
+                        }
+                    }
+                }
+                if should_reconnect {
+                    this.spawn_stt_reconnect(epoch);
+                    break;
+                }
+            }
+        });
+
+        Ok((handshake_ms, nodelay))
+    }
+
+    async fn open_tts(&self, epoch: u64) -> Result<u64, String> {
+        let (seq, opts) = {
+            let mut g = self.inner.lock();
+            g.tts_seq += 1;
+            let seq = g.tts_seq;
+            let assigner = g.speaker_assigner.clone();
+            let resolver: VoiceResolver = Arc::new(move |speaker_id, lang| {
+                let slot = assigner.lock().resolve_slot(Some(speaker_id))?;
+                let pool = match slot.gender {
+                    SpeakerGender::Female => lang.female_voices(),
+                    SpeakerGender::Male => lang.male_voices(),
+                };
+                Some(pool[slot.index % pool.len()].to_string())
+            });
+            let opts = TtsConnectOptions {
+                api_key: g.config.api_key.clone(),
+                initial_language: g.target_language,
+                speed: g.effective_speed(),
+                model: g.config.tts_model.clone(),
+                ws_url: g.config.tts_ws_url.clone(),
+                voice_resolver: Some(resolver),
+            };
+            (seq, opts)
+        };
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<TtsEvent>();
+        let (handle, handshake_ms, _) = connect_soniox_tts(opts, tx).await?;
+
+        {
+            let mut g = self.inner.lock();
+            if !g.started || g.lifecycle_epoch != epoch || g.tts_seq != seq {
+                handle.close();
+                return Ok(handshake_ms);
+            }
+            let prev = g.tts.replace(handle);
+            g.tts_reconnect_attempts = 0;
+            if let Some(old) = prev {
+                old.stop_speaking();
+                old.close();
+            }
+        }
+
+        let this = self.clone();
+        tokio::spawn(async move {
+            while let Some(evt) = rx.recv().await {
+                let mut should_reconnect = false;
+                {
+                    let mut g = this.inner.lock();
+                    if g.lifecycle_epoch != epoch || g.tts_seq != seq {
+                        break;
+                    }
+                    match evt {
+                        TtsEvent::Audio(mut audio) => {
+                            let now = chrono::Utc::now().timestamp_millis() as f64;
+                            if !audio.is_first_chunk {
+                                audio.latency_ms = None;
+                            } else {
+                                g.last_audio_out_at_ms = now;
+                            }
+                            let _ = g.event_tx.send(PipelineEvent::Audio(audio));
+                        }
+                        TtsEvent::IdleTimeout(_) => {
+                            g.tts_reconnect_attempts = 0;
+                        }
+                        TtsEvent::Error(e) => {
+                            let _ = g.event_tx.send(PipelineEvent::Error(e));
+                        }
+                        TtsEvent::Closed { manual } => {
+                            g.tts = None;
+                            if g.started && !manual {
+                                should_reconnect = true;
+                            }
+                        }
+                    }
+                }
+                if should_reconnect {
+                    this.spawn_tts_reconnect(epoch);
+                    break;
+                }
+            }
+        });
+
+        Ok(handshake_ms)
+    }
+
+    fn spawn_stt_reconnect(&self, epoch: u64) {
+        let delay_ms = {
+            let mut g = self.inner.lock();
+            if !g.started || g.lifecycle_epoch != epoch {
+                return;
+            }
+            g.stt_reconnect_attempts += 1;
+            let shift = (g.stt_reconnect_attempts - 1).min(5);
+            let d = (RECONNECT_BASE_MS.saturating_mul(1 << shift)).min(RECONNECT_MAX_MS);
+            g.emit_status(
+                "reconnecting",
+                Some(format!("Reconnecting Soniox STT in {}s...", (d / 1000).max(1))),
+            );
+            d
+        };
+        let this = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            {
+                let g = this.inner.lock();
+                if !g.started || g.lifecycle_epoch != epoch {
+                    return;
+                }
+            }
+            match this.open_stt(epoch).await {
+                Ok(_) => {
+                    let g = this.inner.lock();
+                    if g.started && g.lifecycle_epoch == epoch {
+                        let st = if g.tts.as_ref().is_some_and(|t| t.is_ready()) {
+                            "connected"
+                        } else {
+                            "reconnecting"
+                        };
+                        g.emit_status(st, None);
+                    }
+                }
+                Err(e) => {
+                    let _ = this.inner.lock().event_tx.send(PipelineEvent::Error(e));
+                    this.spawn_stt_reconnect(epoch);
+                }
+            }
+        });
+    }
+
+    fn spawn_tts_reconnect(&self, epoch: u64) {
+        let delay_ms = {
+            let mut g = self.inner.lock();
+            if !g.started || g.lifecycle_epoch != epoch {
+                return;
+            }
+            g.tts_reconnect_attempts += 1;
+            let shift = (g.tts_reconnect_attempts - 1).min(5);
+            let d = (RECONNECT_BASE_MS.saturating_mul(1 << shift)).min(RECONNECT_MAX_MS);
+            g.emit_status(
+                "reconnecting",
+                Some(format!("Reconnecting Soniox TTS in {}s...", (d / 1000).max(1))),
+            );
+            d
+        };
+        let this = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            {
+                let g = this.inner.lock();
+                if !g.started || g.lifecycle_epoch != epoch {
+                    return;
+                }
+            }
+            match this.open_tts(epoch).await {
+                Ok(_) => {
+                    let g = this.inner.lock();
+                    if g.started && g.lifecycle_epoch == epoch {
+                        let st = if g.stt.as_ref().is_some_and(|s| s.is_ready()) {
+                            "connected"
+                        } else {
+                            "reconnecting"
+                        };
+                        g.emit_status(st, None);
+                    }
+                }
+                Err(e) => {
+                    let _ = this.inner.lock().event_tx.send(PipelineEvent::Error(e));
+                    this.spawn_tts_reconnect(epoch);
+                }
+            }
+        });
+    }
+}

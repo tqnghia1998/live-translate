@@ -1,0 +1,54 @@
+[package]
+name = "live-translator"
+version = "1.0.0"
+description = "Universal Per-App Live Multilingual Audio & Video Translator powered by Soniox Real-Time STT Translation + Real-Time TTS"
+authors = ["Nghia Trinh"]
+license = "MIT"
+edition = "2021"
+
+[lib]
+name = "live_translator_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["macos-private-api"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-clipboard-manager = "2"
+
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.8"
+url = "2"
+chrono = "0.4"
+dotenvy = "0.15"
+sysinfo = "0.33"
+dirs = "6"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+rustfft = "6"
+num-complex = "0.4"
+parking_lot = "0.12"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "download-binaries", "tls-native", "copy-dylibs", "api-31"] }
+ndarray = "0.16"
+thiserror = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["coreml"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["directml"] }
+
+[profile.release.build-override]
+opt-level = 0
+strip = "none"

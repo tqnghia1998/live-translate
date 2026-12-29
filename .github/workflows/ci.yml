@@ -33,6 +33,24 @@ jobs:
       - name: Run unit tests
         run: npm test
 
+  rust:
+    name: Tauri Rust Backend Tests
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
   website:
     name: Build Website
     runs-on: ubuntu-latest

@@ -24,13 +24,15 @@ import {
 } from '../lipSyncMath';
 import type { MediaController, UISnapshot } from '../mediaController';
 
+import { isTauriRuntime, onStickyAction, sendStickyDelay, sendStickyState } from '../tauriBridge';
+
 interface StickyOverlayProps {
   controller: MediaController;
   snapshot: UISnapshot;
   onOpenSettings: () => void;
 }
 
-const OVERLAY_STYLES = `
+export const OVERLAY_STYLES = `
   @property --peek-fade-px {
     syntax: '<length>';
     inherits: true;
@@ -41,13 +43,13 @@ const OVERLAY_STYLES = `
     inherits: true;
     initial-value: 1;
   }
-  html, body {
+  html, body, #root {
     margin: 0;
     padding: 0;
     width: 100%;
     height: 100%;
     overflow: hidden;
-    background: transparent;
+    background: transparent !important;
     user-select: none;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }
@@ -308,6 +310,54 @@ const OVERLAY_STYLES = `
     color: rgba(255, 255, 255, 1);
   }
 
+  /* Crisp below-bar tooltips for Sticky HUD controls */
+  .sticky-tip {
+    position: relative;
+  }
+  .sticky-overlay-root:not(.sticky-overlay-bar-only) .sticky-tip[data-tooltip]:hover::after,
+  .sticky-overlay-root:not(.sticky-overlay-bar-only) .sticky-tip[data-tooltip]:focus-visible::after {
+    content: attr(data-tooltip);
+    position: absolute;
+    top: calc(100% + 8px);
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 5px 9px;
+    border-radius: 7px;
+    background: rgba(244, 246, 248, 0.96);
+    color: rgba(17, 17, 19, 0.96);
+    font-size: 11.5px;
+    font-weight: 500;
+    line-height: 1.25;
+    white-space: nowrap;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+    pointer-events: none;
+    z-index: 60;
+  }
+  .sticky-overlay-root:not(.sticky-overlay-bar-only) .sticky-tip[data-tooltip]:hover::before,
+  .sticky-overlay-root:not(.sticky-overlay-bar-only) .sticky-tip[data-tooltip]:focus-visible::before {
+    content: '';
+    position: absolute;
+    top: calc(100% + 3px);
+    left: 50%;
+    transform: translateX(-50%);
+    border: 5px solid transparent;
+    border-top-width: 0;
+    border-bottom-color: rgba(244, 246, 248, 0.96);
+    pointer-events: none;
+    z-index: 60;
+  }
+  .sticky-overlay-root:not(.sticky-overlay-bar-only) .sticky-tip-left[data-tooltip]:hover::after,
+  .sticky-overlay-root:not(.sticky-overlay-bar-only) .sticky-tip-left[data-tooltip]:focus-visible::after {
+    left: 0;
+    transform: none;
+  }
+  .sticky-overlay-root:not(.sticky-overlay-bar-only) .sticky-tip-right[data-tooltip]:hover::after,
+  .sticky-overlay-root:not(.sticky-overlay-bar-only) .sticky-tip-right[data-tooltip]:focus-visible::after {
+    left: auto;
+    right: 0;
+    transform: none;
+  }
+
   /* Cinema-grade subtitles */
   .sticky-subtitles {
     position: absolute;
@@ -482,11 +532,90 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
   snapshot,
   onOpenSettings,
 }) => {
+  const isTauri = isTauriRuntime();
   const [mountNode, setMountNode] = useState<HTMLDivElement | null>(null);
   const [langBusy, setLangBusy] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
+  const latestSnapshotRef = useRef(snapshot);
+  latestSnapshotRef.current = snapshot;
+
+  const pushStickyState = () => {
+    const snap = latestSnapshotRef.current;
+    sendStickyState({
+      stageMode: snap.stageMode,
+      paused: Boolean(snap.state?.paused),
+      captionsEnabled: snap.captionsEnabled,
+      sourceCaption: snap.sourceCaption,
+      sourceCaptionFaded: snap.sourceCaptionFaded,
+      translatedCaption: snap.translatedCaption,
+      translatedCaptionFaded: snap.translatedCaptionFaded,
+      syncStatus: snap.syncStatus,
+      overlayLayout: snap.overlayLayout,
+      audioSyncOffsetMs: snap.audioSyncOffsetMs,
+      targetLanguage: snap.state?.targetLanguage ?? 'en',
+      startStopPending: snap.startStopPending,
+      pausePending: snap.pausePending,
+      appLabel: snap.selectedApp?.name || snap.state?.selectedAppName || 'Browser',
+      toast: snap.toast,
+      videoDelayMs: controller.getVideoDelayMs(),
+    });
+  };
+
+  // In Tauri v2, the sticky overlay is a native transparent always-on-top WebviewWindow
+  // (`?window=sticky`) that decodes H.264 frames directly from Rust's binary media channel.
+  // Push HUD/subtitle/sync/delay state into it and handle user actions coming back.
   useEffect(() => {
+    if (!isTauri) return;
+    const unsub = onStickyAction((action) => {
+      switch (action.type) {
+        case 'ready':
+          pushStickyState();
+          sendStickyDelay(controller.getVideoDelayMs());
+          break;
+        case 'toggle-pause':
+          void controller.togglePause();
+          break;
+        case 'toggle-stop':
+          void controller.toggleStartStop();
+          break;
+        case 'set-language':
+          if (action.language) {
+            void controller.setTargetLanguage(action.language as SupportedLanguage);
+          }
+          break;
+        case 'adjust-offset':
+          if (typeof action.deltaMs === 'number') {
+            controller.adjustAudioSyncOffsetMs(action.deltaMs);
+          }
+          break;
+        case 'reset-offset':
+          controller.resetAudioSyncOffset();
+          break;
+        case 'open-settings':
+          void controller.setViewMode('cinema');
+          onOpenSettings();
+          break;
+        case 'set-cinema':
+          void controller.setViewMode('cinema');
+          break;
+        case 'sticky-frame-stats':
+          if (action.stats) {
+            controller.handleStickyFrameStats(action.stats);
+          }
+          break;
+      }
+    });
+    return unsub;
+  }, [isTauri, controller, onOpenSettings]);
+
+  useEffect(() => {
+    if (!isTauri) return;
+    pushStickyState();
+  }, [isTauri, controller, snapshot]);
+
+  useEffect(() => {
+    if (isTauri) return;
     const childWin = window.open('about:blank', 'sticky-overlay');
     if (!childWin) {
       controller.showToast('warn', 'Could not open overlay. Returning to Cinema.');
@@ -520,7 +649,7 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
         // Ignore already-closed child window
       }
     };
-  }, [controller]);
+  }, [isTauri, controller]);
 
   useEffect(() => {
     if (!mountNode) return;
@@ -600,7 +729,8 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
         <div className="sticky-hud-group">
           {paused ? (
             <span
-              className="sticky-chip sticky-chip-warn"
+              className="sticky-chip sticky-chip-warn sticky-tip sticky-tip-left"
+              data-tooltip="Paused — original audio active"
               title="Paused — original audio active"
             >
               <Pause size={11} strokeWidth={2.2} aria-hidden="true" />
@@ -618,7 +748,11 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
             <>
               {syncStatus.visible && syncStatus.syncLabel && (
                 <>
-                  <span className={syncChipClass} title={syncStatus.syncTooltip}>
+                  <span
+                    className={`${syncChipClass} sticky-tip sticky-tip-left`}
+                    data-tooltip={syncStatus.syncTooltip || undefined}
+                    title={syncStatus.syncTooltip}
+                  >
                     {syncStatus.severity === 'synced' ? (
                       <Check size={12} strokeWidth={2.3} aria-hidden="true" />
                     ) : syncStatus.severity === 'warn' ? (
@@ -631,9 +765,9 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
                   <div className="sticky-sync-adjuster" role="group" aria-label="Audio timing offset">
                     <button
                       type="button"
-                      className="sticky-sync-btn"
-                      title="Audio late (−0.1s)"
-                      aria-label="Audio late (−0.1s)"
+                      className="sticky-sync-btn sticky-tip"
+                      data-tooltip={`Click if audio late (−${(AUDIO_SYNC_OFFSET_STEP_MS / 1000).toFixed(1)}s)`}
+                      aria-label={`Click if audio late (−${(AUDIO_SYNC_OFFSET_STEP_MS / 1000).toFixed(1)}s)`}
                       disabled={audioSyncOffsetMs <= AUDIO_SYNC_OFFSET_MIN_MS}
                       onClick={() => controller.adjustAudioSyncOffsetMs(-AUDIO_SYNC_OFFSET_STEP_MS)}
                     >
@@ -641,8 +775,8 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
                     </button>
                     <button
                       type="button"
-                      className={`sticky-sync-btn${audioSyncOffsetMs !== 0 ? ' sticky-sync-btn-active' : ''}`}
-                      title={audioSyncOffsetMs === 0 ? 'Audio timing' : 'Reset timing'}
+                      className={`sticky-sync-btn sticky-tip${audioSyncOffsetMs !== 0 ? ' sticky-sync-btn-active' : ''}`}
+                      data-tooltip={audioSyncOffsetMs === 0 ? 'Audio timing' : 'Reset timing'}
                       disabled={audioSyncOffsetMs === 0}
                       onClick={() => controller.resetAudioSyncOffset()}
                     >
@@ -653,9 +787,9 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
                     </button>
                     <button
                       type="button"
-                      className="sticky-sync-btn"
-                      title="Audio early (+0.1s)"
-                      aria-label="Audio early (+0.1s)"
+                      className="sticky-sync-btn sticky-tip"
+                      data-tooltip={`Click if audio early (+${(AUDIO_SYNC_OFFSET_STEP_MS / 1000).toFixed(1)}s)`}
+                      aria-label={`Click if audio early (+${(AUDIO_SYNC_OFFSET_STEP_MS / 1000).toFixed(1)}s)`}
                       disabled={audioSyncOffsetMs >= AUDIO_SYNC_OFFSET_MAX_MS}
                       onClick={() => controller.adjustAudioSyncOffsetMs(AUDIO_SYNC_OFFSET_STEP_MS)}
                     >
@@ -665,13 +799,21 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
                 </>
               )}
               {syncStatus.visible && syncStatus.delayLabel && (
-                <span className="sticky-chip sticky-chip-delay" title={syncStatus.delayTooltip}>
+                <span
+                  className="sticky-chip sticky-chip-delay sticky-tip"
+                  data-tooltip={syncStatus.delayTooltip || undefined}
+                  title={syncStatus.delayTooltip}
+                >
                   <Clock size={11} strokeWidth={1.9} aria-hidden="true" style={{ opacity: 0.75 }} />
                   <span>{syncStatus.delayLabel}</span>
                 </span>
               )}
               {syncStatus.visible && syncStatus.fpsLabel && (
-                <span className="sticky-chip sticky-chip-fps" title={syncStatus.fpsTooltip}>
+                <span
+                  className="sticky-chip sticky-chip-fps sticky-tip"
+                  data-tooltip={syncStatus.fpsTooltip || undefined}
+                  title={syncStatus.fpsTooltip}
+                >
                   <Activity size={11} strokeWidth={1.9} aria-hidden="true" style={{ opacity: 0.75 }} />
                   <span>{syncStatus.fpsLabel}</span>
                 </span>
@@ -686,8 +828,8 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
               <button
                 key={lang.code}
                 type="button"
-                className={`sticky-lang-btn${currentLang === lang.code ? ' sticky-lang-btn-active' : ''}`}
-                title={lang.label}
+                className={`sticky-lang-btn sticky-tip${currentLang === lang.code ? ' sticky-lang-btn-active' : ''}`}
+                data-tooltip={lang.label}
                 aria-pressed={currentLang === lang.code}
                 disabled={langBusy}
                 onClick={async () => {
@@ -707,10 +849,10 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
 
           <button
             type="button"
-            className={`sticky-btn ${paused ? 'sticky-btn-resume' : 'sticky-btn-pause'}`}
+            className={`sticky-btn sticky-tip ${paused ? 'sticky-btn-resume' : 'sticky-btn-pause'}`}
             disabled={busy}
             onClick={() => void controller.togglePause()}
-            title={paused ? 'Resume' : 'Pause'}
+            data-tooltip={paused ? 'Resume' : 'Pause'}
           >
             {paused ? (
               <Play size={10} strokeWidth={2.2} fill="currentColor" aria-hidden="true" />
@@ -730,10 +872,10 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
 
           <button
             type="button"
-            className="sticky-btn sticky-btn-stop"
+            className="sticky-btn sticky-btn-stop sticky-tip sticky-tip-right"
             disabled={busy}
             onClick={() => void controller.toggleStartStop()}
-            title="Stop (⌘⇧T)"
+            data-tooltip="Stop (⌘⇧T)"
           >
             <Square size={10} strokeWidth={2.2} fill="currentColor" aria-hidden="true" />
             <span>Stop</span>
@@ -741,9 +883,9 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
 
           <button
             type="button"
-            className="sticky-icon-btn"
+            className="sticky-icon-btn sticky-tip sticky-tip-right"
             aria-label="Settings"
-            title="Settings"
+            data-tooltip="Settings"
             onClick={() => {
               void controller.setViewMode('cinema');
               onOpenSettings();
@@ -754,9 +896,9 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
 
           <button
             type="button"
-            className="sticky-icon-btn"
+            className="sticky-icon-btn sticky-tip sticky-tip-right"
             aria-label="Cinema view"
-            title="Cinema (⌘⇧O)"
+            data-tooltip="Cinema (⌘⇧O)"
             onClick={() => void controller.setViewMode('cinema')}
           >
             <Maximize2 size={13} strokeWidth={1.9} aria-hidden="true" />

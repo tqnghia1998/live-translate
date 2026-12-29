@@ -16,26 +16,28 @@
     "live-translation",
     "speech-to-speech",
     "lip-sync",
-    "electron",
+    "tauri",
+    "rust",
     "soniox",
     "vocal-separation",
     "subtitles",
     "macos",
     "windows"
   ],
-  "main": "dist/main.js",
   "scripts": {
     "build:native:mac": "node scripts/build-native.mjs",
     "build:native:win": "cmake -S native/windows -B native/windows/build && cmake --build native/windows/build --config Release",
-    "build:ts": "tsc -p tsconfig.json && tsc -p tsconfig.renderer.json && node scripts/copy-ui.mjs && node scripts/prepare-youtube-extension.mjs",
+    "build:ui": "tsc -p tsconfig.renderer.json && node scripts/copy-ui.mjs && node scripts/prepare-youtube-extension.mjs",
+    "build:ts": "tsc -p tsconfig.json && npm run build:ui",
     "build:share": "node scripts/build-share-bundle.mjs",
-    "build": "npm run build:ts && node scripts/build-native.mjs",
-    "dist:mac": "npm run build && node scripts/package-mac-dmg.mjs",
-    "dev": "npm run build && electron .",
-    "start": "electron .",
+    "build": "npm run build:ui && node scripts/build-native.mjs && npx tauri build --no-bundle",
+    "dist:mac": "node scripts/package-mac-dmg.mjs",
+    "dev": "npx tauri dev",
+    "start": "npx tauri dev",
     "share:serve": "node dist/share/serve.js",
     "share:desktop": "node dist/share/publish.js",
     "test": "vitest run",
+    "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
     "test:e2e": "node scripts/e2e-youtube.mjs",
     "test:e2e:room": "node scripts/e2e-room.mjs",
     "test:e2e:multispeaker": "node scripts/e2e-youtube.mjs --url https://www.youtube.com/watch?v=On_OX2oZgZE --start 106 --duration 55 --provider soniox --min-speakers 3 --require-both-genders --verbose",
@@ -46,6 +48,7 @@
   },
   "dependencies": {
     "@radix-ui/themes": "^3.3.0",
+    "@tauri-apps/api": "^2.13.0",
     "dotenv": "^16.4.7",
     "lucide-react": "^1.94.0",
     "onnxruntime-node": "^1.31.1",
@@ -54,52 +57,13 @@
     "ws": "^8.18.0"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1",
     "@types/node": "^22.10.2",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@types/ws": "^8.5.13",
-    "electron": "^35.1.5",
-    "electron-builder": "^26.18.0",
     "esbuild": "^0.28.2",
     "typescript": "^5.7.3",
     "vitest": "^3.0.9"
-  },
-  "build": {
-    "appId": "io.github.tqnghia1998.livetranslator",
-    "productName": "Live Translator",
-    "asar": false,
-    "directories": {
-      "output": "release"
-    },
-    "files": [
-      "dist/**/*",
-      "!dist/share-bundle/**",
-      "assets/icon.png",
-      "native/bin/coreaudio_tap",
-      "native/bin/window_capture",
-      "extensions/youtube-player/**/*",
-      "!extensions/youtube-player/local.json",
-      "package.json"
-    ],
-    "mac": {
-      "icon": "assets/icon.icns",
-      "category": "public.app-category.utilities",
-      "target": [
-        {
-          "target": "dmg",
-          "arch": [
-            "arm64"
-          ]
-        }
-      ],
-      "extendInfo": {
-        "NSScreenCaptureUsageDescription": "Live Translator captures audio and video from the app you choose so it can translate speech and keep video in lip-sync.",
-        "NSAudioCaptureUsageDescription": "Live Translator captures audio from the app you choose so it can translate speech in real time."
-      }
-    },
-    "dmg": {
-      "artifactName": "Live-Translator-${version}-mac-${arch}.dmg",
-      "title": "Live Translator ${version}"
-    }
   }
 }

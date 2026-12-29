@@ -10,3 +10,5 @@ extensions/youtube-player/local.json
 website/node_modules/
 website/dist/
 website/.astro/
+src-tauri/target/
+src-tauri/gen/schemas/

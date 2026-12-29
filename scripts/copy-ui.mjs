@@ -36,7 +36,7 @@ await esbuild.build({
   bundle: true,
   format: 'esm',
   platform: 'browser',
-  target: ['chrome130'],
+  target: ['safari17', 'chrome120'],
   sourcemap: true,
   minify: false,
   outfile: path.join(distUi, 'renderer.js'),

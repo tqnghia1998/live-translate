@@ -110,7 +110,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   };
 
   return (
-    <header className="app-topbar">
+    <header className="app-topbar" data-tauri-drag-region>
       {/* Left: Source selector */}
       <Flex align="center" gap="2" minWidth="0" className="app-topbar-left">
         <SourcePicker
@@ -191,13 +191,13 @@ export const TopBar: React.FC<TopBarProps> = ({
                         )}
                       </Flex>
                       <Flex align="center" justify="between" gap="2" role="group" aria-label="Audio timing offset">
-                        <Tooltip content="Audio late (−0.1s)">
+                        <Tooltip content={`Click if audio late (−${(AUDIO_SYNC_OFFSET_STEP_MS / 1000).toFixed(1)}s)`}>
                           <IconButton
                             type="button"
                             size="1"
                             variant="soft"
                             color="gray"
-                            aria-label="Audio late (−0.1s)"
+                            aria-label={`Click if audio late (−${(AUDIO_SYNC_OFFSET_STEP_MS / 1000).toFixed(1)}s)`}
                             disabled={audioSyncOffsetMs <= AUDIO_SYNC_OFFSET_MIN_MS}
                             onClick={() => controller.adjustAudioSyncOffsetMs(-AUDIO_SYNC_OFFSET_STEP_MS)}
                             style={{ cursor: 'pointer' }}
@@ -208,13 +208,13 @@ export const TopBar: React.FC<TopBarProps> = ({
                         <Text size="2" weight="medium" className="tabular-nums">
                           {formatAudioSyncOffset(audioSyncOffsetMs)}
                         </Text>
-                        <Tooltip content="Audio early (+0.1s)">
+                        <Tooltip content={`Click if audio early (+${(AUDIO_SYNC_OFFSET_STEP_MS / 1000).toFixed(1)}s)`}>
                           <IconButton
                             type="button"
                             size="1"
                             variant="soft"
                             color="gray"
-                            aria-label="Audio early (+0.1s)"
+                            aria-label={`Click if audio early (+${(AUDIO_SYNC_OFFSET_STEP_MS / 1000).toFixed(1)}s)`}
                             disabled={audioSyncOffsetMs >= AUDIO_SYNC_OFFSET_MAX_MS}
                             onClick={() => controller.adjustAudioSyncOffsetMs(AUDIO_SYNC_OFFSET_STEP_MS)}
                             style={{ cursor: 'pointer' }}

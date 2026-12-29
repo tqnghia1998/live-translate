@@ -28,7 +28,7 @@ Prebuilt installers currently target **Apple Silicon macOS** only. If you are on
 
 ### What you need
 
-- **Node.js 20 or newer**
+- **Node.js 20 or newer** and **Rust** (`rustup` stable toolchain)
 - **macOS 14.2+** (with Xcode Command Line Tools: `xcode-select --install`) **or** **Windows 10 / 11** (with Visual Studio 2022 and CMake)
 - A **Soniox API key** from [console.soniox.com](https://console.soniox.com) — or a teammate's Shared Room link
 

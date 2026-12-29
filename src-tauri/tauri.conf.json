@@ -1,0 +1,55 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Live Translator",
+  "version": "1.0.0",
+  "identifier": "io.github.tqnghia1998.livetranslator",
+  "build": {
+    "beforeDevCommand": "npm run build:ui && node scripts/build-native.mjs",
+    "beforeBuildCommand": "npm run build:ui && node scripts/build-native.mjs",
+    "frontendDist": "../dist/ui"
+  },
+  "app": {
+    "macOSPrivateApi": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Live Translator",
+        "width": 1100,
+        "height": 740,
+        "minWidth": 720,
+        "minHeight": 480,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": { "x": 14, "y": 28 },
+        "backgroundColor": "#111315",
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:* http://127.0.0.1:*;"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["dmg"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.png"
+    ],
+    "resources": {
+      "../native/bin/coreaudio_tap": "native/bin/coreaudio_tap",
+      "../native/bin/window_capture": "native/bin/window_capture",
+      "../extensions/youtube-player/manifest.json": "extensions/youtube-player/manifest.json",
+      "../extensions/youtube-player/bridge.js": "extensions/youtube-player/bridge.js",
+      "../extensions/youtube-player/player.js": "extensions/youtube-player/player.js",
+      "../extensions/youtube-player/icons/*": "extensions/youtube-player/icons/"
+    },
+    "macOS": {
+      "minimumSystemVersion": "14.2",
+      "infoPlist": "Info.plist"
+    }
+  }
+}
