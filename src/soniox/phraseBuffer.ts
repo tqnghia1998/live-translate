@@ -15,7 +15,6 @@ export interface SmartPhraseBufferOptions {
 
 const SENTENCE_END_RE = /[.!?。！？]/;
 const CLAUSE_PUNCTUATION_RE = /[.!?。！？,，、;；:：]/;
-const CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
 
 /**
  * English hesitation/filler sounds — strictly word-bounded so real words/units/affirmatives

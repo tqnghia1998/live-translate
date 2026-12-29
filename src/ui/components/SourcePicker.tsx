@@ -116,13 +116,7 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
     if (open) {
       setQuery('');
       setShowAllApps(false);
-      const initial = selectedApp?.pid ?? null;
-      setActiveAppPid(initial);
-      if (selectedApp && controller.appHasSubmenu(selectedApp)) {
-        controller.inspectSubmenuApp(selectedApp);
-      } else {
-        controller.inspectSubmenuApp(null);
-      }
+      setActiveAppPid(selectedApp?.pid ?? null);
     } else {
       setActiveAppPid(null);
     }
@@ -146,13 +140,15 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
     return selectedApp ?? filteredApps[0] ?? null;
   }, [baseApps, activeAppPid, selectedApp, filteredApps]);
 
+  useEffect(() => {
+    if (!open) return;
+    controller.inspectSubmenuApp(
+      activeApp && controller.appHasSubmenu(activeApp) ? activeApp : null
+    );
+  }, [open, activeApp, controller]);
+
   const handleInspect = (app: AppInfo | null) => {
     setActiveAppPid(app?.pid ?? null);
-    if (app && controller.appHasSubmenu(app)) {
-      controller.inspectSubmenuApp(app);
-    } else {
-      controller.inspectSubmenuApp(null);
-    }
   };
 
   const handlePickApp = (app: AppInfo) => {
@@ -519,7 +515,18 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
 
             <div className="source-list-scroll">
                 {baseApps.length > 6 && (
-                  <Box pb="2" style={{ flexShrink: 0 }}>
+                  <Box
+                    style={{
+                      position: 'sticky',
+                      top: -6,
+                      zIndex: 1,
+                      marginTop: -6,
+                      paddingTop: 6,
+                      paddingBottom: 8,
+                      background: 'var(--color-panel-solid)',
+                      flexShrink: 0,
+                    }}
+                  >
                     <TextField.Root
                       size="1"
                       placeholder="Filter apps…"

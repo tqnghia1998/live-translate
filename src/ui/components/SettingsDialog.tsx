@@ -83,6 +83,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   useEffect(() => {
     if (!open) {
       hydratedRef.current = false;
+      setApiKey('');
       setServerToken('');
       setServerError('');
       return;
@@ -130,7 +131,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     state?.useServer &&
     (state.connectionState === 'connected' || state.connectionState === 'reconnecting')
   );
-  const canEditGlossary = !state?.useServer;
+  const canEditGlossary = engineSource === 'local';
   const speedPresets = ['1', '1.15', '1.3'];
 
   const handleSaveEngine = async (e: React.FormEvent) => {
@@ -180,28 +181,20 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           setServerToken('');
         }
 
-        if (prevUseServer) {
-          const ok = await controller.saveCredentials({
-            ttsSpeed: Number(ttsSpeed) || 1.15,
-          });
-          if (!ok) return;
-        }
+        const ok = await controller.saveCredentials({
+          ttsSpeed: Number(ttsSpeed) || 1.15,
+          forServer: true,
+        });
+        if (!ok) return;
         onOpenChange(false);
         return;
       }
 
-      if (prevUseServer && !apiKey.trim() && !state?.hasApiKey) {
-        setServerError('Enter your Soniox API key to switch to Own API Keys.');
+      if (!apiKey.trim() && !state?.hasApiKey) {
+        setServerError('Enter your Soniox API key to use Own API Keys.');
         apiKeyInputRef.current?.focus();
         return;
       }
-
-      const ok = await controller.saveCredentials({
-        apiKey,
-        ttsSpeed: Number(ttsSpeed) || 1.15,
-        ...(canEditGlossary ? { translationTerms: parseTranslationTermsText(translationTermsText) } : {}),
-      });
-      if (!ok) return;
 
       if (prevUseServer) {
         await controller.setTranslationServer({
@@ -210,6 +203,14 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           enabled: false,
         });
       }
+
+      const ok = await controller.saveCredentials({
+        apiKey,
+        ttsSpeed: Number(ttsSpeed) || 1.15,
+        translationTerms: parseTranslationTermsText(translationTermsText),
+        forServer: false,
+      });
+      if (!ok) return;
 
       setApiKey('');
       onOpenChange(false);
@@ -624,12 +625,12 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                         );
                       })()}
 
-                      {!state?.useServer && renderVoiceSpeed('Voice Speed')}
+                      {renderVoiceSpeed('Voice Speed')}
                     </Flex>
                   </Card>
                 )}
 
-                {state?.useServer && (
+                {engineSource === 'server' && (
                   <Card size="1" variant="surface">
                     {renderVoiceSpeed(serverConnected ? 'Server Voice Speed' : 'Preferred Server Voice Speed')}
                   </Card>

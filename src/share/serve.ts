@@ -3,7 +3,6 @@ import { randomBytes } from 'node:crypto';
 import dotenv from 'dotenv';
 import {
   clampTtsSpeed,
-  isEndpointConfigured,
   isSupportedLanguage,
   isValidSonioxApiKey,
   resolveSonioxEndpointEnv,
@@ -15,7 +14,6 @@ import { sonioxTranslation } from './translation';
 export {
   clampTtsSpeed,
   createShareServer,
-  isEndpointConfigured,
   isSupportedLanguage,
   isValidSonioxApiKey,
   parseServerBaseUrl,
@@ -29,7 +27,7 @@ export function startShareServerFromEnv(env: NodeJS.ProcessEnv = process.env): R
   }
 
   const endpointConfig = resolveSonioxEndpointEnv(env);
-  if (!isEndpointConfigured(endpointConfig)) {
+  if (!isValidSonioxApiKey(endpointConfig.apiKey)) {
     throw new Error('Set SONIOX_API_KEY on the sharing server.');
   }
 

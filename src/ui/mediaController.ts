@@ -738,8 +738,9 @@ export class MediaController {
   }
 
   inspectSubmenuApp(app: AppInfo | null): void {
+    const prevPid = this.pickerActiveApp?.pid ?? null;
     this.pickerActiveApp = app;
-    if (!app) return;
+    if (!app || prevPid === app.pid) return;
     if (this.isZoomApp(app)) {
       this.refreshZoomWindowsForApp(app);
     } else if (this.appSupportsPresets(app)) {
@@ -1202,10 +1203,12 @@ export class MediaController {
     apiKey?: string;
     ttsSpeed: number;
     translationTerms?: TranslationTerm[];
+    forServer?: boolean;
   }): Promise<boolean> {
     const key = params.apiKey?.trim() || '';
+    const isServerMode = params.forServer ?? Boolean(this.state?.useServer);
 
-    if (!this.state?.useServer && !key && !this.state?.hasApiKey) {
+    if (!isServerMode && !key && !this.state?.hasApiKey) {
       this.showToast('warn', 'Enter your Soniox API key first.');
       return false;
     }

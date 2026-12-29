@@ -238,15 +238,43 @@ func getWindowIdsByPid() -> [pid_t: [Int32]] {
 func isAutomationBrowserProcess(_ pid: pid_t) -> Bool {
     var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
     var size: Int = 0
-    guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 0, size < 262_144 else {
+    guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size, size < 262_144 else {
         return false
     }
     var buf = [UInt8](repeating: 0, count: size)
     guard sysctl(&mib, 3, &buf, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
         return false
     }
-    let text = String(decoding: buf.prefix(size), as: UTF8.self)
-    return text.contains("ms-playwright") || text.contains("--remote-debugging-pipe")
+    let argc: Int32 = buf.withUnsafeBytes { raw in
+        raw.load(as: Int32.self)
+    }
+    guard argc > 0, argc < 4096 else { return false }
+
+    // KERN_PROCARGS2 layout: [argc: Int32][exec_path\0][\0 padding][argv[0]\0 ... argv[argc-1]\0][envp...]
+    // Inspect only exec_path and argv[0..<argc] so inherited envp never causes false positives.
+    var idx = MemoryLayout<Int32>.size
+    let execStart = idx
+    while idx < size && buf[idx] != 0 { idx += 1 }
+    if idx > execStart {
+        let execPath = String(decoding: buf[execStart..<idx], as: UTF8.self)
+        if execPath.contains("ms-playwright") { return true }
+    }
+    while idx < size && buf[idx] == 0 { idx += 1 }
+
+    var parsedArgs = 0
+    while idx < size && parsedArgs < Int(argc) {
+        let start = idx
+        while idx < size && buf[idx] != 0 { idx += 1 }
+        if idx > start {
+            let arg = String(decoding: buf[start..<idx], as: UTF8.self)
+            if arg == "--remote-debugging-pipe" || arg.contains("ms-playwright") {
+                return true
+            }
+        }
+        parsedArgs += 1
+        idx += 1
+    }
+    return false
 }
 
 func listAppsCommand(includeIcons: Bool) {
@@ -259,15 +287,16 @@ func listAppsCommand(includeIcons: Bool) {
             && app.processIdentifier != myParentPid
             && (app.localizedName != nil)
     }
-    let bundleCounts = Dictionary(grouping: rawRunningApps, by: { $0.bundleIdentifier ?? "" })
-        .mapValues(\.count)
-    let runningApps = rawRunningApps.filter { app in
-        let bundleId = app.bundleIdentifier ?? ""
-        if !bundleId.isEmpty && (bundleCounts[bundleId] ?? 0) > 1 {
-            return !isAutomationBrowserProcess(app.processIdentifier)
+    let appsByBundle = Dictionary(grouping: rawRunningApps, by: { $0.bundleIdentifier ?? "" })
+    var hiddenAutomationPids = Set<pid_t>()
+    for (bundleId, group) in appsByBundle where !bundleId.isEmpty && group.count > 1 {
+        let flagged = group.filter { isAutomationBrowserProcess($0.processIdentifier) }
+        // Only hide automation instances when at least one regular instance of that bundle exists.
+        if flagged.count < group.count {
+            for app in flagged { hiddenAutomationPids.insert(app.processIdentifier) }
         }
-        return true
     }
+    let runningApps = rawRunningApps.filter { !hiddenAutomationPids.contains($0.processIdentifier) }
 
     // Exclude our own parent Electron app's audio helpers so its translated speech output
     // doesn't falsely mark IDE/terminal ancestors (e.g. Antigravity) as producing audio!

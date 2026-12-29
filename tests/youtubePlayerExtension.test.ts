@@ -639,6 +639,29 @@ describe('YouTube Player extension background-tab track capture', () => {
     expect(shadowTrack.stopped).toBe(true);
   });
 
+  it('stamps capturedAtMs from Date.now() instead of drifted performance.timeOrigin after sleep/wake', async () => {
+    const videoTrack = createFakeTrack('video');
+    const stream = new FakeMediaStream([videoTrack]);
+    // createHarness sets performance.timeOrigin = 1_700_000_000_000 (drifted far behind Date.now())
+    const harness = createHarness({ captureStream: () => stream });
+
+    await harness.startSession();
+    const beforeMs = Date.now();
+    videoTrack.pushFrame(createSourceFrame(1280, 720));
+    await vi.waitFor(() => expect(harness.encodedFrames).toHaveLength(1));
+    const afterMs = Date.now();
+
+    const frameMsg = harness.sentMessages.find((m) => m.type === 'frame');
+    expect(frameMsg).toBeDefined();
+    const packet = frameMsg!.packet as Uint8Array;
+    const header = new DataView(packet.buffer, packet.byteOffset, 21);
+    const capturedAtMs = Number(header.getBigUint64(12, true));
+    expect(capturedAtMs).toBeGreaterThanOrEqual(beforeMs - 50);
+    expect(capturedAtMs).toBeLessThanOrEqual(afterMs + 50);
+
+    harness.triggerDisconnect();
+  });
+
   it('bridge.js lists sorted http(s) tabs, handles select-tab across all frames, and rejects non-http tabs', async () => {
     let onClicked: ((tab: { id?: number; url?: string }) => Promise<void>) | undefined;
     let onConnect: ((port: Record<string, unknown>) => void) | undefined;

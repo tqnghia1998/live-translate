@@ -85,7 +85,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   return (
     <header className="app-topbar">
-      {/* Left: Full-width Source selector */}
+      {/* Left: Source selector */}
       <Flex align="center" gap="2" minWidth="0" className="app-topbar-left">
         <SourcePicker
           controller={controller}

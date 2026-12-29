@@ -28,6 +28,7 @@ export interface WebSocketLike extends EventEmitter {
   readonly _socket?: Pick<Socket, 'setNoDelay' | 'setKeepAlive'>;
   send(data: string | Buffer | Uint8Array): void;
   close(code?: number, reason?: string): void;
+  terminate?(): void;
 }
 
 export type WebSocketFactory = (url: string, options: ClientOptions) => WebSocketLike;
@@ -686,14 +687,14 @@ export class SonioxSttClient extends EventEmitter {
     this.ready = false;
     this.lastKnownSpeaker = undefined;
     const ws = this.ws;
-    if (ws) {
-      try {
-        if (ws.readyState === 0 || ws.readyState === WS_OPEN) {
-          ws.close(1000, reason);
-        }
-      } catch {
-        // Ignore
-      }
+    if (!ws) return;
+    try {
+      // Keep the close listener attached, but don't wait for the peer's close frame.
+      if (ws.terminate) ws.terminate();
+      else if (ws.readyState === 0 || ws.readyState === WS_OPEN) ws.close(1000, reason);
+    } catch {
+      this.ws = null;
+      this.emit('close', { code: 1006, reason, manual: false });
     }
   }
 

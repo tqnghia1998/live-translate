@@ -59,7 +59,6 @@ export function sonioxTranslation(
     typeof configOrKey === 'string' ? { apiKey: configOrKey } : configOrKey;
 
   return (targetLanguage, audio, status, personal) => {
-    let sessionEndpointConfig: SonioxEndpointConfig = { ...endpointConfig };
     let activeLanguage: SupportedLanguage = targetLanguage;
     const controls: TranslationControls = personal
       ? {
@@ -88,12 +87,12 @@ export function sonioxTranslation(
         return socket;
       };
       const client: TranslationPipelineLike = new SonioxTranslationPipeline({
-        ...sessionEndpointConfig,
+        ...endpointConfig,
         targetLanguage: activeLanguage,
         multiSpeakerVoices:
-          controls.multiSpeakerVoices ?? (personal ? sessionEndpointConfig.multiSpeakerVoices ?? true : false),
+          controls.multiSpeakerVoices ?? (personal ? endpointConfig.multiSpeakerVoices ?? true : false),
         ttsEnabled: controls.ttsEnabled,
-        ttsSpeed: controls.ttsSpeed ?? sessionEndpointConfig.ttsSpeed,
+        ttsSpeed: controls.ttsSpeed ?? endpointConfig.ttsSpeed,
         ttsClientFactory: pipelineOptions?.ttsClientFactory,
         wsFactory,
       });

@@ -8,7 +8,7 @@ import { AUDIO_CONFIG, isSupportedLanguage, type SupportedLanguage } from '../co
 import { parseTranslationControls } from '../soniox/controls';
 import { HEARTBEAT_MS, LEASE_MS, PublisherElection } from './election';
 import { parseMessage, PERSONAL_PATH, STREAM_PATH } from './protocol';
-import type { StartTranslation, TranslationControls, TranslationSession } from './translation';
+import type { StartTranslation, TranslationSession } from './translation';
 
 export interface ShareOptions {
   languages: readonly SupportedLanguage[];

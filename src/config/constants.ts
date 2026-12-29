@@ -160,10 +160,6 @@ export function parseTtsSpeedEnv(raw: string | undefined): number {
   return SONIOX_CONFIG.DEFAULT_TTS_SPEED;
 }
 
-export function isEndpointConfigured(cfg: { apiKey?: string }): boolean {
-  return isValidSonioxApiKey(cfg.apiKey);
-}
-
 export function resolveSonioxEndpointEnv(env: NodeJS.ProcessEnv = process.env) {
   const rawSonioxKey = (env.SONIOX_API_KEY || '').trim();
   const apiKey = isValidSonioxApiKey(rawSonioxKey) ? rawSonioxKey : '';

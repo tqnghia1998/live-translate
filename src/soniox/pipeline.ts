@@ -211,10 +211,11 @@ export class SonioxTranslationPipeline extends EventEmitter implements Translati
           sttChanged,
           sonioxKeyChanged,
           done: this.pendingConnect.then(async () => {
+            if (this.startupSettingsSwap === swap) this.startupSettingsSwap = null;
             if (epoch !== this.lifecycleEpoch || !this.started) return;
-            this.startupSettingsSwap = null;
             await this.applyConnectionSettings(swap.sonioxKeyChanged, swap.sttChanged);
           }, () => {
+            if (this.startupSettingsSwap === swap) this.startupSettingsSwap = null;
             // The settings are saved; the next Start will use them after a failed startup.
           }),
         };

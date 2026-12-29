@@ -23,7 +23,6 @@ import {
   AUDIO_CONFIG,
   clampTtsSpeed,
   DEFAULT_TARGET_LANGUAGE,
-  isEndpointConfigured,
   isSupportedLanguage,
   isValidSonioxApiKey,
   normalizeLanguageCode,
@@ -300,16 +299,12 @@ let connectionState = 'disconnected';
 let currentTapFormat: TapFormat | null = null;
 let latestTelemetry: HandshakeTelemetry | null = null;
 
-function hasValidCredentials(): boolean {
-  return isEndpointConfigured(sonioxConfig);
-}
-
 function hasValidSonioxKey(): boolean {
   return isValidSonioxApiKey(sonioxConfig.apiKey);
 }
 
 function hasPersonalCredentials() {
-  return useServer ? !!serverCredentials : hasValidCredentials();
+  return useServer ? !!serverCredentials : hasValidSonioxKey();
 }
 
 function validateServerCredentials(params: ServerCredentials): ServerCredentials {
@@ -999,7 +994,7 @@ async function prewarmForApp(params: { pid: number; appName: string }): Promise<
   selectedAppName = params.appName;
   broadcastState();
 
-  if (useServer || !hasValidCredentials() || isRunning || rooms.isJoined()) {
+  if (useServer || !hasValidSonioxKey() || isRunning || rooms.isJoined()) {
     return;
   }
 
@@ -1609,6 +1604,9 @@ function registerIpcHandlers(): void {
     useServer = enabled;
     saveSettings();
     broadcastState();
+    if (!enabled && !isRunning && selectedPid !== null && selectedAppName !== null && hasValidSonioxKey()) {
+      void prewarmForApp({ pid: selectedPid, appName: selectedAppName });
+    }
   });
   ipcMain.handle('rooms:getState', () => rooms.snapshot());
   ipcMain.handle('rooms:create', async (_e, languages: unknown) => {
@@ -2155,7 +2153,7 @@ function registerIpcHandlers(): void {
         } catch (err) {
           emitToast('error', `Failed to apply settings: ${err instanceof Error ? err.message : String(err)}`);
         }
-      } else if (!isRunning && keyChanged && selectedPid !== null && selectedAppName !== null && hasValidCredentials()) {
+      } else if (!isRunning && keyChanged && selectedPid !== null && selectedAppName !== null && hasValidSonioxKey()) {
         void prewarmForApp({ pid: selectedPid, appName: selectedAppName });
       }
 
