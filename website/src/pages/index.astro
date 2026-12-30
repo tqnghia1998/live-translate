@@ -6,7 +6,9 @@ import HeroMockup from '../components/HeroMockup.astro';
 import ZoomDemoVideo from '../components/ZoomDemoVideo.astro';
 import SyncExplainer from '../components/SyncExplainer.astro';
 import PillarVisuals from '../components/PillarVisuals.astro';
+import rootPkg from '../../../package.json';
 
+const appVersion = rootPkg.version;
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 const url = (path: string) => `${base}${path}`;
 const repoUrl = 'https://github.com/tqnghia1998/live-translate';
@@ -396,7 +398,7 @@ const releaseUrl = 'https://github.com/tqnghia1998/live-translate/releases/lates
       <div class="wrap footer-inner">
         <span class="footer-brand">
           <img src={url('/icon.png')} alt="" width="20" height="20" />
-          <span>Live Translator 1.0.0</span>
+          <span>Live Translator {appVersion}</span>
         </span>
 
         <div class="footer-links">
