@@ -35,11 +35,20 @@ import {
 } from './lipSyncMath';
 import { WebAudioPlaybackEngine } from './audioEngine';
 import { isTauriRuntime, sendStickyDelay, type StickyFrameStats } from './tauriBridge';
+import { drawCroppedVideoFrame } from './videoCrop';
 
 const BACKLOG_BOOST_ON_QUEUE_MS = 750;
 const BACKLOG_BOOST_HOLD_MS = 300;
 const BACKLOG_BOOST_OFF_QUEUE_MS = 350;
 const BACKLOG_BOOST_COOLDOWN_MS = 2000;
+const TRANSLATED_VOLUME_STORAGE_KEY = 'lt.translatedVolumePct';
+export const DEFAULT_TRANSLATED_VOLUME_PCT = 65;
+
+export function translatedVolumePctToGain(pct: number): number {
+  const clamped = Math.max(10, Math.min(100, Math.round(pct)));
+  // Natural audio taper: 65% -> ~0.56 (-5 dB, matching Zoom/YouTube speech); 100% -> 1.0
+  return Math.pow(clamped / 100, 1.35);
+}
 
 export const LANG_DISPLAY_NAMES: Record<SupportedLanguage, string> = {
   en: 'English',
@@ -116,6 +125,7 @@ export interface UISnapshot {
   usage: UsageSnapshot | null;
   roomState: RoomSnapshot | null;
   preferredBgmVolumePct: number;
+  translatedVolumePct: number;
   audioSyncOffsetMs: number;
   toast: ToastMessage | null;
   needsCredentialsPrompt: { target: 'settings' | 'server' | 'room'; seq: number } | null;
@@ -201,7 +211,7 @@ interface DecodedVideoItem {
 }
 
 const DECODE_LEAD_MS = 35;
-const MAX_DECODED_QUEUE = 4;
+const MAX_DECODED_QUEUE = 6;
 const SENTENCE_END_TAIL_RE = /[.!?。！？]["'”’»）)]*$/;
 
 function createCueTrack(): SubtitleCueTrack {
@@ -362,6 +372,7 @@ export class MediaController {
   private nativeContentRect: NativeContentRectPayload | null = null;
   private captionsEnabled = true;
   private preferredBgmVolumePct = 100;
+  private translatedVolumePct = DEFAULT_TRANSLATED_VOLUME_PCT;
   private pickerOpen = false;
   private pickerActiveApp: AppInfo | null = null;
   private pickerRefreshTimer: number | null = null;
@@ -453,6 +464,8 @@ export class MediaController {
 
   constructor(api: TranslatorAPI) {
     this.api = api;
+    this.translatedVolumePct = this.loadSavedTranslatedVolumePct();
+    this.audioEngine.setTranslatedVolume(translatedVolumePctToGain(this.translatedVolumePct));
     this.cachedSnapshot = this.buildSnapshot();
     this.setupAudioEngineCallback();
     this.setupIpcSubscriptions();
@@ -518,6 +531,7 @@ export class MediaController {
       usage: this.usage,
       roomState: this.roomState,
       preferredBgmVolumePct: this.preferredBgmVolumePct,
+      translatedVolumePct: this.translatedVolumePct,
       audioSyncOffsetMs: this.lipSyncMath.getAudioSyncOffsetMs(),
       toast: this.toast,
       needsCredentialsPrompt: this.needsCredentialsPrompt,
@@ -566,8 +580,6 @@ export class MediaController {
 
   private drawFrameToCanvas(frame: VideoFrame): void {
     if (!this.videoCanvas || !this.videoCtx) return;
-    const srcW = frame.displayWidth;
-    const srcH = frame.displayHeight;
     const contentCrop =
       this.viewMode === 'cinema' &&
       this.nativeVideoActive &&
@@ -585,15 +597,7 @@ export class MediaController {
       this.viewMode === 'sticky'
         ? this.overlayLayout.crop
         : (contentCrop ?? { left: 0, top: 0, right: 0, bottom: 0 });
-    const sx = Math.max(0, Math.min(srcW - 1, Math.round(crop.left * srcW)));
-    const sy = Math.max(0, Math.min(srcH - 1, Math.round(crop.top * srcH)));
-    const sw = Math.max(1, Math.min(srcW - sx, Math.round((1 - crop.left - crop.right) * srcW)));
-    const sh = Math.max(1, Math.min(srcH - sy, Math.round((1 - crop.top - crop.bottom) * srcH)));
-    if (this.videoCanvas.width !== sw || this.videoCanvas.height !== sh) {
-      this.videoCanvas.width = sw;
-      this.videoCanvas.height = sh;
-    }
-    this.videoCtx.drawImage(frame, sx, sy, sw, sh, 0, 0, sw, sh);
+    drawCroppedVideoFrame(this.videoCanvas, this.videoCtx, frame, crop);
   }
 
   private clearLastRenderedFrame(): void {
@@ -1169,6 +1173,33 @@ export class MediaController {
     } catch (err) {
       this.showToast('error', this.formatUiError(err));
     }
+  }
+
+  private loadSavedTranslatedVolumePct(): number {
+    try {
+      const raw = window.localStorage?.getItem(TRANSLATED_VOLUME_STORAGE_KEY);
+      if (raw !== null) {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed) && parsed >= 10 && parsed <= 100) {
+          return Math.round(parsed);
+        }
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    return DEFAULT_TRANSLATED_VOLUME_PCT;
+  }
+
+  setTranslatedVolumePct(pct: number): void {
+    const clamped = Math.max(10, Math.min(100, Math.round(pct)));
+    this.translatedVolumePct = clamped;
+    this.audioEngine.setTranslatedVolume(translatedVolumePctToGain(clamped));
+    try {
+      window.localStorage?.setItem(TRANSLATED_VOLUME_STORAGE_KEY, String(clamped));
+    } catch {
+      // Ignore storage access errors
+    }
+    this.emitChange();
   }
 
   setBgmVolumePct(pct: number): void {
@@ -2648,12 +2679,7 @@ export class MediaController {
           const frameToDraw = dueItem.frame;
           this.drawFrameToCanvas(frameToDraw);
           this.clearLastRenderedFrame();
-          try {
-            this.lastRenderedFrame = frameToDraw.clone();
-          } catch {
-            this.lastRenderedFrame = null;
-          }
-          frameToDraw.close();
+          this.lastRenderedFrame = frameToDraw;
           // Skip recording a single catch-up frame after an rAF pause (>250ms, e.g. window hide/focus)
           // so stale frames never pollute `visualBiasMsEma`.
           if (rawDtMs <= 250) {
@@ -2710,8 +2736,13 @@ export class MediaController {
             this.reconfigureVideoDecoder(false);
           }
         } else {
-          const popBudget = Math.max(1, Math.min(12, 12 - this.videoDecoder.decodeQueueSize));
-          const due = this.delayQueue.popDue(now + DECODE_LEAD_MS, popBudget);
+          const freeSlots = Math.max(
+            0,
+            MAX_DECODED_QUEUE - this.decodedFrameQueue.length - this.videoDecoder.decodeQueueSize
+          );
+          const popBudget = Math.min(4, freeSlots);
+          const due =
+            popBudget > 0 ? this.delayQueue.popDue(now + DECODE_LEAD_MS, popBudget) : [];
           const currentTargetDelay = this.delayQueue.getDelayMs();
           for (const item of due) {
             if (this.decoderNeedsKeyFrame) {

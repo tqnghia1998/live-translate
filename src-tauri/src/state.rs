@@ -19,7 +19,8 @@ use crate::config::{
 use crate::media_channel::MediaBroadcaster;
 use crate::overlay::{
     apply_sticky_window_bounds, destroy_sticky_window, ensure_sticky_window,
-    get_cursor_screen_point, get_display_metrics_for_box, STICKY_WINDOW_LABEL,
+    get_cursor_screen_point, get_display_metrics_for_box, set_latency_critical_activity,
+    set_sticky_fullscreen_level, set_window_logical_bounds, STICKY_WINDOW_LABEL,
 };
 use crate::share::desktop_rooms::{DesktopRooms, RoomEvent};
 use crate::share::protocol::{validate_server_credentials, RoomInvite, ServerCredentials};
@@ -49,7 +50,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -244,6 +245,7 @@ pub struct CoreState {
     pub last_full_visible_bounds: Option<ScreenBox>,
     pub last_overlay_visible: bool,
     pub last_overlay_interactive: bool,
+    pub last_overlay_fullscreen: bool,
     pub last_overlay_layout_json: String,
     pub sticky_hover_peeking: bool,
     pub sticky_peek_outside_since_ms: i64,
@@ -497,6 +499,7 @@ impl AppState {
             last_full_visible_bounds: None,
             last_overlay_visible: false,
             last_overlay_interactive: false,
+            last_overlay_fullscreen: false,
             last_overlay_layout_json: String::new(),
             sticky_hover_peeking: false,
             sticky_peek_outside_since_ms: 0,
@@ -805,6 +808,7 @@ impl AppState {
 
     pub fn broadcast_state(&self) {
         let snap = self.core.lock().snapshot();
+        set_latency_critical_activity(snap.running && !snap.paused);
         let _ = self.app.emit("translator:state", &snap);
     }
 
@@ -2306,11 +2310,15 @@ impl AppState {
         if should_track && effective_visible {
             if let Some(b) = effective_bounds {
                 if let Ok(overlay_win) = ensure_sticky_window(&self.app) {
-                    let (need_interactive, moved, need_show) = {
+                    let (need_interactive, need_fs_level, moved, need_show) = {
                         let mut g = self.core.lock();
                         let ni = g.last_overlay_interactive != interactive;
                         if ni {
                             g.last_overlay_interactive = interactive;
+                        }
+                        let nf = g.last_overlay_fullscreen != effective_fullscreen;
+                        if nf {
+                            g.last_overlay_fullscreen = effective_fullscreen;
                         }
                         let mv = g.last_overlay_bounds != Some(b);
                         if mv {
@@ -2318,10 +2326,13 @@ impl AppState {
                         }
                         let ns = !g.last_overlay_visible;
                         g.last_overlay_visible = true;
-                        (ni, mv, ns)
+                        (ni, nf, mv, ns)
                     };
                     if need_interactive {
                         let _ = overlay_win.set_ignore_cursor_events(!interactive);
+                    }
+                    if need_fs_level {
+                        set_sticky_fullscreen_level(&overlay_win, effective_fullscreen);
                     }
                     if moved {
                         apply_sticky_window_bounds(&overlay_win, b);
@@ -2405,6 +2416,8 @@ impl AppState {
         };
 
         if let Some((pid, wid)) = target {
+            self.media.set_video_route_sticky(true);
+            self.native_video.request_keyframe();
             if cfg!(target_os = "macos") {
                 let st = self.clone();
                 self.window_tracker.start(
@@ -2425,6 +2438,10 @@ impl AppState {
     }
 
     pub fn stop_sticky_overlay_tracking(&self, destroy: bool) {
+        self.media.set_video_route_sticky(false);
+        if !destroy {
+            self.native_video.request_keyframe();
+        }
         self.window_tracker.stop();
         {
             let mut g = self.core.lock();
@@ -2441,6 +2458,7 @@ impl AppState {
             g.sticky_top_bar_outside_since_ms = 0;
             g.sticky_intro_until_ms = 0;
             g.last_overlay_interactive = false;
+            g.last_overlay_fullscreen = false;
         }
         if destroy {
             self.media.unregister(STICKY_WINDOW_LABEL);
@@ -2477,12 +2495,13 @@ impl AppState {
         let Some(main_win) = self.app.get_webview_window("main") else {
             return;
         };
-        let (prev_mode, pinned, compact_bounds, cinema_bounds) = {
+        let (prev_mode, pinned, compact_bounds, cinema_bounds, cur_top_left) = {
             let mut g = self.core.lock();
             if g.view_mode == next_mode {
                 return;
             }
             let prev = g.view_mode.clone();
+            let mut top_left = None;
             if let (Ok(pos), Ok(size), Ok(scale)) = (
                 main_win.outer_position(),
                 main_win.outer_size(),
@@ -2492,6 +2511,7 @@ impl AppState {
                 let ly = pos.y as f64 / scale;
                 let lw = size.width as f64 / scale;
                 let lh = size.height as f64 / scale;
+                top_left = Some((lx, ly));
                 if prev == "cinema" {
                     g.cinema_bounds = Some((lx, ly, lw, lh));
                 } else if prev == "audio" {
@@ -2500,7 +2520,7 @@ impl AppState {
             }
             g.view_mode = next_mode.to_string();
             g.sync_mode_enabled = next_mode != "audio";
-            (prev, g.pinned, g.compact_bounds, g.cinema_bounds)
+            (prev, g.pinned, g.compact_bounds, g.cinema_bounds, top_left)
         };
 
         self.sync_cinema_original_voice();
@@ -2541,19 +2561,27 @@ impl AppState {
         let restore_cinema = |win: &tauri::WebviewWindow| {
             let _ = win.set_min_size(Some(LogicalSize::new(680.0, 480.0)));
             if let Some((x, y, w, h)) = cinema_bounds {
-                let _ = win.set_position(LogicalPosition::new(x, y));
-                let _ = win.set_size(LogicalSize::new(w, h));
+                set_window_logical_bounds(
+                    win,
+                    ScreenBox {
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                    },
+                );
             } else if let Ok(Some(mon)) = win.current_monitor() {
                 let scale = mon.scale_factor();
                 let wa = mon.work_area();
-                let _ = win.set_position(LogicalPosition::new(
-                    wa.position.x as f64 / scale,
-                    wa.position.y as f64 / scale,
-                ));
-                let _ = win.set_size(LogicalSize::new(
-                    wa.size.width as f64 / scale,
-                    wa.size.height as f64 / scale,
-                ));
+                set_window_logical_bounds(
+                    win,
+                    ScreenBox {
+                        x: wa.position.x as f64 / scale,
+                        y: wa.position.y as f64 / scale,
+                        width: wa.size.width as f64 / scale,
+                        height: wa.size.height as f64 / scale,
+                    },
+                );
             }
         };
 
@@ -2567,7 +2595,19 @@ impl AppState {
             self.stop_sticky_overlay_tracking(false);
             let _ = main_win.set_min_size(Some(LogicalSize::new(640.0, 240.0)));
             let _ = main_win.set_always_on_top(pinned);
-            let _ = main_win.set_size(LogicalSize::new(compact_bounds.0, compact_bounds.1));
+            if let Some((x, y)) = cur_top_left {
+                set_window_logical_bounds(
+                    &main_win,
+                    ScreenBox {
+                        x,
+                        y,
+                        width: compact_bounds.0,
+                        height: compact_bounds.1,
+                    },
+                );
+            } else {
+                let _ = main_win.set_size(LogicalSize::new(compact_bounds.0, compact_bounds.1));
+            }
             let _ = main_win.show();
             let _ = main_win.set_focus();
         } else {
@@ -2630,6 +2670,7 @@ impl AppState {
 
     /// Crash-safe fail-safe cleanup: NEVER leave user's captured app muted on exit!
     pub fn emergency_fail_safe_cleanup(&self) {
+        set_latency_critical_activity(false);
         self.rooms.leave();
         if let Ok(mut tap) = self.process_tap.try_lock() {
             tap.emergency_restore_sync();

@@ -1,7 +1,11 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import type { TranslatorStateSnapshot } from '../src/preload';
 import type { RoomSnapshot } from '../src/share/desktopRooms';
-import { MediaController } from '../src/ui/mediaController';
+import {
+  DEFAULT_TRANSLATED_VOLUME_PCT,
+  MediaController,
+  translatedVolumePctToGain,
+} from '../src/ui/mediaController';
 import { LiveLipSyncMath } from '../src/ui/lipSyncMath';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -241,7 +245,7 @@ it('enables Stick to Video on macOS for Chrome, Edge, and Zoom, and rejects othe
   );
 });
 
-it('crops Zoom Cinema canvas to detected nativeContentRect and falls back to full frame when cleared', () => {
+it('crops Zoom Cinema canvas to detected nativeContentRect using WebKit-safe offset drawImage and falls back to full frame when cleared', () => {
   const drawImage = vi.fn();
   const canvas = { width: 0, height: 0 };
   const controller = Object.assign(Object.create(MediaController.prototype), {
@@ -256,13 +260,19 @@ it('crops Zoom Cinema canvas to detected nativeContentRect and falls back to ful
   const frame = { displayWidth: 2000, displayHeight: 1000 } as unknown as VideoFrame;
   controller.drawFrameToCanvas(frame);
   expect(canvas).toEqual({ width: 1600, height: 600 });
-  expect(drawImage).toHaveBeenLastCalledWith(frame, 0, 250, 1600, 600, 0, 0, 1600, 600);
+  expect(drawImage).toHaveBeenLastCalledWith(frame, 0, -250, 2000, 1000);
+
+  // Non-zero left and top crop offsets translate negatively while preserving native source size
+  controller.nativeContentRect = { left: 0.1, top: 0.2, right: 0.9, bottom: 0.8 };
+  controller.drawFrameToCanvas(frame);
+  expect(canvas).toEqual({ width: 1600, height: 600 });
+  expect(drawImage).toHaveBeenLastCalledWith(frame, -200, -200, 2000, 1000);
 
   // Without contentRect (e.g. non-Zoom app or cleared), draws full uncropped frame
   controller.nativeContentRect = null;
   controller.drawFrameToCanvas(frame);
   expect(canvas).toEqual({ width: 2000, height: 1000 });
-  expect(drawImage).toHaveBeenLastCalledWith(frame, 0, 0, 2000, 1000, 0, 0, 2000, 1000);
+  expect(drawImage).toHaveBeenLastCalledWith(frame, 0, 0, 2000, 1000);
 });
 
 it('rolls back viewMode and surfaces clean error toast when setViewMode IPC fails', async () => {
@@ -341,4 +351,14 @@ it('catches IPC failures in settings actions and cleans Electron IPC error prefi
   } finally {
     vi.useRealTimers();
   }
+});
+
+it('attenuates default translated voice gain (~-5 dB) and clamps Voice Volume updates', () => {
+  expect(DEFAULT_TRANSLATED_VOLUME_PCT).toBe(65);
+  const defaultGain = translatedVolumePctToGain(DEFAULT_TRANSLATED_VOLUME_PCT);
+  expect(defaultGain).toBeGreaterThan(0.5);
+  expect(defaultGain).toBeLessThan(0.62);
+  expect(translatedVolumePctToGain(100)).toBeCloseTo(1.0, 5);
+  expect(translatedVolumePctToGain(5)).toBeCloseTo(translatedVolumePctToGain(10), 5);
+  expect(translatedVolumePctToGain(150)).toBeCloseTo(1.0, 5);
 });

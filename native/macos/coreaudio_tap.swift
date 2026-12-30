@@ -463,8 +463,10 @@ func getDefaultOutputLatencyInfo() -> (latencyMs: Int, transport: String, device
     let isAirPlay = transportType == kAudioDeviceTransportTypeAirPlay
 
     if isBluetooth {
-        // Bluetooth A2DP wireless codec + AirPods DSP adds ~185ms end-to-end latency beyond HAL frames
-        return (max(halMs, 185), "bluetooth", deviceName)
+        // Bluetooth A2DP stereo (sr >= 44.1kHz) adds ~185ms codec + AirPods DSP latency;
+        // HFP/eSCO call mode (sr <= 24kHz, e.g. AirPods mic active in Zoom) runs at ~65ms.
+        let btFloorMs = sr <= 24000 ? 65 : 185
+        return (max(halMs, btFloorMs), "bluetooth", deviceName)
     }
     if isAirPlay {
         return (max(halMs, 250), "airplay", deviceName)
@@ -487,6 +489,7 @@ final class ProcessTapController: @unchecked Sendable {
     private var ioProcID: AudioDeviceIOProcID?
     private var processListListenerBlock: AudioObjectPropertyListenerBlock?
     private var defaultOutputListenerBlock: AudioObjectPropertyListenerBlock?
+    private var tapListListenerBlock: AudioObjectPropertyListenerBlock?
 
     private var currentSampleRate: Double = 48000
     private var currentChannels: UInt32 = 2
@@ -519,9 +522,11 @@ final class ProcessTapController: @unchecked Sendable {
         // 2. Build Process Tap + Aggregate Device + IOProc
         try buildTapAndAggregateDeviceLocked(objectIDs: initialObjectIDs)
 
-        // 3. Watch for new child processes AND default output route switches (Speakers <-> AirPods)
+        // 3. Watch for new child processes, output route switches (Speakers <-> AirPods),
+        //    and external system-audio taps (screen recorders) that can disturb CoreAudio mute state
         installProcessListListener()
         installDefaultOutputListener()
+        installTapListListener()
 
         // If no audio process existed yet when Start was clicked, poll lightly every 250ms
         // so we rebuild the tap the instant the target app opens its first audio stream!
@@ -802,6 +807,35 @@ final class ProcessTapController: @unchecked Sendable {
         )
     }
 
+    private func installTapListListener() {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyTapList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            // macOS CoreAudio quirk: when another app (e.g. Screen Recording / CleanShot) creates
+            // or tears down a system-audio tap, an existing `.muted` tap can lose its mute state
+            // on the output device until kAudioTapPropertyDescription is re-applied.
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                guard let self else { return }
+                self.stateLock.lock()
+                let shouldReapply = !self.isStopped && self.isMuted && self.tapID != kAudioObjectUnknown
+                self.stateLock.unlock()
+                if shouldReapply {
+                    self.reapplyTapDescription(emitChangeEvent: false)
+                }
+            }
+        }
+        self.tapListListenerBlock = block
+        AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            DispatchQueue.global(qos: .utility),
+            block
+        )
+    }
+
     private func rebuildTapOnRouteChange() {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -1011,6 +1045,8 @@ final class ProcessTapController: @unchecked Sendable {
         processListListenerBlock = nil
         let outListener = defaultOutputListenerBlock
         defaultOutputListenerBlock = nil
+        let tapListener = tapListListenerBlock
+        tapListListenerBlock = nil
 
         // Fail-safe: explicitly unmute BEFORE destroying tap or waiting on property listeners
         if tapID != kAudioObjectUnknown, let desc = tapDescription {
@@ -1061,6 +1097,20 @@ final class ProcessTapController: @unchecked Sendable {
         if let block = outListener {
             var address = AudioObjectPropertyAddress(
                 mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &address,
+                DispatchQueue.global(qos: .utility),
+                block
+            )
+        }
+
+        if let block = tapListener {
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyTapList,
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
             )

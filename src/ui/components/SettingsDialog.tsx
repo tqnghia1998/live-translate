@@ -141,7 +141,16 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   focusServerSeq = 0,
   focusRoomSeq = 0,
 }) => {
-  const { state, usage, roomState, viewMode, captionsEnabled, preferredBgmVolumePct, audioSyncOffsetMs } = snapshot;
+  const {
+    state,
+    usage,
+    roomState,
+    viewMode,
+    captionsEnabled,
+    preferredBgmVolumePct,
+    translatedVolumePct,
+    audioSyncOffsetMs,
+  } = snapshot;
 
   const [engineSource, setEngineSource] = useState<EngineMode>('local');
   const [roomInvite, setRoomInvite] = useState('');
@@ -761,6 +770,26 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   'Play translated speech',
                   state?.playback.playTranslatedVoice !== false,
                   (checked) => void controller.setPlayTranslatedVoice(checked)
+                )}
+                {state?.playback.playTranslatedVoice !== false && (
+                  <Flex direction="column" gap="2">
+                    <Flex align="center" justify="between">
+                      <Text size="2" color="gray">
+                        Voice Volume
+                      </Text>
+                      <Text size="1" color="gray" className="tabular-nums">
+                        {translatedVolumePct}%
+                      </Text>
+                    </Flex>
+                    <Slider
+                      size="1"
+                      min={10}
+                      max={100}
+                      step={1}
+                      value={[translatedVolumePct]}
+                      onValueChange={([val]) => controller.setTranslatedVolumePct(val)}
+                    />
+                  </Flex>
                 )}
                 {renderSwitchRow(
                   'Multi-Speaker Voices',

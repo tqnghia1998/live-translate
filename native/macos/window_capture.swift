@@ -102,6 +102,12 @@ final class AnnexBH264Encoder: @unchecked Sendable {
 
     private var forceNextKeyFrame = false
 
+    func requestKeyFrame() {
+        pendingLock.lock()
+        forceNextKeyFrame = true
+        pendingLock.unlock()
+    }
+
     func encode(pixelBuffer: CVPixelBuffer, pts: CMTime, capturedEpochMs: Int64) {
         guard !stopped, let sess = session else { return }
         let idx = frameIndex
@@ -722,23 +728,24 @@ final class WindowCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
         self.detectContentRect = detectContentRect
     }
 
+    private static func screenForCGWindowRect(_ frame: CGRect) -> NSScreen? {
+        // CGWindowBounds uses CoreGraphics top-left coordinates; NSScreen.frame uses AppKit bottom-left coordinates.
+        let mainHeight = CGDisplayBounds(CGMainDisplayID()).height
+        let appKitCenter = CGPoint(x: frame.midX, y: mainHeight - frame.midY)
+        return NSScreen.screens.first(where: { $0.frame.contains(appKitCenter) })
+    }
+
     private static func displayScaleForRect(_ frame: CGRect) -> Double {
-        let center = CGPoint(x: frame.midX, y: frame.midY)
-        for screen in NSScreen.screens {
-            if screen.frame.contains(center) {
-                return max(1.0, min(2.0, Double(screen.backingScaleFactor)))
-            }
+        if let screen = screenForCGWindowRect(frame) {
+            return max(1.0, min(2.0, Double(screen.backingScaleFactor)))
         }
         return max(1.0, min(2.0, Double(NSScreen.main?.backingScaleFactor ?? 2.0)))
     }
 
     private static func displayMaxFpsForRect(_ frame: CGRect) -> Int32 {
         // Cap at 60fps even on 120Hz ProMotion displays (video/calls are 24-60fps; 120fps doubles CPU/IPC for duplicate frames)
-        let center = CGPoint(x: frame.midX, y: frame.midY)
-        for screen in NSScreen.screens {
-            if screen.frame.contains(center) {
-                return Int32(max(30, min(60, screen.maximumFramesPerSecond)))
-            }
+        if let screen = screenForCGWindowRect(frame) {
+            return Int32(max(30, min(60, screen.maximumFramesPerSecond)))
         }
         let mainFps = NSScreen.main?.maximumFramesPerSecond ?? 60
         return Int32(max(30, min(60, mainFps)))
@@ -948,6 +955,12 @@ final class WindowCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
             emitEvent(["type": "error", "message": error.localizedDescription])
             stop()
             Darwin.exit(1)
+        }
+    }
+
+    func requestKeyFrame() {
+        sampleQueue.async { [weak self] in
+            self?.encoder?.requestKeyFrame()
         }
     }
 
@@ -1238,11 +1251,14 @@ struct WindowCaptureCLI {
             sources.append(src)
         }
 
-        // Exit cleanly when parent closes stdin or sends STOP
+        // Handle control commands on stdin (KEYFRAME for instant Sticky/Cinema switch, STOP/EOF to exit)
         DispatchQueue.global(qos: .userInitiated).async {
             while let line = readLine(strippingNewline: true) {
-                if line.trimmingCharacters(in: .whitespacesAndNewlines) == "STOP" {
+                let cmd = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if cmd == "STOP" {
                     cleanupAndExit()
+                } else if cmd == "KEYFRAME" {
+                    controller.requestKeyFrame()
                 }
             }
             cleanupAndExit()

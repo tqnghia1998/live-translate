@@ -104,7 +104,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   return (
     <header className="app-topbar" data-tauri-drag-region>
       {/* Left: Source selector */}
-      <Flex align="center" gap="2" minWidth="0" className="app-topbar-left">
+      <Flex align="center" gap="2" minWidth="0" className="app-topbar-left" data-tauri-drag-region>
         <SourcePicker
           controller={controller}
           snapshot={snapshot}

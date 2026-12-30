@@ -111,47 +111,137 @@ export function onStickyDelay(cb: (delayMs: number) => void): () => void {
   return subscribeTauriEvent<number>('sticky:delay', cb);
 }
 
+export function onStickyOverlayLayout(cb: (payload: OverlayLayoutPayload) => void): () => void {
+  return subscribeTauriEvent<OverlayLayoutPayload>('overlay:layout', cb);
+}
+
 export function onStickyAction(cb: (payload: StickyActionPayload) => void): () => void {
   return subscribeTauriEvent<StickyActionPayload>('sticky:action', cb);
+}
+
+interface MediaWsEndpoint {
+  port: number;
+  token: string;
+}
+
+let mediaWsEndpointPromise: Promise<MediaWsEndpoint> | null = null;
+
+function getMediaWsEndpoint(): Promise<MediaWsEndpoint> {
+  if (!mediaWsEndpointPromise) {
+    mediaWsEndpointPromise = invoke<MediaWsEndpoint>('get_media_ws_endpoint').catch((err) => {
+      mediaWsEndpointPromise = null;
+      throw err;
+    });
+  }
+  return mediaWsEndpointPromise;
+}
+
+function connectLoopbackBinaryStream(
+  kind: 'audio' | 'video',
+  label: 'main' | 'sticky-overlay',
+  onBytes: (bytes: Uint8Array) => void,
+  fallbackCommand: 'attach_media_channel' | 'attach_video_channel'
+): () => void {
+  let active = true;
+  let ws: WebSocket | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let fallbackAttached = false;
+
+  const attachChannelFallback = () => {
+    if (fallbackAttached || !active) return;
+    fallbackAttached = true;
+    const channel = new Channel<ArrayBuffer | Uint8Array>();
+    channel.onmessage = (raw) => {
+      if (!active) return;
+      const bytes = toUint8Array(raw);
+      if (bytes) onBytes(bytes);
+    };
+    void invoke(fallbackCommand, { channel }).catch((err) => {
+      console.error(`[TauriBridge] Failed to attach fallback ${kind} channel:`, err);
+    });
+  };
+
+  const openSocket = () => {
+    if (!active) return;
+    void getMediaWsEndpoint()
+      .then((ep) => {
+        if (!active) return;
+        const url = `ws://127.0.0.1:${ep.port}/${ep.token}/${kind}/${label}`;
+        const sock = new WebSocket(url);
+        sock.binaryType = 'arraybuffer';
+        ws = sock;
+        sock.onmessage = (ev) => {
+          if (!active) return;
+          const bytes = toUint8Array(ev.data);
+          if (bytes) onBytes(bytes);
+        };
+        sock.onerror = () => {
+          // Close handler will trigger reconnect or fallback
+        };
+        sock.onclose = () => {
+          if (ws === sock) ws = null;
+          if (!active) return;
+          reconnectTimer = setTimeout(openSocket, 250);
+        };
+      })
+      .catch(() => {
+        attachChannelFallback();
+      });
+  };
+
+  openSocket();
+
+  return () => {
+    active = false;
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (ws) {
+      try {
+        ws.close();
+      } catch {
+        // Ignore close error
+      }
+      ws = null;
+    }
+  };
 }
 
 export function attachStickyVideoChannel(
   onFrame: (frame: NativeVideoFramePayload) => void
 ): () => void {
-  let active = true;
-  const channel = new Channel<ArrayBuffer | Uint8Array>();
-  channel.onmessage = (raw) => {
-    if (!active) return;
-    const bytes = toUint8Array(raw);
-    if (!bytes || bytes.byteLength < 18) return;
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const tag = bytes[0];
-    if (tag === TAG_NATIVE_VIDEO_FRAME && bytes.byteLength > 18) {
-      const timestampUs = Number(view.getBigInt64(1, true));
-      const capturedAtMs = Number(view.getBigInt64(9, true));
-      const isKeyFrame = bytes[17] === 1;
-      onFrame({
-        data: bytes.subarray(18),
-        timestampUs,
-        capturedAtMs,
-        isKeyFrame,
-      });
-    } else if (tag === TAG_YOUTUBE_VIDEO_FRAME && bytes.byteLength > 26) {
-      const timestampUs = Number(view.getBigInt64(9, true));
-      const capturedAtMs = Number(view.getBigInt64(17, true));
-      const isKeyFrame = bytes[25] === 1;
-      onFrame({
-        data: bytes.subarray(26),
-        timestampUs,
-        capturedAtMs,
-        isKeyFrame,
-      });
-    }
-  };
-  void invoke('attach_video_channel', { channel }).catch(() => {});
-  return () => {
-    active = false;
-  };
+  return connectLoopbackBinaryStream(
+    'video',
+    'sticky-overlay',
+    (bytes) => {
+      if (bytes.byteLength < 18) return;
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const tag = bytes[0];
+      if (tag === TAG_NATIVE_VIDEO_FRAME && bytes.byteLength > 18) {
+        const timestampUs = Number(view.getBigInt64(1, true));
+        const capturedAtMs = Number(view.getBigInt64(9, true));
+        const isKeyFrame = bytes[17] === 1;
+        onFrame({
+          data: bytes.subarray(18),
+          timestampUs,
+          capturedAtMs,
+          isKeyFrame,
+        });
+      } else if (tag === TAG_YOUTUBE_VIDEO_FRAME && bytes.byteLength > 26) {
+        const timestampUs = Number(view.getBigInt64(9, true));
+        const capturedAtMs = Number(view.getBigInt64(17, true));
+        const isKeyFrame = bytes[25] === 1;
+        onFrame({
+          data: bytes.subarray(26),
+          timestampUs,
+          capturedAtMs,
+          isKeyFrame,
+        });
+      }
+    },
+    'attach_video_channel'
+  );
 }
 
 export function createTauriTranslatorAPI(): TranslatorAPI {
@@ -163,111 +253,110 @@ export function createTauriTranslatorAPI(): TranslatorAPI {
     (e: { runId: number; frame: NativeVideoFramePayload }) => void
   >();
 
-  // Dedicated audio channel so 60fps H.264 video packets never head-of-line block translated speech or BGM
-  const audioChannel = new Channel<ArrayBuffer | Uint8Array>();
-  audioChannel.onmessage = (raw) => {
-    const bytes = toUint8Array(raw);
-    if (!bytes || bytes.byteLength < 2) return;
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const tag = bytes[0];
+  // Dedicated low-latency loopback binary WebSocket for audio (bypasses Tauri Channel eval/fetch)
+  connectLoopbackBinaryStream(
+    'audio',
+    'main',
+    (bytes) => {
+      if (bytes.byteLength < 2) return;
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const tag = bytes[0];
 
-    if (tag === TAG_TRANSLATED_AUDIO && bytes.byteLength >= 5) {
-      const metaLen = view.getUint32(1, true);
-      if (5 + metaLen > bytes.byteLength) return;
-      try {
-        const meta = JSON.parse(
-          textDecoder.decode(bytes.subarray(5, 5 + metaLen))
-        ) as {
-          direction: SingleDirection;
-          streamId?: string | null;
-          isFirstChunk?: boolean;
-          text?: string | null;
-          latencyMs?: number | null;
+      if (tag === TAG_TRANSLATED_AUDIO && bytes.byteLength >= 5) {
+        const metaLen = view.getUint32(1, true);
+        if (5 + metaLen > bytes.byteLength) return;
+        try {
+          const meta = JSON.parse(
+            textDecoder.decode(bytes.subarray(5, 5 + metaLen))
+          ) as {
+            direction: SingleDirection;
+            streamId?: string | null;
+            isFirstChunk?: boolean;
+            text?: string | null;
+            latencyMs?: number | null;
+          };
+          const payload: TranslatedAudioPayload = {
+            pcm24k: bytes.subarray(5 + metaLen),
+            direction: meta.direction,
+            ...(meta.streamId ? { streamId: meta.streamId } : {}),
+            ...(meta.isFirstChunk !== undefined ? { isFirstChunk: meta.isFirstChunk } : {}),
+            ...(meta.text ? { text: meta.text } : {}),
+            ...(typeof meta.latencyMs === 'number' ? { latencyMs: meta.latencyMs } : {}),
+          };
+          for (const cb of translatedAudioListeners) cb(payload);
+        } catch {
+          // Ignore malformed meta
+        }
+      } else if (tag === TAG_BGM_AUDIO && bytes.byteLength > 25) {
+        const sampleRate = view.getUint32(1, true);
+        const channels = view.getUint32(5, true);
+        const gain = view.getFloat64(9, true);
+        const capturedAtMs = view.getFloat64(17, true);
+        const payload: BgmAudioPayload = {
+          pcmFloat32: bytes.subarray(25),
+          sampleRate,
+          channels,
+          gain,
+          capturedAtMs,
         };
-        const payload: TranslatedAudioPayload = {
-          pcm24k: bytes.subarray(5 + metaLen),
-          direction: meta.direction,
-          ...(meta.streamId ? { streamId: meta.streamId } : {}),
-          ...(meta.isFirstChunk !== undefined ? { isFirstChunk: meta.isFirstChunk } : {}),
-          ...(meta.text ? { text: meta.text } : {}),
-          ...(typeof meta.latencyMs === 'number' ? { latencyMs: meta.latencyMs } : {}),
+        for (const cb of bgmAudioListeners) cb(payload);
+      } else if (tag === TAG_RAW_AUDIO && bytes.byteLength > 18) {
+        const sampleRate = view.getUint32(1, true);
+        const channels = view.getUint32(5, true);
+        const format: 'f32le' | 's16le' = bytes[9] === 1 ? 's16le' : 'f32le';
+        const endWallMs = view.getFloat64(10, true);
+        const payload: RawPassthroughAudioPayload = {
+          pcmBytes: bytes.subarray(18),
+          sampleRate,
+          channels,
+          format,
+          endWallMs,
         };
-        for (const cb of translatedAudioListeners) cb(payload);
-      } catch {
-        // Ignore malformed meta
+        for (const cb of rawAudioListeners) cb(payload);
       }
-    } else if (tag === TAG_BGM_AUDIO && bytes.byteLength > 25) {
-      const sampleRate = view.getUint32(1, true);
-      const channels = view.getUint32(5, true);
-      const gain = view.getFloat64(9, true);
-      const capturedAtMs = view.getFloat64(17, true);
-      const payload: BgmAudioPayload = {
-        pcmFloat32: bytes.subarray(25),
-        sampleRate,
-        channels,
-        gain,
-        capturedAtMs,
-      };
-      for (const cb of bgmAudioListeners) cb(payload);
-    } else if (tag === TAG_RAW_AUDIO && bytes.byteLength > 18) {
-      const sampleRate = view.getUint32(1, true);
-      const channels = view.getUint32(5, true);
-      const format: 'f32le' | 's16le' = bytes[9] === 1 ? 's16le' : 'f32le';
-      const endWallMs = view.getFloat64(10, true);
-      const payload: RawPassthroughAudioPayload = {
-        pcmBytes: bytes.subarray(18),
-        sampleRate,
-        channels,
-        format,
-        endWallMs,
-      };
-      for (const cb of rawAudioListeners) cb(payload);
-    }
-  };
+    },
+    'attach_media_channel'
+  );
 
-  // Dedicated video channel (receives H.264 frames in Cinema mode; bypassed when Sticky overlay owns video)
-  const videoChannel = new Channel<ArrayBuffer | Uint8Array>();
-  videoChannel.onmessage = (raw) => {
-    const bytes = toUint8Array(raw);
-    if (!bytes || bytes.byteLength < 18) return;
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const tag = bytes[0];
+  // Dedicated loopback binary WebSocket for 60fps H.264 video (Cinema mode; bypassed while Sticky owns video)
+  connectLoopbackBinaryStream(
+    'video',
+    'main',
+    (bytes) => {
+      if (bytes.byteLength < 18) return;
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const tag = bytes[0];
 
-    if (tag === TAG_NATIVE_VIDEO_FRAME && bytes.byteLength > 18) {
-      const timestampUs = Number(view.getBigInt64(1, true));
-      const capturedAtMs = Number(view.getBigInt64(9, true));
-      const isKeyFrame = bytes[17] === 1;
-      const frame: NativeVideoFramePayload = {
-        data: bytes.subarray(18),
-        timestampUs,
-        capturedAtMs,
-        isKeyFrame,
-      };
-      for (const cb of nativeVideoListeners) cb(frame);
-    } else if (tag === TAG_YOUTUBE_VIDEO_FRAME && bytes.byteLength > 26) {
-      const runId = Number(view.getBigInt64(1, true));
-      const timestampUs = Number(view.getBigInt64(9, true));
-      const capturedAtMs = Number(view.getBigInt64(17, true));
-      const isKeyFrame = bytes[25] === 1;
-      const event = {
-        runId,
-        frame: {
-          data: bytes.subarray(26),
+      if (tag === TAG_NATIVE_VIDEO_FRAME && bytes.byteLength > 18) {
+        const timestampUs = Number(view.getBigInt64(1, true));
+        const capturedAtMs = Number(view.getBigInt64(9, true));
+        const isKeyFrame = bytes[17] === 1;
+        const frame: NativeVideoFramePayload = {
+          data: bytes.subarray(18),
           timestampUs,
           capturedAtMs,
           isKeyFrame,
-        },
-      };
-      for (const cb of youtubeFrameListeners) cb(event);
-    }
-  };
-
-  void invoke('attach_media_channel', { channel: audioChannel }).catch((err) => {
-    console.error('[TauriBridge] Failed to attach binary audio channel:', err);
-  });
-  void invoke('attach_video_channel', { channel: videoChannel }).catch((err) => {
-    console.error('[TauriBridge] Failed to attach binary video channel:', err);
-  });
+        };
+        for (const cb of nativeVideoListeners) cb(frame);
+      } else if (tag === TAG_YOUTUBE_VIDEO_FRAME && bytes.byteLength > 26) {
+        const runId = Number(view.getBigInt64(1, true));
+        const timestampUs = Number(view.getBigInt64(9, true));
+        const capturedAtMs = Number(view.getBigInt64(17, true));
+        const isKeyFrame = bytes[25] === 1;
+        const event = {
+          runId,
+          frame: {
+            data: bytes.subarray(26),
+            timestampUs,
+            capturedAtMs,
+            isKeyFrame,
+          },
+        };
+        for (const cb of youtubeFrameListeners) cb(event);
+      }
+    },
+    'attach_video_channel'
+  );
 
   const addSetListener = <T>(set: Set<(v: T) => void>, cb: (v: T) => void): (() => void) => {
     set.add(cb);

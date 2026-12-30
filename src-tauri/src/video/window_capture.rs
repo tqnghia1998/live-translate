@@ -472,6 +472,16 @@ impl NativeWindowCapture {
         }
     }
 
+    pub fn request_keyframe(&self) {
+        let guard = self.active.lock();
+        if let Some(cap) = guard.as_ref() {
+            if let Some(stdin) = cap.stdin.lock().as_mut() {
+                let _ = stdin.write_all(b"KEYFRAME\n");
+                let _ = stdin.flush();
+            }
+        }
+    }
+
     pub fn stop_capture(&self) {
         let Some(cap) = self.active.lock().take() else {
             return;

@@ -138,6 +138,13 @@ pub struct SetCredentialsParams {
 }
 
 #[tauri::command]
+pub async fn get_media_ws_endpoint(
+    state: State<'_, AppState>,
+) -> Result<crate::media_channel::MediaWsEndpoint, String> {
+    state.media.ensure_ws_server().await
+}
+
+#[tauri::command]
 pub fn attach_media_channel(
     window: Window,
     state: State<'_, AppState>,
@@ -171,6 +178,19 @@ pub fn sticky_sync_delay(state: State<'_, AppState>, delay_ms: f64) {
 
 #[tauri::command]
 pub fn sticky_action(state: State<'_, AppState>, payload: serde_json::Value) {
+    if payload.get("type").and_then(|v| v.as_str()) == Some("ready") {
+        let latest_layout = {
+            let g = state.core.lock();
+            if !g.last_overlay_layout_json.is_empty() {
+                serde_json::from_str::<serde_json::Value>(&g.last_overlay_layout_json).ok()
+            } else {
+                None
+            }
+        };
+        if let Some(layout) = latest_layout {
+            let _ = state.app.emit_to(STICKY_WINDOW_LABEL, "overlay:layout", layout);
+        }
+    }
     let _ = state.app.emit_to("main", "sticky:action", payload);
 }
 

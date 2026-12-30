@@ -199,6 +199,20 @@ function disconnectActivePort(notifyEnded = false) {
   }
 }
 
+function scheduleFastReconnect(delaysMs) {
+  if (!delaysMs.length || reconnectTimer) return;
+  const [nextDelay, ...rest] = delaysMs;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (phase === 'ready' && socket?.readyState === WebSocket.OPEN) return;
+    void ensureSocket(true).then((ok) => {
+      if (!ok && rest.length > 0) {
+        scheduleFastReconnect(rest);
+      }
+    });
+  }, nextDelay);
+}
+
 async function ensureSocket(force = false) {
   if (phase === 'ready' && socket?.readyState === WebSocket.OPEN) {
     return true;
@@ -288,12 +302,7 @@ async function ensureSocket(force = false) {
             consecutiveFailures = 0;
             saveBackoffState();
             ensureSyncAlarm();
-            if (!reconnectTimer) {
-              reconnectTimer = setTimeout(() => {
-                reconnectTimer = null;
-                void ensureSocket();
-              }, 3_000);
-            }
+            scheduleFastReconnect([2_000, 3_000, 5_000]);
           }
         };
 

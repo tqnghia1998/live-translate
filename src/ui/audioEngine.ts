@@ -51,15 +51,19 @@ export class WebAudioPlaybackEngine {
   private bgTargetDelayMs = 25;
   private bgLastSentDelayMs = -1;
   private bgTargetGain = 0;
+  // Default ~-5 dB (0.56 linear) so studio-mastered TTS (~-14 LUFS) matches Zoom/YouTube speech
+  // levels (~-19 LUFS) instead of blasting full-scale 0 dBFS into headphones/AirPods.
+  private translatedVolume = 0.56;
 
   setQueueDepthCallback(cb: (info: WorkletQueueTelemetry) => void): void {
     this.onQueueDepth = cb;
   }
 
-  /** Pre-load BOTH speech & BGM AudioWorklets on Start so Chunk #1 has 0ms init pileup */
+  /** Pre-load the 24kHz speech AudioWorklet on Start so Chunk #1 has 0ms init pileup.
+   *  Keep `bgmCtx` lazy until BGM or same-language raw passthrough actually arrives so
+   *  Bluetooth AirPods in 24kHz HFP mode (Zoom) don't run an unnecessary second 48kHz stream. */
   warmUp(): void {
     this.ensureTranslatedWorklet();
-    this.ensureBgWorklet(this.bgmSampleRate);
   }
 
   /**
@@ -76,19 +80,20 @@ export class WebAudioPlaybackEngine {
       window.clearTimeout(this.bufferingGateTimer);
       this.bufferingGateTimer = null;
     }
-    const target = gated ? 0.0 : 1.0;
+    const targetTranslated = gated ? 0.0 : this.translatedVolume;
+    const targetBgm = gated ? 0.0 : 1.0;
     const rampSec = gated ? 0.01 : 0.025;
     if (this.translatedCtx && this.translatedGain) {
       const now = this.translatedCtx.currentTime;
       this.translatedGain.gain.cancelScheduledValues(now);
       this.translatedGain.gain.setValueAtTime(this.translatedGain.gain.value, now);
-      this.translatedGain.gain.linearRampToValueAtTime(target, now + rampSec);
+      this.translatedGain.gain.linearRampToValueAtTime(targetTranslated, now + rampSec);
     }
     if (this.bgmCtx && this.bgmGain) {
       const now = this.bgmCtx.currentTime;
       this.bgmGain.gain.cancelScheduledValues(now);
       this.bgmGain.gain.setValueAtTime(this.bgmGain.gain.value, now);
-      this.bgmGain.gain.linearRampToValueAtTime(target, now + rampSec);
+      this.bgmGain.gain.linearRampToValueAtTime(targetBgm, now + rampSec);
     }
     if (gated) {
       this.bufferingGateTimer = window.setTimeout(() => {
@@ -124,7 +129,7 @@ export class WebAudioPlaybackEngine {
         latencyHint: 'playback',
       });
       this.translatedGain = this.translatedCtx.createGain();
-      this.translatedGain.gain.value = this.videoBufferingGated ? 0.0 : 1.0;
+      this.translatedGain.gain.value = this.videoBufferingGated ? 0.0 : this.translatedVolume;
       this.translatedGain.connect(this.translatedCtx.destination);
     }
     if (this.translatedCtx.state === 'suspended') {
@@ -292,6 +297,17 @@ export class WebAudioPlaybackEngine {
     ) {
       this.bgLastSentDelayMs = clamped;
       this.bgWorkletNode.port.postMessage({ type: 'config', delayMs: clamped });
+    }
+  }
+
+  setTranslatedVolume(gain: number): void {
+    const clamped = Number.isFinite(gain) ? Math.max(0.05, Math.min(1.0, gain)) : 0.56;
+    this.translatedVolume = clamped;
+    if (this.translatedCtx && this.translatedGain && !this.videoBufferingGated) {
+      const now = this.translatedCtx.currentTime;
+      this.translatedGain.gain.cancelScheduledValues(now);
+      this.translatedGain.gain.setValueAtTime(this.translatedGain.gain.value, now);
+      this.translatedGain.gain.linearRampToValueAtTime(clamped, now + 0.02);
     }
   }
 

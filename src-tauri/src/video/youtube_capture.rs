@@ -253,7 +253,11 @@ fn copy_dir_without_local_json(src: &Path, dst: &Path) -> std::io::Result<()> {
         if src_path.is_dir() {
             copy_dir_without_local_json(&src_path, &dst_path)?;
         } else {
-            fs::copy(&src_path, &dst_path)?;
+            let src_bytes = fs::read(&src_path)?;
+            let unchanged = fs::read(&dst_path).map_or(false, |dst_bytes| dst_bytes == src_bytes);
+            if !unchanged {
+                fs::write(&dst_path, src_bytes)?;
+            }
         }
     }
     Ok(())

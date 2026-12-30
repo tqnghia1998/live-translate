@@ -564,6 +564,23 @@ pub fn compute_sticky_overlay_layout(
 mod tests {
     use super::*;
 
+    fn mac_display() -> DisplayMetrics {
+        DisplayMetrics {
+            bounds: ScreenBox {
+                x: 0.0,
+                y: 0.0,
+                width: 2056.0,
+                height: 1329.0,
+            },
+            work_area: ScreenBox {
+                x: 0.0,
+                y: 39.0,
+                width: 2056.0,
+                height: 1204.0,
+            },
+        }
+    }
+
     #[test]
     fn computes_exact_union_area_without_double_counting() {
         let target = ScreenBox { x: 0.0, y: 0.0, width: 100.0, height: 100.0 };
@@ -573,5 +590,117 @@ mod tests {
         ];
         // Union is 100 x 60 = 6000 (not 7200)
         assert!((occluded_union_area(target, &occs) - 6000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn native_zoom_window_crops_to_content_rect_and_anchors_exact_top_left() {
+        let tracked = vec![TrackedWindowInfo {
+            window_id: 25303,
+            x: 0.0,
+            y: 39.0,
+            width: 2056.0,
+            height: 1203.0,
+            occluders: vec![],
+        }];
+        let content_rect = NativeContentRect {
+            left: 0.0,
+            top: 0.2444,
+            right: 0.8222,
+            bottom: 0.8093,
+        };
+        let layout = compute_native_window_sticky_layout(
+            Some(&tracked),
+            Some(25303),
+            Some(mac_display()),
+            false,
+            Some(content_rect),
+            ZOOM_HOVER_PEEK_BOTTOM_PX,
+        );
+        assert!(layout.visible);
+        assert!(!layout.is_fullscreen);
+        let b = layout.bounds.unwrap();
+        // Top must be window.y + content_rect.top * window.height (39 + 294 = 333), NEVER 0
+        assert_eq!(b.x, 0.0);
+        assert_eq!(b.y, 333.0);
+        assert_eq!(b.width, 1690.0);
+        assert_eq!(b.height, 680.0);
+        assert!((layout.crop.left - 0.0).abs() < 1e-3);
+        assert!((layout.crop.top - 0.2444).abs() < 1e-3);
+        assert!((layout.crop.right - 0.1778).abs() < 1e-3);
+        assert!((layout.crop.bottom - 0.1907).abs() < 1e-3);
+    }
+
+    #[test]
+    fn native_zoom_fullscreen_hides_titlebar_inset_and_hover_peek_keeps_top_fixed() {
+        let tracked = vec![TrackedWindowInfo {
+            window_id: 99,
+            x: 0.0,
+            y: 39.0, // macOS notch fullscreen starts at work_area.y
+            width: 2056.0,
+            height: 1290.0,
+            occluders: vec![],
+        }];
+        let full_stage = NativeContentRect {
+            left: 0.0,
+            top: 0.0,
+            right: 0.82,
+            bottom: 1.0,
+        };
+        let normal = compute_native_window_sticky_layout(
+            Some(&tracked),
+            Some(99),
+            Some(mac_display()),
+            false,
+            Some(full_stage),
+            ZOOM_HOVER_PEEK_BOTTOM_PX,
+        );
+        assert!(normal.visible);
+        assert!(normal.is_fullscreen);
+        let nb = normal.bounds.unwrap();
+        assert_eq!(nb.y, 39.0);
+        assert_eq!(nb.height, 1290.0);
+
+        let peeking = compute_native_window_sticky_layout(
+            Some(&tracked),
+            Some(99),
+            Some(mac_display()),
+            true,
+            Some(full_stage),
+            ZOOM_HOVER_PEEK_BOTTOM_PX,
+        );
+        assert!(peeking.visible);
+        assert!(peeking.hover_peeking);
+        let pb = peeking.bounds.unwrap();
+        // Top edge stays pinned while bottom shrinks by ZOOM_HOVER_PEEK_BOTTOM_PX
+        assert_eq!(pb.y, nb.y);
+        assert_eq!(pb.height, nb.height - ZOOM_HOVER_PEEK_BOTTOM_PX);
+        assert!(peeking.crop.bottom > normal.crop.bottom);
+    }
+
+    #[test]
+    fn native_zoom_hides_when_occluded_by_another_window() {
+        let tracked = vec![TrackedWindowInfo {
+            window_id: 7,
+            x: 100.0,
+            y: 100.0,
+            width: 1000.0,
+            height: 600.0,
+            occluders: vec![ScreenBox {
+                x: 100.0,
+                y: 100.0,
+                width: 400.0,
+                height: 300.0,
+            }],
+        }];
+        let layout = compute_native_window_sticky_layout(
+            Some(&tracked),
+            Some(7),
+            Some(mac_display()),
+            false,
+            None,
+            ZOOM_HOVER_PEEK_BOTTOM_PX,
+        );
+        assert!(!layout.visible);
+        assert!(layout.occluded);
     }
 }

@@ -83,14 +83,15 @@ pub fn run() {
                 if let Ok(Some(mon)) = main_win.current_monitor() {
                     let scale = mon.scale_factor();
                     let wa = mon.work_area();
-                    let _ = main_win.set_position(tauri::LogicalPosition::new(
-                        wa.position.x as f64 / scale,
-                        wa.position.y as f64 / scale,
-                    ));
-                    let _ = main_win.set_size(tauri::LogicalSize::new(
-                        wa.size.width as f64 / scale,
-                        wa.size.height as f64 / scale,
-                    ));
+                    overlay::set_window_logical_bounds(
+                        &main_win,
+                        video::window_capture::ScreenBox {
+                            x: wa.position.x as f64 / scale,
+                            y: wa.position.y as f64 / scale,
+                            width: wa.size.width as f64 / scale,
+                            height: wa.size.height as f64 / scale,
+                        },
+                    );
                 }
                 let handle = app.handle().clone();
                 main_win.on_window_event(move |ev| {
@@ -113,6 +114,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::get_media_ws_endpoint,
             commands::attach_media_channel,
             commands::attach_video_channel,
             commands::sticky_sync_state,

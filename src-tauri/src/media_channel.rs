@@ -1,28 +1,185 @@
 use crate::overlay::STICKY_WINDOW_LABEL;
+use futures_util::SinkExt;
 use parking_lot::Mutex;
+use rand::RngCore;
+use serde::Serialize;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::ipc::{Channel, InvokeResponseBody};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::Message;
 
-/// Compact binary framing tags sent over Tauri v2 raw `Channel<InvokeResponseBody>`
-/// so high-frequency H.264 video packets and PCM audio buffers never pay JSON/base64 overhead.
+/// Compact binary framing tags sent over the local loopback binary WebSocket
+/// (with Tauri `Channel<InvokeResponseBody>` fallback) so 60fps 4K H.264 video packets
+/// and real-time PCM audio buffers bypass `WKWebView.evaluateJavaScript` + `fetch()` overhead.
 pub const TAG_TRANSLATED_AUDIO: u8 = 1;
 pub const TAG_BGM_AUDIO: u8 = 2;
 pub const TAG_RAW_AUDIO: u8 = 3;
 pub const TAG_NATIVE_VIDEO_FRAME: u8 = 4;
 pub const TAG_YOUTUBE_VIDEO_FRAME: u8 = 5;
 
+const AUDIO_WS_QUEUE_CAPACITY: usize = 256;
+const VIDEO_WS_QUEUE_CAPACITY: usize = 180;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaWsEndpoint {
+    pub port: u16,
+    pub token: String,
+}
+
 #[derive(Clone, Default)]
 pub struct MediaBroadcaster {
-    /// Dedicated low-latency audio channel (`main` only) — never head-of-line blocked by 60fps video!
+    /// Fallback Tauri Channel audio transport (`main` only).
     audio_channels: Arc<Mutex<HashMap<String, Channel<InvokeResponseBody>>>>,
-    /// Dedicated video channel (`main` in Cinema mode, `sticky-overlay` exclusively in Sticky mode).
+    /// Fallback Tauri Channel video transport (`main` / `sticky-overlay`).
     video_channels: Arc<Mutex<HashMap<String, Channel<InvokeResponseBody>>>>,
+    /// High-throughput loopback binary WebSocket senders (zero JS eval / fetch overhead).
+    audio_ws_senders: Arc<Mutex<HashMap<String, (u64, mpsc::Sender<Vec<u8>>)>>>,
+    video_ws_senders: Arc<Mutex<HashMap<String, (u64, mpsc::Sender<Vec<u8>>)>>>,
+    /// Explicit gate so hiding (without destroying) `sticky-overlay` immediately returns video to `main`.
+    sticky_video_active: Arc<AtomicBool>,
+    /// Lazily initialized loopback WebSocket endpoint (`127.0.0.1:<ephemeral>`).
+    ws_endpoint: Arc<Mutex<Option<MediaWsEndpoint>>>,
+    ws_conn_seq: Arc<std::sync::atomic::AtomicU64>,
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 impl MediaBroadcaster {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Starts (or returns the existing) authenticated `127.0.0.1:0` binary WebSocket server
+    /// for low-latency audio/video streaming directly to WebViews with `TCP_NODELAY`.
+    pub async fn ensure_ws_server(&self) -> Result<MediaWsEndpoint, String> {
+        if let Some(existing) = self.ws_endpoint.lock().clone() {
+            return Ok(existing);
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("Failed to bind local media WebSocket: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("Failed to inspect local media WebSocket addr: {e}"))?
+            .port();
+
+        let mut token_bytes = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut token_bytes);
+        let token = hex::encode(token_bytes);
+        let endpoint = MediaWsEndpoint {
+            port,
+            token: token.clone(),
+        };
+
+        {
+            let mut slot = self.ws_endpoint.lock();
+            if let Some(existing) = slot.clone() {
+                return Ok(existing);
+            }
+            *slot = Some(endpoint.clone());
+        }
+
+        let broadcaster = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _peer)) = listener.accept().await else {
+                    break;
+                };
+                let _ = stream.set_nodelay(true);
+                let expected_token = token.clone();
+                let b = broadcaster.clone();
+                tokio::spawn(async move {
+                    let parsed_route: Arc<Mutex<Option<(String, String)>>> =
+                        Arc::new(Mutex::new(None));
+                    let route_capture = parsed_route.clone();
+                    let ws_res = tokio_tungstenite::accept_hdr_async(
+                        stream,
+                        move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+                            let path = req.uri().path();
+                            let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+                            if parts.len() == 3
+                                && constant_time_eq(parts[0].as_bytes(), expected_token.as_bytes())
+                                && (parts[1] == "audio" || parts[1] == "video")
+                                && (parts[2] == "main" || parts[2] == STICKY_WINDOW_LABEL)
+                            {
+                                *route_capture.lock() =
+                                    Some((parts[1].to_string(), parts[2].to_string()));
+                                Ok(resp)
+                            } else {
+                                Err(Response::builder()
+                                    .status(403)
+                                    .body(Some("Forbidden".to_string()))
+                                    .unwrap())
+                            }
+                        },
+                    )
+                    .await;
+
+                    let Ok(mut ws) = ws_res else {
+                        return;
+                    };
+                    let Some((kind, label)) = parsed_route.lock().take() else {
+                        return;
+                    };
+
+                    let cap = if kind == "audio" {
+                        AUDIO_WS_QUEUE_CAPACITY
+                    } else {
+                        VIDEO_WS_QUEUE_CAPACITY
+                    };
+                    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(cap);
+                    let conn_id = b
+                        .ws_conn_seq
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        + 1;
+
+                    if kind == "audio" {
+                        b.audio_ws_senders
+                            .lock()
+                            .insert(label.clone(), (conn_id, tx));
+                    } else {
+                        b.video_ws_senders
+                            .lock()
+                            .insert(label.clone(), (conn_id, tx));
+                    }
+
+                    while let Some(payload) = rx.recv().await {
+                        if ws.send(Message::Binary(payload.into())).await.is_err() {
+                            break;
+                        }
+                    }
+
+                    if kind == "audio" {
+                        let mut guard = b.audio_ws_senders.lock();
+                        if guard.get(&label).map_or(false, |(id, _)| *id == conn_id) {
+                            guard.remove(&label);
+                        }
+                    } else {
+                        let mut guard = b.video_ws_senders.lock();
+                        if guard.get(&label).map_or(false, |(id, _)| *id == conn_id) {
+                            guard.remove(&label);
+                        }
+                    }
+                });
+            }
+        });
+
+        Ok(endpoint)
     }
 
     pub fn register_audio(&self, window_label: String, channel: Channel<InvokeResponseBody>) {
@@ -36,21 +193,52 @@ impl MediaBroadcaster {
     pub fn unregister(&self, window_label: &str) {
         self.audio_channels.lock().remove(window_label);
         self.video_channels.lock().remove(window_label);
+        self.audio_ws_senders.lock().remove(window_label);
+        self.video_ws_senders.lock().remove(window_label);
+        if window_label == STICKY_WINDOW_LABEL {
+            self.sticky_video_active.store(false, Ordering::SeqCst);
+        }
+    }
+
+    pub fn set_video_route_sticky(&self, active: bool) {
+        self.sticky_video_active.store(active, Ordering::SeqCst);
     }
 
     fn send_audio_to(&self, window_label: &str, payload: Vec<u8>) {
+        if let Some((_, tx)) = self.audio_ws_senders.lock().get(window_label) {
+            let _ = tx.try_send(payload);
+            return;
+        }
         if let Some(ch) = self.audio_channels.lock().get(window_label) {
             let _ = ch.send(InvokeResponseBody::Raw(payload));
         }
     }
 
-    /// Route 60fps H.264 frames exclusively to `sticky-overlay` while Sticky mode owns rendering,
-    /// avoiding wasted IPC + CPU decode on the hidden `main` window; otherwise send to `main`.
+    /// Route 60fps H.264 frames exclusively to `sticky-overlay` only while Sticky mode is active
+    /// and its video transport is registered; otherwise always route to `main`.
     fn send_video(&self, payload: Vec<u8>) {
+        let sticky_active = self.sticky_video_active.load(Ordering::Relaxed);
+        {
+            let ws_guard = self.video_ws_senders.lock();
+            if sticky_active {
+                if let Some((_, tx)) = ws_guard.get(STICKY_WINDOW_LABEL) {
+                    let _ = tx.try_send(payload);
+                    return;
+                }
+            }
+            if !sticky_active || !self.video_channels.lock().contains_key(STICKY_WINDOW_LABEL) {
+                if let Some((_, tx)) = ws_guard.get("main") {
+                    let _ = tx.try_send(payload);
+                    return;
+                }
+            }
+        }
         let guard = self.video_channels.lock();
-        if let Some(sticky_ch) = guard.get(STICKY_WINDOW_LABEL) {
-            let _ = sticky_ch.send(InvokeResponseBody::Raw(payload));
-            return;
+        if sticky_active {
+            if let Some(sticky_ch) = guard.get(STICKY_WINDOW_LABEL) {
+                let _ = sticky_ch.send(InvokeResponseBody::Raw(payload));
+                return;
+            }
         }
         if let Some(main_ch) = guard.get("main") {
             let _ = main_ch.send(InvokeResponseBody::Raw(payload));
@@ -157,5 +345,144 @@ impl MediaBroadcaster {
         buf.push(if is_key_frame { 1 } else { 0 });
         buf.extend_from_slice(h264);
         self.send_video(buf);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn counting_channel(counter: Arc<AtomicUsize>) -> Channel<InvokeResponseBody> {
+        Channel::new(move |_body| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn sticky_to_cinema_returns_video_to_main_even_while_sticky_channel_stays_registered() {
+        let media = MediaBroadcaster::new();
+        let main_video = Arc::new(AtomicUsize::new(0));
+        let sticky_video = Arc::new(AtomicUsize::new(0));
+        let main_audio = Arc::new(AtomicUsize::new(0));
+
+        media.register_video("main".to_string(), counting_channel(main_video.clone()));
+        media.register_audio("main".to_string(), counting_channel(main_audio.clone()));
+
+        // Cinema mode: video goes to main
+        media.send_native_video_frame(1000, 2000, true, &[0, 0, 0, 1, 0x67]);
+        assert_eq!(main_video.load(Ordering::SeqCst), 1);
+        assert_eq!(sticky_video.load(Ordering::SeqCst), 0);
+
+        // Enter Sticky mode before sticky window finishes registering: falls back to main
+        media.set_video_route_sticky(true);
+        media.send_native_video_frame(2000, 2016, false, &[0, 0, 0, 1, 0x41]);
+        assert_eq!(main_video.load(Ordering::SeqCst), 2);
+
+        // Sticky window registers its video channel: video routes exclusively to sticky-overlay
+        media.register_video(
+            STICKY_WINDOW_LABEL.to_string(),
+            counting_channel(sticky_video.clone()),
+        );
+        media.send_native_video_frame(3000, 2032, true, &[0, 0, 0, 1, 0x67]);
+        media.send_youtube_video_frame(1, 4000, 2048, false, &[0, 0, 0, 1, 0x41]);
+        assert_eq!(main_video.load(Ordering::SeqCst), 2);
+        assert_eq!(sticky_video.load(Ordering::SeqCst), 2);
+
+        // Audio ALWAYS routes to main even while Sticky mode owns video
+        media.send_translated_audio("en", Some("s1"), true, Some("hi"), Some(400.0), &[1, 2, 3, 4]);
+        assert_eq!(main_audio.load(Ordering::SeqCst), 1);
+
+        // Exit Sticky -> Cinema (sticky window is hidden, NOT destroyed, so its channel stays registered!):
+        // video MUST immediately return to main instead of black-screening Cinema.
+        media.set_video_route_sticky(false);
+        media.send_native_video_frame(5000, 2064, true, &[0, 0, 0, 1, 0x67]);
+        assert_eq!(main_video.load(Ordering::SeqCst), 3);
+        assert_eq!(sticky_video.load(Ordering::SeqCst), 2);
+
+        // Re-enter Sticky mode: immediately resumes routing to the reused sticky channel
+        media.set_video_route_sticky(true);
+        media.send_native_video_frame(6000, 2080, true, &[0, 0, 0, 1, 0x67]);
+        assert_eq!(main_video.load(Ordering::SeqCst), 3);
+        assert_eq!(sticky_video.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn loopback_ws_authenticates_and_switches_video_cleanly_between_main_and_sticky() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::connect_async;
+
+        let media = MediaBroadcaster::new();
+        let ep = media.ensure_ws_server().await.unwrap();
+
+        // Wrong token must be rejected
+        let bad_url = format!("ws://127.0.0.1:{}/wrongtoken/video/main", ep.port);
+        assert!(connect_async(&bad_url).await.is_err());
+
+        // Connect main audio + video and sticky video WebSockets
+        let (mut main_vid_ws, _) = connect_async(format!(
+            "ws://127.0.0.1:{}/{}/video/main",
+            ep.port, ep.token
+        ))
+        .await
+        .unwrap();
+        let (mut sticky_vid_ws, _) = connect_async(format!(
+            "ws://127.0.0.1:{}/{}/video/{}",
+            ep.port, ep.token, STICKY_WINDOW_LABEL
+        ))
+        .await
+        .unwrap();
+        let (mut main_aud_ws, _) = connect_async(format!(
+            "ws://127.0.0.1:{}/{}/audio/main",
+            ep.port, ep.token
+        ))
+        .await
+        .unwrap();
+
+        // Give server tasks a moment to register senders
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        // Cinema mode: video arrives on main_vid_ws
+        media.send_native_video_frame(111, 222, true, &[0, 0, 0, 1, 0x67]);
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(2), main_vid_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match msg {
+            Message::Binary(b) => {
+                assert_eq!(b[0], TAG_NATIVE_VIDEO_FRAME);
+                assert_eq!(b[17], 1);
+            }
+            other => panic!("expected binary frame, got {other:?}"),
+        }
+
+        // Sticky mode: video routes to sticky_vid_ws while audio still routes to main_aud_ws
+        media.set_video_route_sticky(true);
+        media.send_native_video_frame(333, 444, false, &[0, 0, 0, 1, 0x41]);
+        media.send_translated_audio("en", Some("s1"), true, Some("ok"), Some(320.0), &[9, 8]);
+        let s_msg = tokio::time::timeout(std::time::Duration::from_secs(2), sticky_vid_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(s_msg, Message::Binary(ref b) if b[0] == TAG_NATIVE_VIDEO_FRAME));
+        let a_msg = tokio::time::timeout(std::time::Duration::from_secs(2), main_aud_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(a_msg, Message::Binary(ref b) if b[0] == TAG_TRANSLATED_AUDIO));
+
+        // Return to Cinema while sticky_vid_ws remains connected: video immediately returns to main_vid_ws
+        media.set_video_route_sticky(false);
+        media.send_native_video_frame(555, 666, true, &[0, 0, 0, 1, 0x67]);
+        let m2 = tokio::time::timeout(std::time::Duration::from_secs(2), main_vid_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(m2, Message::Binary(ref b) if b[0] == TAG_NATIVE_VIDEO_FRAME));
     }
 }

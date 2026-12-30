@@ -125,10 +125,8 @@ export const OVERLAY_STYLES = `
     gap: 8px;
     padding: 6px 8px;
     border-radius: 10px;
-    background: rgba(17, 17, 19, 0.82);
-    backdrop-filter: blur(14px);
-    -webkit-backdrop-filter: blur(14px);
-    border: 1px solid rgba(255, 255, 255, 0.11);
+    background: rgba(17, 17, 19, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.12);
     box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42);
     opacity: 0;
     transform: translateY(-4px);
@@ -438,11 +436,9 @@ export const OVERLAY_STYLES = `
     font-size: 12px;
     font-weight: 500;
     color: rgba(255, 255, 255, 0.96);
-    background: rgba(17, 17, 19, 0.88);
+    background: rgba(17, 17, 19, 0.92);
     border: 1px solid rgba(255, 255, 255, 0.14);
     box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
     pointer-events: none;
     z-index: 30;
     white-space: nowrap;

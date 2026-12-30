@@ -31,7 +31,16 @@ function syncExtensionAssets(srcDir, dstDir) {
     if (entry.isDirectory()) {
       syncExtensionAssets(srcPath, dstPath);
     } else {
-      fs.copyFileSync(srcPath, dstPath);
+      const srcBytes = fs.readFileSync(srcPath);
+      let same = false;
+      try {
+        same = fs.readFileSync(dstPath).equals(srcBytes);
+      } catch {
+        same = false;
+      }
+      if (!same) {
+        fs.writeFileSync(dstPath, srcBytes);
+      }
     }
   }
 }
