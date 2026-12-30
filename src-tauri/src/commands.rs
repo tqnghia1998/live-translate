@@ -405,13 +405,6 @@ pub async fn rooms_end(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn resolve_window_for_app() -> Option<serde_json::Value> {
-    // On macOS, native ScreenCaptureKit (`start_native_video`) handles all app windows directly.
-    // On non-macOS, return None cleanly so MediaController falls back without crashing.
-    None
-}
-
-#[tauri::command]
 pub async fn list_zoom_windows(
     state: State<'_, AppState>,
     pid: u32,
@@ -508,14 +501,6 @@ pub fn stop_youtube_video(state: State<'_, AppState>, params: Option<StopYoutube
     } else {
         state.youtube.stop();
     }
-}
-
-#[tauri::command]
-pub fn set_sync_mode(state: State<'_, AppState>, enabled: bool) {
-    if enabled && state.core.lock().view_mode == "sticky" {
-        return;
-    }
-    state.apply_view_mode(if enabled { "cinema" } else { "audio" });
 }
 
 #[tauri::command]
@@ -665,58 +650,6 @@ pub async fn set_sound_mode(
     state.sync_native_mute_from_playback().await;
     state.broadcast_state();
     if settings.remove_voice_only {
-        if !paused {
-            let st = state.inner().clone();
-            tauri::async_runtime::spawn(async move {
-                st.ensure_ai_vocal_separator_ready().await;
-            });
-        }
-    } else if running {
-        state.vocal_separator.lock().reset();
-    } else {
-        state.vocal_separator.lock().stop();
-    }
-    Ok(settings)
-}
-
-#[tauri::command]
-pub async fn set_original_muted(
-    state: State<'_, AppState>,
-    muted: bool,
-) -> Result<PlaybackSettings, String> {
-    let (settings, running) = {
-        let mut g = state.core.lock();
-        let s = g.playback.set_original_muted(muted);
-        g.save_settings_now();
-        (s, g.running)
-    };
-    if !settings.remove_voice_only {
-        let mut vs = state.vocal_separator.lock();
-        if running {
-            vs.reset();
-        } else {
-            vs.stop();
-        }
-    }
-    state.sync_native_mute_from_playback().await;
-    state.broadcast_state();
-    Ok(settings)
-}
-
-#[tauri::command]
-pub async fn set_remove_voice_only(
-    state: State<'_, AppState>,
-    enabled: bool,
-) -> Result<PlaybackSettings, String> {
-    let (settings, running, paused) = {
-        let mut g = state.core.lock();
-        let s = g.playback.set_remove_voice_only(enabled);
-        g.save_settings_now();
-        (s, g.running, g.paused)
-    };
-    state.sync_native_mute_from_playback().await;
-    state.broadcast_state();
-    if enabled {
         if !paused {
             let st = state.inner().clone();
             tauri::async_runtime::spawn(async move {

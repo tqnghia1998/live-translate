@@ -57,7 +57,7 @@ pub fn strip_filler_words(text: &str, language: &str) -> String {
             });
             let lower = trimmed_punct.to_lowercase();
             let is_er_with_pause = (trimmed_punct == "er" || trimmed_punct == "Er")
-                && tok.ends_with(|c: char| matches!(c, ',' | ';' | ':' | '-' | '…'));
+                && tok.ends_with([',', ';', ':', '-', '…']);
             let is_protected = lower == "uh-huh" || lower == "uh-oh" || lower == "mhm";
             if !is_protected && (is_er_with_pause || en_filler_token(&lower)) {
                 continue;

@@ -31,6 +31,8 @@ pub struct MediaWsEndpoint {
     pub token: String,
 }
 
+type WsSenderMap = Arc<Mutex<HashMap<String, (u64, mpsc::Sender<Vec<u8>>)>>>;
+
 #[derive(Clone, Default)]
 pub struct MediaBroadcaster {
     /// Fallback Tauri Channel audio transport (`main` only).
@@ -38,8 +40,8 @@ pub struct MediaBroadcaster {
     /// Fallback Tauri Channel video transport (`main` / `sticky-overlay`).
     video_channels: Arc<Mutex<HashMap<String, Channel<InvokeResponseBody>>>>,
     /// High-throughput loopback binary WebSocket senders (zero JS eval / fetch overhead).
-    audio_ws_senders: Arc<Mutex<HashMap<String, (u64, mpsc::Sender<Vec<u8>>)>>>,
-    video_ws_senders: Arc<Mutex<HashMap<String, (u64, mpsc::Sender<Vec<u8>>)>>>,
+    audio_ws_senders: WsSenderMap,
+    video_ws_senders: WsSenderMap,
     /// Explicit gate so hiding (without destroying) `sticky-overlay` immediately returns video to `main`.
     sticky_video_active: Arc<AtomicBool>,
     /// Lazily initialized loopback WebSocket endpoint (`127.0.0.1:<ephemeral>`).
@@ -166,12 +168,12 @@ impl MediaBroadcaster {
 
                     if kind == "audio" {
                         let mut guard = b.audio_ws_senders.lock();
-                        if guard.get(&label).map_or(false, |(id, _)| *id == conn_id) {
+                        if guard.get(&label).is_some_and(|(id, _)| *id == conn_id) {
                             guard.remove(&label);
                         }
                     } else {
                         let mut guard = b.video_ws_senders.lock();
-                        if guard.get(&label).map_or(false, |(id, _)| *id == conn_id) {
+                        if guard.get(&label).is_some_and(|(id, _)| *id == conn_id) {
                             guard.remove(&label);
                         }
                     }

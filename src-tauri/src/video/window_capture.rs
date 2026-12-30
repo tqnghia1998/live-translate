@@ -174,6 +174,12 @@ pub struct NativeWindowCapture {
     start_seq: Arc<AtomicU64>,
 }
 
+impl Default for NativeWindowCapture {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl NativeWindowCapture {
     pub fn new() -> Self {
         Self {
@@ -531,6 +537,12 @@ struct ActiveTracker {
 
 pub struct NativeWindowTracker {
     active: Arc<Mutex<Option<ActiveTracker>>>,
+}
+
+impl Default for NativeWindowTracker {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl NativeWindowTracker {

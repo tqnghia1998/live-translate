@@ -366,7 +366,7 @@ impl CoreState {
         TranslatorStateSnapshot {
             running: self.running,
             paused: self.paused,
-            prewarmed: self.pipeline.as_ref().map_or(false, |p| p.is_warmed()),
+            prewarmed: self.pipeline.as_ref().is_some_and(|p| p.is_warmed()),
             selected_pid: self.selected_pid,
             selected_app_name: self.selected_app_name.clone(),
             target_language: self.target_language,
@@ -1983,7 +1983,7 @@ impl AppState {
                                     let current_selected = b_state
                                         .selected_tab_id
                                         .and_then(|sid| b_state.tabs.iter().find(|t| t.id == sid));
-                                    if current_selected.map_or(true, |t| !t.active) {
+                                    if current_selected.is_none_or(|t| !t.active) {
                                         let active_audible = b_state.tabs.iter().find(|t| {
                                             t.active && t.audible && Some(t.id) != b_state.selected_tab_id
                                         });
@@ -2022,7 +2022,7 @@ impl AppState {
                                     if cur.visible && cur.video_rect.is_some() {
                                         let switched = prev
                                             .as_ref()
-                                            .map_or(true, |p| !p.visible || p.tab_id != cur.tab_id);
+                                            .is_none_or(|p| !p.visible || p.tab_id != cur.tab_id);
                                         let resized = match (
                                             prev.as_ref().and_then(|p| p.video_rect),
                                             cur.video_rect,
@@ -2230,7 +2230,7 @@ impl AppState {
             let mut fallback_fs = g
                 .latest_browser_geometry
                 .as_ref()
-                .map_or(false, |b| b.is_fullscreen || b.window_state == "fullscreen");
+                .is_some_and(|b| b.is_fullscreen || b.window_state == "fullscreen");
             if g.latest_browser_geometry.is_none() {
                 if let Some(ref list) = g.latest_tracked_windows {
                     if let Some(largest) = list
@@ -2272,7 +2272,7 @@ impl AppState {
 
             let content_cropped = native_sticky
                 && layout.visible
-                && g.latest_native_content_rect.map_or(false, |r| {
+                && g.latest_native_content_rect.is_some_and(|r| {
                     r.left > 0.01 || r.top > 0.05 || r.right < 0.99 || r.bottom < 0.99
                 });
 
@@ -2304,7 +2304,7 @@ impl AppState {
         let effective_fullscreen = if layout.visible {
             layout.is_fullscreen
         } else {
-            floating_fallback.map_or(false, |(_, fs)| fs)
+            floating_fallback.is_some_and(|(_, fs)| fs)
         };
 
         if should_track && effective_visible {

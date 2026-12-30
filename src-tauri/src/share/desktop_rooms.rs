@@ -925,7 +925,7 @@ impl DesktopRooms {
                             }
                             "prepare" if publish.is_some() => {
                                 let tap_arc = this.inner.lock().tap.clone();
-                                let ready = tap_arc.try_lock().map_or(false, |t| t.is_capturing())
+                                let ready = tap_arc.try_lock().is_ok_and(|t| t.is_capturing())
                                     && resampler_slot.lock().is_some();
                                 let _ = ws_tx.send(Message::Text(
                                     serde_json::json!({

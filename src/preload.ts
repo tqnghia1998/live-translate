@@ -122,11 +122,6 @@ export interface SubtitlePayload {
   latencyMs?: number;
 }
 
-export interface WindowCaptureSource {
-  id: string;
-  name: string;
-}
-
 export interface NativeVideoMetaPayload {
   width: number;
   height: number;
@@ -168,11 +163,6 @@ export interface TranslatorAPI {
     zoomPreset?: ZoomPreset;
     browserTabUrl?: { browser: SupportedBrowserBundleId; url: string };
   }): Promise<void>;
-  resolveWindowForApp(params: {
-    pid: number;
-    appName: string;
-    windowIds?: number[];
-  }): Promise<WindowCaptureSource | null>;
   listZoomWindows(pid: number): Promise<ZoomWindowsSnapshot>;
   startNativeVideo(params: {
     pid: number;
@@ -191,7 +181,6 @@ export interface TranslatorAPI {
   selectBrowserTab(params: { browser?: SupportedBrowserBundleId; tabId: number }): Promise<boolean>;
   refreshBrowserTabs(params?: { browser?: SupportedBrowserBundleId }): Promise<YoutubeTabState>;
   stopYoutubeVideo(params?: { keepBridge?: boolean; browser?: SupportedBrowserBundleId }): Promise<void>;
-  setSyncMode(enabled: boolean): Promise<void>;
   setViewMode(mode: ViewMode): Promise<ViewMode>;
   prewarmForApp(params: { pid: number; appName: string }): Promise<void>;
   switchApp(params: { pid: number; appName: string }): Promise<void>;
@@ -204,8 +193,6 @@ export interface TranslatorAPI {
   setPaused(paused: boolean): Promise<boolean>;
   setTargetLanguage(targetLanguage: SupportedLanguage): Promise<SupportedLanguage>;
   setSoundMode(mode: 'mute' | 'bgm', bgmVolume?: number): Promise<PlaybackSettings>;
-  setOriginalMuted(muted: boolean): Promise<PlaybackSettings>;
-  setRemoveVoiceOnly(enabled: boolean): Promise<PlaybackSettings>;
   setOriginalVolume(volume: number): Promise<PlaybackSettings>;
   setPlayTranslatedVoice(enabled: boolean): Promise<PlaybackSettings>;
   setMultiSpeakerVoices(enabled: boolean): Promise<boolean>;

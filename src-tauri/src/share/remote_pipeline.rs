@@ -421,7 +421,7 @@ impl RemoteTranslationPipeline {
                                 let matches = g
                                     .pending_lang
                                     .as_ref()
-                                    .map_or(false, |(pid, _)| msg_id.is_none() || msg_id == Some(*pid));
+                                    .is_some_and(|(pid, _)| msg_id.is_none() || msg_id == Some(*pid));
                                 if matches {
                                     if let Some((_, tx)) = g.pending_lang.take() {
                                         if let Some(err) = val.get("error").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {

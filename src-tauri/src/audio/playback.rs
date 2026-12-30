@@ -95,30 +95,6 @@ impl PlaybackController {
         self.get_settings()
     }
 
-    pub fn set_original_muted(&mut self, muted: bool) -> PlaybackSettings {
-        self.settings.original_muted = muted;
-        if muted {
-            self.settings.remove_voice_only = false;
-            if self.settings.original_volume >= 0.99 {
-                self.settings.original_volume = 0.0;
-            }
-        } else if self.settings.original_volume <= 0.01 {
-            self.settings.original_volume = self.preferred_bgm_volume;
-        }
-        self.get_settings()
-    }
-
-    pub fn set_remove_voice_only(&mut self, enabled: bool) -> PlaybackSettings {
-        self.settings.remove_voice_only = enabled;
-        if enabled {
-            self.settings.original_muted = false;
-            if self.settings.original_volume <= 0.01 {
-                self.settings.original_volume = self.preferred_bgm_volume;
-            }
-        }
-        self.get_settings()
-    }
-
     pub fn set_sound_mode(&mut self, mode: SoundMode, bgm_volume: Option<f64>) -> PlaybackSettings {
         match mode {
             SoundMode::Mute => {

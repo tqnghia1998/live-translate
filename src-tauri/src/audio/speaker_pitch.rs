@@ -259,7 +259,7 @@ pub fn analyze_voice_samples(samples: &[f32]) -> (Option<f32>, Vec<VoicedFrameOb
             offset += HOP_SIZE;
             continue;
         };
-        if bt < MIN_LAG || bt >= MAX_LAG {
+        if !(MIN_LAG..MAX_LAG).contains(&bt) {
             offset += HOP_SIZE;
             continue;
         }
@@ -602,7 +602,7 @@ impl SpeakerVoiceAssigner {
         // Provisional slot does NOT burn voice pool indices until real F0 confirms gender
         let provisional = SpeakerVoiceSlot {
             speaker_id: speaker_id.to_string(),
-            gender: if self.total_assigned % 2 == 0 {
+            gender: if self.total_assigned.is_multiple_of(2) {
                 SpeakerGender::Female
             } else {
                 SpeakerGender::Male

@@ -20,7 +20,6 @@ import type {
   TranslatorAPI,
   TranslatorStateSnapshot,
   ViewMode,
-  WindowCaptureSource,
   YoutubeTabState,
   ZoomPreset,
   ZoomWindowsSnapshot,
@@ -406,7 +405,6 @@ export class MediaController {
   private initSeq = 0;
   private lastRunningState = false;
   private lastPausedState = false;
-  private currentVideoSourceId: string | null = null;
   private nativeVideoActive = false;
   private lockedNativeWindowId: number | null = null;
   private wholeWindowId: number | undefined;
@@ -415,12 +413,6 @@ export class MediaController {
   private youtubeGateAudio = false;
   private decoderNeedsKeyFrame = true;
   private lastNativeCodec = 'avc1.64002A';
-  private webCodecsActiveCodec: 'h264' | 'vp8' = 'vp8';
-  private webCodecsH264CodecString = 'avc1.640032';
-  private configuringWebCodecs = false;
-  private activeVideoStream: MediaStream | null = null;
-  private activeVideoReader: ReadableStreamDefaultReader<VideoFrame> | null = null;
-  private videoEncoder: VideoEncoder | null = null;
   private videoDecoder: VideoDecoder | null = null;
   private readonly decodedFrameQueue: DecodedVideoItem[] = [];
   private renderRafId: number | null = null;
@@ -428,9 +420,6 @@ export class MediaController {
   private nativePtsOffsetMs: number | null = null;
   private lastNativePtsMs = -1;
   private lastSmoothCapPerf = 0;
-  private encodedWidth = 0;
-  private encodedHeight = 0;
-  private frameCounter = 0;
   private renderedFrames = 0;
   private fpsWindowStart = performance.now();
   private lastTickMs = performance.now();
@@ -440,7 +429,6 @@ export class MediaController {
   private readonly syncSeverityTracker = new SyncSeverityDwellTracker();
   private currentFps = 0;
   private hasRenderedFirstFrame = false;
-  private readonly encodeStartTimes = new Map<number, number>();
   private readonly decodeStartTimes = new Map<number, number>();
   private readonly frameCapturePerfTimes = new Map<
     number,
@@ -1283,11 +1271,7 @@ export class MediaController {
 
     this.emitChange();
     try {
-      if (typeof this.api.setViewMode === 'function') {
-        await this.api.setViewMode(mode);
-      } else {
-        await this.api.setSyncMode(this.cinemaOpen);
-      }
+      await this.api.setViewMode(mode);
     } catch (err) {
       if (switchSeq === this.viewModeSwitchSeq) {
         this.viewMode = prevMode;
@@ -2327,9 +2311,7 @@ export class MediaController {
   }
 
   private isVideoRelayActive(): boolean {
-    return (
-      this.nativeVideoActive || this.activeVideoStream !== null || this.renderRafId !== null
-    );
+    return this.nativeVideoActive || this.renderRafId !== null;
   }
 
   private isTauriStickyActive(): boolean {
@@ -2497,7 +2479,6 @@ export class MediaController {
     this.pendingBrowserTarget = null;
     this.nativeVideoActive = false;
     this.nativeContentRect = null;
-    this.currentVideoSourceId = null;
     this.clearLastRenderedFrame();
     const activeBundle = this.browserBundleForApp(this.selectedApp);
     const keepBridge = this.cinemaOpen && activeBundle !== null && this.videoPreset === 'player';
@@ -2507,21 +2488,6 @@ export class MediaController {
         : wasNativeActive
           ? this.api.stopNativeVideo()
           : undefined;
-    const reader = this.activeVideoReader;
-    this.activeVideoReader = null;
-    const readerStop = reader?.cancel().catch(() => {});
-    if (this.activeVideoStream) {
-      for (const track of this.activeVideoStream.getTracks()) track.stop();
-      this.activeVideoStream = null;
-    }
-    if (this.videoEncoder) {
-      try {
-        if (this.videoEncoder.state !== 'closed') this.videoEncoder.close();
-      } catch {
-        // Ignore
-      }
-      this.videoEncoder = null;
-    }
     this.clearVideoFrames();
 
     if (showIdleMessage) {
@@ -2533,7 +2499,7 @@ export class MediaController {
           : 'Choose an app to translate.';
       this.emitChange();
     }
-    await Promise.all([stop?.catch(() => {}), readerStop]);
+    await stop?.catch(() => {});
   }
 
   private clearVideoFrames(): void {
@@ -2560,15 +2526,11 @@ export class MediaController {
       }
     }
     this.delayQueue.clear();
-    this.encodeStartTimes.clear();
     this.decodeStartTimes.clear();
     this.frameCapturePerfTimes.clear();
     this.nativePtsOffsetMs = null;
     this.lastNativePtsMs = -1;
     this.lastSmoothCapPerf = 0;
-    this.encodedWidth = 0;
-    this.encodedHeight = 0;
-    this.frameCounter = 0;
     this.hasRenderedFirstFrame = false;
     this.lastSentStickyDelayMs = -1;
     this.lastStickyStatusUiUpdateMs = 0;
@@ -2623,21 +2585,6 @@ export class MediaController {
         optimizeForLatency: true,
         avc: { format: 'annexb' },
       } as VideoDecoderConfig);
-    } else if (this.webCodecsActiveCodec === 'h264') {
-      this.videoDecoder.configure({
-        codec: this.webCodecsH264CodecString,
-        hardwareAcceleration: 'prefer-hardware',
-        optimizeForLatency: true,
-        avc: { format: 'annexb' },
-      } as VideoDecoderConfig);
-    } else if (this.encodedWidth > 0 && this.encodedHeight > 0) {
-      this.videoDecoder.configure({
-        codec: 'vp8',
-        codedWidth: this.encodedWidth,
-        codedHeight: this.encodedHeight,
-        hardwareAcceleration: 'no-preference',
-        optimizeForLatency: true,
-      });
     }
   }
 
@@ -2725,7 +2672,7 @@ export class MediaController {
       if (
         this.videoDecoder &&
         this.videoDecoder.state === 'closed' &&
-        (this.nativeVideoActive || this.activeVideoStream)
+        this.nativeVideoActive
       ) {
         this.reconfigureVideoDecoder(true);
       }
@@ -2817,9 +2764,9 @@ export class MediaController {
       error: (err) => {
         console.error('[Sync] VideoDecoder error (self-healing on next keyframe):', err);
         this.decoderNeedsKeyFrame = true;
-        if (this.state?.running && (this.nativeVideoActive || this.activeVideoStream)) {
+        if (this.state?.running && this.nativeVideoActive) {
           queueMicrotask(() => {
-            if (this.state?.running && (this.nativeVideoActive || this.activeVideoStream)) {
+            if (this.state?.running && this.nativeVideoActive) {
               this.reconfigureVideoDecoder(true);
             }
           });
@@ -2876,8 +2823,6 @@ export class MediaController {
         return;
       }
 
-      this.encodedWidth = meta.width;
-      this.encodedHeight = meta.height;
       if (!requireWindow) this.wholeWindowId = meta.windowId;
 
       this.startRenderLoop(runId);
@@ -3123,231 +3068,6 @@ export class MediaController {
     this.delayQueue.push(chunk, smoothCapPerf);
   }
 
-  private async configureVideoCodecs(width: number, height: number): Promise<void> {
-    const w = Math.max(160, width & ~1);
-    const h = Math.max(90, height & ~1);
-    if (
-      (w === this.encodedWidth && h === this.encodedHeight && this.videoEncoder && this.videoDecoder) ||
-      this.configuringWebCodecs
-    ) {
-      return;
-    }
-
-    this.configuringWebCodecs = true;
-    try {
-      this.encodedWidth = w;
-      this.encodedHeight = h;
-      while (this.decodedFrameQueue.length > 0) {
-        try {
-          this.decodedFrameQueue.shift()?.frame.close();
-        } catch {
-          // Ignore
-        }
-      }
-      this.delayQueue.clear();
-      this.encodeStartTimes.clear();
-      this.decodeStartTimes.clear();
-      this.frameCapturePerfTimes.clear();
-      this.frameCounter = 0;
-
-      if (this.videoEncoder && this.videoEncoder.state !== 'closed') this.videoEncoder.close();
-      if (this.videoDecoder && this.videoDecoder.state !== 'closed') this.videoDecoder.close();
-
-      const isLightTier = this.state?.hardwareTier === 'light';
-      const targetFps = isLightTier ? 30 : 60;
-      const h264Bitrate = isLightTier ? 4_000_000 : 8_000_000;
-
-      let chosenH264: string | null = null;
-      for (const candidate of ['avc1.640032', 'avc1.42E02A']) {
-        try {
-          const encSupport = await VideoEncoder.isConfigSupported({
-            codec: candidate,
-            width: w,
-            height: h,
-            bitrate: h264Bitrate,
-            framerate: targetFps,
-            hardwareAcceleration: 'prefer-hardware',
-            latencyMode: 'realtime',
-            avc: { format: 'annexb' },
-          } as VideoEncoderConfig);
-          const decSupport = await VideoDecoder.isConfigSupported({
-            codec: candidate,
-            hardwareAcceleration: 'prefer-hardware',
-            optimizeForLatency: true,
-            avc: { format: 'annexb' },
-          } as VideoDecoderConfig);
-          if (encSupport.supported && decSupport.supported) {
-            chosenH264 = candidate;
-            break;
-          }
-        } catch {
-          // Try next candidate
-        }
-      }
-
-      this.videoDecoder = this.createSharedVideoDecoder();
-      this.videoEncoder = new VideoEncoder({
-        output: (chunk: EncodedVideoChunk) => {
-          const now = performance.now();
-          const encStart = this.encodeStartTimes.get(chunk.timestamp);
-          if (encStart !== undefined) this.encodeStartTimes.delete(chunk.timestamp);
-          this.delayQueue.push(chunk, encStart ?? now);
-        },
-        error: (err) => {
-          console.error('[Sync] VideoEncoder error (will reconfigure on next frame):', err);
-          this.encodedWidth = 0;
-          this.encodedHeight = 0;
-        },
-      });
-
-      if (chosenH264) {
-        this.webCodecsActiveCodec = 'h264';
-        this.webCodecsH264CodecString = chosenH264;
-        this.videoDecoder.configure({
-          codec: chosenH264,
-          hardwareAcceleration: 'prefer-hardware',
-          optimizeForLatency: true,
-          avc: { format: 'annexb' },
-        } as VideoDecoderConfig);
-        this.videoEncoder.configure({
-          codec: chosenH264,
-          width: w,
-          height: h,
-          bitrate: h264Bitrate,
-          framerate: targetFps,
-          hardwareAcceleration: 'prefer-hardware',
-          latencyMode: 'realtime',
-          avc: { format: 'annexb' },
-        } as VideoEncoderConfig);
-      } else {
-        this.webCodecsActiveCodec = 'vp8';
-        this.videoDecoder.configure({
-          codec: 'vp8',
-          codedWidth: w,
-          codedHeight: h,
-          hardwareAcceleration: 'no-preference',
-          optimizeForLatency: true,
-        });
-        this.videoEncoder.configure({
-          codec: 'vp8',
-          width: w,
-          height: h,
-          bitrate: 4_000_000,
-          framerate: 30,
-          hardwareAcceleration: 'no-preference',
-          latencyMode: 'realtime',
-        });
-      }
-    } finally {
-      this.configuringWebCodecs = false;
-    }
-  }
-
-  private async startVideoCaptureForWindow(
-    sourceId: string,
-    preserveLipSync = false,
-    gateAudio = !preserveLipSync
-  ): Promise<void> {
-    const stopped = this.stopVideoCapture(false);
-    const runId = this.captureRunId;
-    await stopped;
-    if (runId !== this.captureRunId || !this.cinemaOpen || !this.state?.running || this.state?.paused) return;
-    if (!sourceId) return;
-    if (!preserveLipSync) {
-      this.lipSyncMath.resetForNewRun();
-      this.syncSeverityTracker.reset();
-    }
-    if (gateAudio) {
-      this.audioEngine.setVideoBufferingGate(true);
-    }
-    this.updateDelayTarget(this.lipSyncMath.getBreakdown().targetQueueDelayMs);
-
-    this.stageMode = 'buffering';
-    this.bufferPct = 0;
-    this.lastEmittedBufferPct = 0;
-    this.stageMessage = `Syncing ${(this.delayQueue.getDelayMs() / 1000).toFixed(2)}s lip-sync delay…`;
-    this.emitChange();
-
-    try {
-      const isLightTier = this.state?.hardwareTier === 'light';
-      const constraints = {
-        audio: false,
-        video: {
-          mandatory: {
-            chromeMediaSource: 'desktop',
-            chromeMediaSourceId: sourceId,
-            maxWidth: isLightTier ? 1280 : 3840,
-            maxHeight: isLightTier ? 720 : 2160,
-            maxFrameRate: isLightTier ? 30 : 60,
-          },
-        },
-      } as unknown as MediaStreamConstraints;
-
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
-      if (runId !== this.captureRunId || !this.state?.running || this.state?.paused) {
-        stream.getTracks().forEach((t) => t.stop());
-        return;
-      }
-
-      this.activeVideoStream = stream;
-      const videoTrack = stream.getVideoTracks()[0];
-      if (!videoTrack) throw new Error('No video track returned.');
-      if (!window.MediaStreamTrackProcessor || typeof VideoEncoder === 'undefined') {
-        throw new Error('WebCodecs / MediaStreamTrackProcessor unavailable.');
-      }
-
-      const processor = new window.MediaStreamTrackProcessor({ track: videoTrack });
-      const reader = processor.readable.getReader();
-      this.activeVideoReader = reader;
-
-      this.startRenderLoop(runId);
-
-      void (async () => {
-        try {
-          while (runId === this.captureRunId) {
-            const { value: frame, done } = await reader.read();
-            if (done || !frame) break;
-            if (runId !== this.captureRunId) {
-              frame.close();
-              break;
-            }
-            await this.configureVideoCodecs(
-              frame.displayWidth || frame.codedWidth,
-              frame.displayHeight || frame.codedHeight
-            );
-            if (
-              this.videoEncoder &&
-              this.videoEncoder.state === 'configured' &&
-              this.videoEncoder.encodeQueueSize < 8
-            ) {
-              if (this.webCodecsActiveCodec === 'vp8' && !isLightTier && this.frameCounter % 2 === 1) {
-                this.frameCounter++;
-                frame.close();
-                continue;
-              }
-              this.encodeStartTimes.set(frame.timestamp, performance.now());
-              evictOldestMapEntries(this.encodeStartTimes, 240);
-              const keyInterval = isLightTier || this.webCodecsActiveCodec === 'vp8' ? 90 : 120;
-              const keyFrame = this.frameCounter % keyInterval === 0;
-              this.frameCounter++;
-              this.videoEncoder.encode(frame, { keyFrame });
-            }
-            frame.close();
-          }
-        } catch (err) {
-          if (runId === this.captureRunId) console.error('[Sync] Capture pump error:', err);
-        }
-      })();
-    } catch (err) {
-      if (runId === this.captureRunId) {
-        this.audioEngine.setVideoBufferingGate(false);
-        this.showVideoStatus(
-          `Capture failed: ${err instanceof Error ? err.message : String(err)}.`
-        );
-      }
-    }
-  }
-
   private async syncVideoToApp(
     app: AppInfo | null,
     preserveLipSync = false,
@@ -3393,23 +3113,7 @@ export class MediaController {
       return;
     }
 
-    const resolved: WindowCaptureSource | null = await this.api.resolveWindowForApp({
-      pid: app.pid,
-      appName: app.name,
-      windowIds: app.windowIds,
-    });
-
-    if (!resolved) {
-      this.currentVideoSourceId = null;
-      await this.stopVideoCapture(false);
-      this.showVideoStatus(`No visible window found for ${app.name}.`);
-      return;
-    }
-
-    if (resolved.id === this.currentVideoSourceId && this.activeVideoStream) {
-      return;
-    }
-    this.currentVideoSourceId = resolved.id;
-    await this.startVideoCaptureForWindow(resolved.id, preserveLipSync, gateAudio);
+    await this.stopVideoCapture(false);
+    this.showVideoStatus(`Window video relay is unavailable on this platform for ${app.name}.`);
   }
 }

@@ -61,11 +61,11 @@ mod macos_cg {
                 return;
             }
             unsafe {
-                let cls = objc_getClass(b"NSProcessInfo\0".as_ptr() as *const _);
+                let cls = objc_getClass(c"NSProcessInfo".as_ptr());
                 if cls.is_null() {
                     return;
                 }
-                let sel_pi = sel_registerName(b"processInfo\0".as_ptr() as *const _);
+                let sel_pi = sel_registerName(c"processInfo".as_ptr());
                 let msg_pi: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
                     std::mem::transmute(objc_msgSend as *const ());
                 let pi = msg_pi(cls, sel_pi);
@@ -74,14 +74,13 @@ mod macos_cg {
                 }
                 let reason = CFStringCreateWithCString(
                     std::ptr::null(),
-                    b"Live audio and video translation\0".as_ptr() as *const _,
+                    c"Live audio and video translation".as_ptr(),
                     CF_STRING_ENCODING_UTF8,
                 );
                 if reason.is_null() {
                     return;
                 }
-                let sel_begin =
-                    sel_registerName(b"beginActivityWithOptions:reason:\0".as_ptr() as *const _);
+                let sel_begin = sel_registerName(c"beginActivityWithOptions:reason:".as_ptr());
                 let msg_begin: extern "C" fn(*mut c_void, *mut c_void, u64, *mut c_void) -> *mut c_void =
                     std::mem::transmute(objc_msgSend as *const ());
                 let token = msg_begin(pi, sel_begin, ACTIVITY_LATENCY_CRITICAL_OPTS, reason);
@@ -94,14 +93,14 @@ mod macos_cg {
         } else if let Some(raw_token) = slot.take() {
             unsafe {
                 let token = raw_token as *mut c_void;
-                let cls = objc_getClass(b"NSProcessInfo\0".as_ptr() as *const _);
+                let cls = objc_getClass(c"NSProcessInfo".as_ptr());
                 if !cls.is_null() {
-                    let sel_pi = sel_registerName(b"processInfo\0".as_ptr() as *const _);
+                    let sel_pi = sel_registerName(c"processInfo".as_ptr());
                     let msg_pi: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
                         std::mem::transmute(objc_msgSend as *const ());
                     let pi = msg_pi(cls, sel_pi);
                     if !pi.is_null() {
-                        let sel_end = sel_registerName(b"endActivity:\0".as_ptr() as *const _);
+                        let sel_end = sel_registerName(c"endActivity:".as_ptr());
                         let msg_end: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
                             std::mem::transmute(objc_msgSend as *const ());
                         msg_end(pi, sel_end, token);
@@ -135,8 +134,8 @@ mod macos_cg {
         if ns_window.is_null() {
             return;
         }
-        let sel_get = sel_registerName(b"collectionBehavior\0".as_ptr() as *const _);
-        let sel_set = sel_registerName(b"setCollectionBehavior:\0".as_ptr() as *const _);
+        let sel_get = sel_registerName(c"collectionBehavior".as_ptr());
+        let sel_set = sel_registerName(c"setCollectionBehavior:".as_ptr());
         let msg_get: extern "C" fn(*mut c_void, *mut c_void) -> usize =
             std::mem::transmute(objc_msgSend as *const ());
         let msg_set: extern "C" fn(*mut c_void, *mut c_void, usize) =
@@ -155,7 +154,7 @@ mod macos_cg {
         if ns_window.is_null() {
             return;
         }
-        let sel_set = sel_registerName(b"setLevel:\0".as_ptr() as *const _);
+        let sel_set = sel_registerName(c"setLevel:".as_ptr());
         let msg_set: extern "C" fn(*mut c_void, *mut c_void, isize) =
             std::mem::transmute(objc_msgSend as *const ());
         let level = if fullscreen {

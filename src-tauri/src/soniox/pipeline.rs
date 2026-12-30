@@ -299,7 +299,7 @@ impl SonioxTranslationPipeline {
             let need_anchor = g
                 .audio_clock_samples
                 .back()
-                .map_or(true, |a| start_stream_ms - a.stream_ms >= 100.0 || wall_jump > 60.0);
+                .is_none_or(|a| start_stream_ms - a.stream_ms >= 100.0 || wall_jump > 60.0);
             if need_anchor {
                 g.audio_clock_samples.push_back(ClockAnchor {
                     stream_ms: start_stream_ms,
@@ -643,7 +643,7 @@ impl SonioxTranslationPipeline {
                             if !evt.final_text.is_empty() {
                                 if let Some(ew) = exact_wall {
                                     if g.latest_final_source_wall_ms
-                                        .map_or(true, |prev| now - prev > 4500.0)
+                                        .is_none_or(|prev| now - prev > 4500.0)
                                     {
                                         g.latest_final_source_wall_ms = Some(ew);
                                     }

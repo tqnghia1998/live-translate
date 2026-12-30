@@ -61,8 +61,6 @@ struct SttToken {
 #[derive(Debug, Deserialize)]
 struct SttResponseMessage {
     tokens: Option<Vec<SttToken>>,
-    #[allow(dead_code)]
-    finished: Option<bool>,
     error_code: Option<i64>,
     error_message: Option<String>,
     error_type: Option<String>,
@@ -313,7 +311,7 @@ fn handle_stt_message(
             .or(msg.error_type)
             .unwrap_or_else(|| format!("STT error {:?}", msg.error_code));
         let _ = event_tx.send(SttEvent::Error(format!("Soniox STT error: {err_text}")));
-        let terminal = matches!(msg.error_code, Some(401 | 402 | 403));
+        let terminal = matches!(msg.error_code, Some(401..=403));
         return !terminal;
     }
 
@@ -418,10 +416,10 @@ fn handle_stt_message(
                 }
             }
             if let Some(s_ms) = tok.start_ms.filter(|v| v.is_finite()) {
-                if first_orig_start.map_or(true, |cur| s_ms < cur) {
+                if first_orig_start.is_none_or(|cur| s_ms < cur) {
                     first_orig_start = Some(s_ms);
                 }
-                if is_final && first_final_orig_start.map_or(true, |cur| s_ms < cur) {
+                if is_final && first_final_orig_start.is_none_or(|cur| s_ms < cur) {
                     first_final_orig_start = Some(s_ms);
                 }
                 if is_final {
@@ -487,14 +485,14 @@ fn handle_stt_message(
                     same_lang_saw_final = true;
                 }
                 if let Some(s_ms) = tok.start_ms.filter(|v| v.is_finite()) {
-                    if same_lang_start_ms.map_or(true, |cur| s_ms < cur) {
+                    if same_lang_start_ms.is_none_or(|cur| s_ms < cur) {
                         same_lang_start_ms = Some(s_ms);
                     }
                     let t_end = tok
                         .end_ms
                         .filter(|v| v.is_finite() && *v > s_ms)
                         .unwrap_or(s_ms + 160.0);
-                    if same_lang_end_ms.map_or(true, |cur| t_end > cur) {
+                    if same_lang_end_ms.is_none_or(|cur| t_end > cur) {
                         same_lang_end_ms = Some(t_end);
                     }
                 }

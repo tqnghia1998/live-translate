@@ -254,7 +254,7 @@ fn copy_dir_without_local_json(src: &Path, dst: &Path) -> std::io::Result<()> {
             copy_dir_without_local_json(&src_path, &dst_path)?;
         } else {
             let src_bytes = fs::read(&src_path)?;
-            let unchanged = fs::read(&dst_path).map_or(false, |dst_bytes| dst_bytes == src_bytes);
+            let unchanged = fs::read(&dst_path).is_ok_and(|dst_bytes| dst_bytes == src_bytes);
             if !unchanged {
                 fs::write(&dst_path, src_bytes)?;
             }
@@ -805,7 +805,7 @@ async fn handle_incoming_connection(
                 let is_current = g
                     .clients
                     .get(&browser)
-                    .map_or(false, |c| c.conn_id == conn_id);
+                    .is_some_and(|c| c.conn_id == conn_id);
                 if !is_current {
                     break;
                 }
@@ -887,15 +887,14 @@ async fn handle_incoming_connection(
                                     }
                                 }
                             }
-                            Some("geometry") => {
-                                if is_active {
+                            Some("geometry")
+                                if is_active => {
                                     let geom = parse_browser_geometry(&map, &browser);
                                     g.last_geometry = geom.clone();
                                     if let Some(ev) = &g.event_tx {
                                         let _ = ev.send(YoutubeBridgeEvent::Geometry(geom));
                                     }
                                 }
-                            }
                             Some("waiting") => {
                                 if let Some(c) = g.clients.get_mut(&browser) {
                                     c.needs_keyframe = true;
@@ -967,7 +966,7 @@ async fn handle_incoming_connection(
     let mut g = inner.lock();
     if g.clients
         .get(&browser)
-        .map_or(false, |c| c.conn_id == conn_id)
+        .is_some_and(|c| c.conn_id == conn_id)
     {
         g.clients.remove(&browser);
         g.emit_tabs();

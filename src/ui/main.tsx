@@ -11,9 +11,6 @@ import { createTauriTranslatorAPI, isTauriRuntime } from './tauriBridge';
 declare global {
   interface Window {
     translatorAPI?: TranslatorAPI;
-    MediaStreamTrackProcessor?: new (init: { track: MediaStreamTrack }) => {
-      readable: ReadableStream<VideoFrame>;
-    };
   }
 }
 

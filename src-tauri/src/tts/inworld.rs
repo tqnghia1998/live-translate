@@ -119,105 +119,113 @@ pub async fn connect_inworld_tts(
         .filter(|v| !v.is_empty());
 
     tokio::spawn(async move {
+        struct DispatchState {
+            model: String,
+            speed: f64,
+            initial_lang: SupportedLanguage,
+            voice_override: Option<String>,
+            voice_resolver: Option<VoiceResolver>,
+            context_seq: u64,
+            queue: OrderedStreamQueue,
+            last_activity: Instant,
+        }
+
+        impl DispatchState {
+            async fn send_phrase<S>(&mut self, write: &mut S, flushed: FlushedPhrase) -> bool
+            where
+                S: futures_util::Sink<Message> + Unpin,
+            {
+                let trimmed = flushed.phrase.trim();
+                if trimmed.is_empty() {
+                    return true;
+                }
+                let lang = SupportedLanguage::normalize(Some(&flushed.language), self.initial_lang);
+                self.context_seq += 1;
+                let context_id = format!("inworld-{}", self.context_seq);
+                let direction = format!("to-{}", lang.as_str());
+                let voice_id = flushed
+                    .speaker
+                    .as_deref()
+                    .and_then(|sp| self.voice_resolver.as_ref().and_then(|f| f(sp, lang)))
+                    .or_else(|| self.voice_override.clone())
+                    .unwrap_or_else(|| INWORLD_DEFAULT_VOICE.to_string());
+
+                // Inworld supports full message pipelining: send `create`, `send_text`, and `close_context`
+                // back-to-back without waiting for `contextCreated`. `close_context` flushes buffered text
+                // and closes the context once audio finishes.
+                let create_msg = json!({
+                    "contextId": context_id,
+                    "create": {
+                        "voiceId": voice_id,
+                        "modelId": self.model,
+                        "language": lang.bcp47_tag(),
+                        "autoMode": false,
+                        "audioConfig": {
+                            "audioEncoding": "PCM",
+                            "sampleRateHertz": OUTPUT_SAMPLE_RATE,
+                            "speakingRate": self.speed
+                        }
+                    }
+                });
+                let send_text_msg = json!({
+                    "contextId": context_id,
+                    "send_text": {
+                        "text": trimmed
+                    }
+                });
+                let close_ctx_msg = json!({
+                    "contextId": context_id,
+                    "close_context": {}
+                });
+
+                if write
+                    .send(Message::Text(create_msg.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+                if write
+                    .send(Message::Text(send_text_msg.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+                if write
+                    .send(Message::Text(close_ctx_msg.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+
+                self.last_activity = Instant::now();
+                self.queue.register(
+                    context_id,
+                    direction,
+                    trimmed.to_string(),
+                    flushed.onset_wall_ms,
+                );
+                true
+            }
+        }
+
         let (mut write, mut read) = ws_stream.split();
         let mut phrase_buffer = SmartPhraseBuffer::new_soniox_tts();
-        let mut speed = clamp_inworld_tts_speed(opts.speed);
-        let mut context_seq: u64 = 0;
-        let mut queue = OrderedStreamQueue::new();
-        let mut last_activity = Instant::now();
+        let mut dispatch = DispatchState {
+            model,
+            speed: clamp_inworld_tts_speed(opts.speed),
+            initial_lang: opts.initial_language,
+            voice_override,
+            voice_resolver: opts.voice_resolver,
+            context_seq: 0,
+            queue: OrderedStreamQueue::new(),
+            last_activity: Instant::now(),
+        };
         let mut debounce_deadline: Option<tokio::time::Instant> = None;
         let mut maintenance_ticker = tokio::time::interval(Duration::from_millis(1000));
         let mut manual_close = false;
-
-        async fn dispatch_phrase<S>(
-            write: &mut S,
-            flushed: FlushedPhrase,
-            model: &str,
-            speed: f64,
-            initial_lang: SupportedLanguage,
-            voice_override: &Option<String>,
-            voice_resolver: &Option<VoiceResolver>,
-            context_seq: &mut u64,
-            queue: &mut OrderedStreamQueue,
-            last_activity: &mut Instant,
-        ) -> bool
-        where
-            S: futures_util::Sink<Message> + Unpin,
-        {
-            let trimmed = flushed.phrase.trim();
-            if trimmed.is_empty() {
-                return true;
-            }
-            let lang = SupportedLanguage::normalize(Some(&flushed.language), initial_lang);
-            *context_seq += 1;
-            let context_id = format!("inworld-{}", *context_seq);
-            let direction = format!("to-{}", lang.as_str());
-            let voice_id = flushed
-                .speaker
-                .as_deref()
-                .and_then(|sp| voice_resolver.as_ref().and_then(|f| f(sp, lang)))
-                .or_else(|| voice_override.clone())
-                .unwrap_or_else(|| INWORLD_DEFAULT_VOICE.to_string());
-
-            // Inworld supports full message pipelining: send `create`, `send_text`, and `close_context`
-            // back-to-back without waiting for `contextCreated`. `close_context` flushes buffered text
-            // and closes the context once audio finishes.
-            let create_msg = json!({
-                "contextId": context_id,
-                "create": {
-                    "voiceId": voice_id,
-                    "modelId": model,
-                    "language": lang.bcp47_tag(),
-                    "autoMode": false,
-                    "audioConfig": {
-                        "audioEncoding": "PCM",
-                        "sampleRateHertz": OUTPUT_SAMPLE_RATE,
-                        "speakingRate": speed
-                    }
-                }
-            });
-            let send_text_msg = json!({
-                "contextId": context_id,
-                "send_text": {
-                    "text": trimmed
-                }
-            });
-            let close_ctx_msg = json!({
-                "contextId": context_id,
-                "close_context": {}
-            });
-
-            if write
-                .send(Message::Text(create_msg.to_string().into()))
-                .await
-                .is_err()
-            {
-                return false;
-            }
-            if write
-                .send(Message::Text(send_text_msg.to_string().into()))
-                .await
-                .is_err()
-            {
-                return false;
-            }
-            if write
-                .send(Message::Text(close_ctx_msg.to_string().into()))
-                .await
-                .is_err()
-            {
-                return false;
-            }
-
-            *last_activity = Instant::now();
-            queue.register(
-                context_id,
-                direction,
-                trimmed.to_string(),
-                flushed.onset_wall_ms,
-            );
-            true
-        }
 
         loop {
             let debounce_sleep = async {
@@ -239,18 +247,7 @@ pub async fn connect_inworld_tts(
                                 speaker.as_deref(),
                             );
                             for p in phrases {
-                                if !dispatch_phrase(
-                                    &mut write,
-                                    p,
-                                    &model,
-                                    speed,
-                                    opts.initial_language,
-                                    &voice_override,
-                                    &opts.voice_resolver,
-                                    &mut context_seq,
-                                    &mut queue,
-                                    &mut last_activity,
-                                ).await {
+                                if !dispatch.send_phrase(&mut write, p).await {
                                     break;
                                 }
                             }
@@ -264,18 +261,7 @@ pub async fn connect_inworld_tts(
                         Some(TtsCommand::FlushPending) => {
                             debounce_deadline = None;
                             if let Some(p) = phrase_buffer.flush_now() {
-                                let _ = dispatch_phrase(
-                                    &mut write,
-                                    p,
-                                    &model,
-                                    speed,
-                                    opts.initial_language,
-                                    &voice_override,
-                                    &opts.voice_resolver,
-                                    &mut context_seq,
-                                    &mut queue,
-                                    &mut last_activity,
-                                ).await;
+                                let _ = dispatch.send_phrase(&mut write, p).await;
                             }
                         }
                         Some(TtsCommand::ClearPending) => {
@@ -283,20 +269,20 @@ pub async fn connect_inworld_tts(
                             phrase_buffer.clear();
                         }
                         Some(TtsCommand::SetSpeed(s)) => {
-                            speed = clamp_inworld_tts_speed(s);
+                            dispatch.speed = clamp_inworld_tts_speed(s);
                         }
                         Some(TtsCommand::StopSpeaking) => {
                             debounce_deadline = None;
                             phrase_buffer.clear();
                             // Cancel active Inworld contexts so unprocessed text is neither synthesized nor billed
-                            for cid in queue.active_ids() {
+                            for cid in dispatch.queue.active_ids() {
                                 let cancel_msg = json!({
                                     "contextId": cid,
                                     "cancel_context": {}
                                 });
                                 let _ = write.send(Message::Text(cancel_msg.to_string().into())).await;
                             }
-                            queue.clear();
+                            dispatch.queue.clear();
                         }
                         Some(TtsCommand::Close) | None => {
                             manual_close = true;
@@ -308,35 +294,24 @@ pub async fn connect_inworld_tts(
                 _ = debounce_sleep => {
                     debounce_deadline = None;
                     if let Some(p) = phrase_buffer.flush_now() {
-                        if !dispatch_phrase(
-                            &mut write,
-                            p,
-                            &model,
-                            speed,
-                            opts.initial_language,
-                            &voice_override,
-                            &opts.voice_resolver,
-                            &mut context_seq,
-                            &mut queue,
-                            &mut last_activity,
-                        ).await {
+                        if !dispatch.send_phrase(&mut write, p).await {
                             break;
                         }
                     }
                 }
                 _ = maintenance_ticker.tick() => {
-                    queue.expire_stale(Duration::from_secs(12), &event_tx);
-                    if last_activity.elapsed() >= Duration::from_millis(INWORLD_KEEPALIVE_INTERVAL_MS) {
+                    dispatch.queue.expire_stale(Duration::from_secs(12), &event_tx);
+                    if dispatch.last_activity.elapsed() >= Duration::from_millis(INWORLD_KEEPALIVE_INTERVAL_MS) {
                         if write.send(Message::Ping(Vec::new().into())).await.is_err() {
                             break;
                         }
-                        last_activity = Instant::now();
+                        dispatch.last_activity = Instant::now();
                     }
                 }
                 msg = read.next() => {
                     match msg {
                         Some(Ok(Message::Text(txt))) => {
-                            last_activity = Instant::now();
+                            dispatch.last_activity = Instant::now();
                             if let Ok(env) = serde_json::from_str::<InworldWsEnvelope>(&txt) {
                                 if let Some(err) = env.error {
                                     let code = err.code.unwrap_or(0);
@@ -364,7 +339,7 @@ pub async fn connect_inworld_tts(
                                             .clone()
                                             .unwrap_or_else(|| format!("gRPC status {code}"));
                                         if let Some(cid) = &ctx_id {
-                                            queue.mark_ended(cid, &event_tx);
+                                            dispatch.queue.mark_ended(cid, &event_tx);
                                         }
                                         if code == 4 {
                                             if ctx_id.is_none() {
@@ -392,7 +367,7 @@ pub async fn connect_inworld_tts(
                                                     provider: TtsProvider::Inworld,
                                                     model: usage
                                                         .model_id
-                                                        .unwrap_or_else(|| model.clone()),
+                                                        .unwrap_or_else(|| dispatch.model.clone()),
                                                     chars,
                                                 }));
                                             }
@@ -411,7 +386,7 @@ pub async fn connect_inworld_tts(
                                     || res.flush_completed.is_some();
 
                                 if pcm_bytes.is_some() || ended {
-                                    queue.push_chunk(
+                                    dispatch.queue.push_chunk(
                                         &cid,
                                         pcm_bytes.as_deref(),
                                         ended,
@@ -421,7 +396,7 @@ pub async fn connect_inworld_tts(
                             }
                         }
                         Some(Ok(Message::Pong(_))) => {
-                            last_activity = Instant::now();
+                            dispatch.last_activity = Instant::now();
                         }
                         Some(Ok(Message::Close(_))) | None => break,
                         Some(Err(e)) => {

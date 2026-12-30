@@ -208,6 +208,12 @@ pub struct OrderedStreamQueue {
     streams: HashMap<String, ActiveTtsStream>,
 }
 
+impl Default for OrderedStreamQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl OrderedStreamQueue {
     pub fn new() -> Self {
         Self {

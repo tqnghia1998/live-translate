@@ -138,10 +138,10 @@ pub fn occluded_union_area(target: ScreenBox, occluders: &[ScreenBox]) -> f64 {
     total
 }
 
-fn pick_matching_tracked_window<'a>(
-    tracked_windows: &'a [TrackedWindowInfo],
+fn pick_matching_tracked_window(
+    tracked_windows: &[TrackedWindowInfo],
     ext_bounds: Option<Rect2D>,
-) -> Option<&'a TrackedWindowInfo> {
+) -> Option<&TrackedWindowInfo> {
     if tracked_windows.is_empty() {
         return None;
     }

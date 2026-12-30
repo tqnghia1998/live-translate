@@ -78,16 +78,15 @@ pub fn parse_origin(input: &str) -> Result<Url, String> {
         return Err("Use an HTTPS server address, or HTTP on this device only.".to_string());
     }
     let trimmed_path = url.path().trim_end_matches('/');
-    if !trimmed_path.is_empty() {
-        if !base_path_re().is_match(trimmed_path)
-            || trimmed_path.split('/').any(|seg| seg == "." || seg == "..")
+    if !trimmed_path.is_empty()
+        && (!base_path_re().is_match(trimmed_path)
+            || trimmed_path.split('/').any(|seg| seg == "." || seg == ".."))
         {
             return Err(
                 "Use a valid server URL path without query strings, fragments, or traversal."
                     .to_string(),
             );
         }
-    }
     let mut normalized = Url::parse(&url.origin().ascii_serialization())
         .map_err(|_| "Enter a valid server URL.".to_string())?;
     normalized.set_path(if trimmed_path.is_empty() {
