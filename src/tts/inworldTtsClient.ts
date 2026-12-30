@@ -248,7 +248,12 @@ export class InworldTtsClient extends EventEmitter implements TtsClientLike {
           clearTimeout(connectTimer);
           this.cancelPendingConnect = null;
           this.cleanupSocket(true);
-          reject(err);
+          const timedOut = /handshake has timed out/i.test(err.message);
+          reject(
+            timedOut
+              ? new Error(`Timed out connecting to Inworld TTS WebSocket (${this.wsUrl})`)
+              : err
+          );
           return;
         }
         if (!this.closedManually) {
