@@ -388,28 +388,28 @@ it('applies speedOverride synchronously before start and waits for TTS readiness
 });
 
 it('supports reverse-proxy sub-path server URLs and room invitations', () => {
-  expect(parseServerBaseUrl('https://tools.example.com/devtools/live-translate/')).toBe(
-    'https://tools.example.com/devtools/live-translate'
+  expect(parseServerBaseUrl('https://tools.example.com/apps/live-translate/')).toBe(
+    'https://tools.example.com/apps/live-translate'
   );
-  expect(parseServerBaseUrl('http://127.0.0.1:3000/devtools/live-translate')).toBe(
-    'http://127.0.0.1:3000/devtools/live-translate'
+  expect(parseServerBaseUrl('http://127.0.0.1:3000/apps/live-translate')).toBe(
+    'http://127.0.0.1:3000/apps/live-translate'
   );
   expect(parseServerBaseUrl('http://127.0.0.1:8787/')).toBe('http://127.0.0.1:8787');
-  expect(socketUrl('https://tools.example.com/devtools/live-translate', PERSONAL_PATH).href).toBe(
-    'wss://tools.example.com/devtools/live-translate/v1/translate'
+  expect(socketUrl('https://tools.example.com/apps/live-translate', PERSONAL_PATH).href).toBe(
+    'wss://tools.example.com/apps/live-translate/v1/translate'
   );
-  expect(socketUrl('http://127.0.0.1:3000/devtools/live-translate/', STREAM_PATH).href).toBe(
-    'ws://127.0.0.1:3000/devtools/live-translate/stream'
+  expect(socketUrl('http://127.0.0.1:3000/apps/live-translate/', STREAM_PATH).href).toBe(
+    'ws://127.0.0.1:3000/apps/live-translate/stream'
   );
-  expect(() => parseServerBaseUrl('http://tools.example.com/devtools/live-translate')).toThrow();
-  expect(() => parseServerBaseUrl('https://tools.example.com/devtools/../escape')).toThrow();
-  expect(() => parseServerBaseUrl('https://tools.example.com/devtools/live-translate?x=1')).toThrow();
+  expect(() => parseServerBaseUrl('http://tools.example.com/apps/live-translate')).toThrow();
+  expect(() => parseServerBaseUrl('https://tools.example.com/apps/../escape')).toThrow();
+  expect(() => parseServerBaseUrl('https://tools.example.com/apps/live-translate?x=1')).toThrow();
 
   const invite = readInvite(
-    'https://tools.example.com/devtools/live-translate/#room=room_1234567890abcdef&language=vi&token=tok_1234567890abcdefghij&role=listen'
+    'https://tools.example.com/apps/live-translate/#room=room_1234567890abcdef&language=vi&token=tok_1234567890abcdefghij&role=listen'
   );
   expect(invite).toEqual({
-    origin: 'https://tools.example.com/devtools/live-translate',
+    origin: 'https://tools.example.com/apps/live-translate',
     room: 'room_1234567890abcdef',
     language: 'vi',
     token: 'tok_1234567890abcdefghij',

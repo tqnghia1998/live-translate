@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 
-// SITE_BASE hosts the site under a custom sub-path, e.g. SITE_BASE=/devtools/live-translate-app.
+// SITE_BASE hosts the site under a custom sub-path, e.g. SITE_BASE=/apps/live-translate.
 // Unset, the site builds for GitHub Pages at /live-translate.
 const customBase = process.env.SITE_BASE?.trim();
 const base = (customBase ?? '/live-translate').replace(/\/+$/, '');

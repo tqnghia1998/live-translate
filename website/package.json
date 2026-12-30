@@ -8,8 +8,7 @@
     "dev": "astro dev",
     "build": "astro build",
     "preview": "astro preview",
-    "check": "astro check",
-    "publish:devtools": "node scripts/publish-devtools.mjs"
+    "check": "astro check"
   },
   "dependencies": {
     "@astrojs/starlight": "^0.43.4",

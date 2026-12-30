@@ -44,8 +44,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
     "website:dev": "npm --prefix website run dev",
     "website:build": "npm --prefix website run build",
-    "website:preview": "npm --prefix website run preview",
-    "website:publish:devtools": "npm --prefix website run publish:devtools"
+    "website:preview": "npm --prefix website run preview"
   },
   "dependencies": {
     "@radix-ui/themes": "^3.3.0",
