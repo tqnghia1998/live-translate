@@ -531,3 +531,119 @@ it('exits buffering cleanly when an unlocked native window capture closes unexpe
     'Captured window closed or became unavailable. Translation is still running.'
   );
 });
+
+it('does not flash Connecting over Waiting or active video on Pause -> Resume in Chrome Tab mode', async () => {
+  vi.stubGlobal('window', { setTimeout, clearTimeout });
+  try {
+  const statusHistory: string[] = [];
+  const chromeApp = {
+    pid: 42,
+    name: 'Google Chrome',
+    bundleId: 'com.google.Chrome',
+    audioChildPids: [],
+    windowIds: [1],
+    isProducingAudio: true,
+  };
+  const tabState = {
+    activeBrowser: 'com.google.Chrome' as const,
+    extensionConnected: true,
+    tabs: [{ id: 99, title: 'YouTube', url: 'https://www.youtube.com/watch?v=abc', audible: true, active: true }],
+    selectedTabId: 99,
+    browsers: {
+      'com.google.Chrome': {
+        browser: 'com.google.Chrome' as const,
+        extensionConnected: true,
+        tabs: [{ id: 99, title: 'YouTube', url: 'https://www.youtube.com/watch?v=abc', audible: true, active: true }],
+        selectedTabId: 99,
+        rememberedTabId: 99,
+      },
+      'com.microsoft.edgemac': {
+        browser: 'com.microsoft.edgemac' as const,
+        extensionConnected: false,
+        tabs: [],
+        selectedTabId: null,
+        rememberedTabId: null,
+      },
+    },
+  };
+
+  let resolveStartYoutube!: (s: typeof tabState) => void;
+  const controller = Object.assign(Object.create(MediaController.prototype), {
+    state: { platform: 'darwin', running: true, paused: false, playback: {} },
+    selectedApp: chromeApp,
+    cinemaOpen: true,
+    viewMode: 'cinema',
+    videoPreset: 'player',
+    captureRunId: 0,
+    youtubeRun: null,
+    youtubeGateAudio: false,
+    youtubeStatusReceivedForRun: null,
+    youtubeRetry: false,
+    nativeVideoActive: false,
+    hasRenderedFirstFrame: false,
+    pendingBrowserTarget: null,
+    browserTabsState: tabState,
+    preferredBrowserTabByBundle: new Map([['com.google.Chrome', 99]]),
+    rememberedTabUrlByBundle: new Map(),
+    stageMode: 'status',
+    stageMessage: 'Translation paused.',
+    bufferPct: 0,
+    lastEmittedBufferPct: -1,
+    audioEngine: { setVideoBufferingGate: vi.fn() },
+    api: {
+      startYoutubeVideo: vi.fn(
+        () =>
+          new Promise<typeof tabState>((resolve) => {
+            resolveStartYoutube = resolve;
+          })
+      ),
+      stopYoutubeVideo: vi.fn().mockResolvedValue(undefined),
+      stopNativeVideo: vi.fn().mockResolvedValue(undefined),
+      rememberCapture: vi.fn().mockResolvedValue(undefined),
+    },
+    clearVideoFrames: vi.fn(),
+    emitChange: vi.fn(),
+  });
+
+  const origShow = MediaController.prototype['showVideoStatus'];
+  controller.showVideoStatus = function (msg: string) {
+    statusHistory.push(msg);
+    origShow.call(this, msg);
+  };
+
+  const startPromise = controller.startYoutubeCapture(chromeApp, true);
+  // Let stopVideoCapture microtask settle so startYoutubeVideo is in flight
+  await Promise.resolve();
+  await Promise.resolve();
+
+  expect(statusHistory).toEqual(['Connecting to selected Chrome tab…']);
+
+  // Extension replies `connected` BEFORE startYoutubeVideo promise resolves
+  controller.handleYoutubeStatus({ runId: controller.captureRunId, status: 'connected' });
+  expect(statusHistory).toEqual([
+    'Connecting to selected Chrome tab…',
+    'Waiting for video frames from Chrome…',
+  ]);
+
+  // Now startYoutubeVideo resolves — must NOT overwrite back to "Connecting to selected Chrome tab…"
+  resolveStartYoutube(tabState);
+  await startPromise;
+  expect(statusHistory).toEqual([
+    'Connecting to selected Chrome tab…',
+    'Waiting for video frames from Chrome…',
+  ]);
+
+  // Once frames are actively flowing for the current tab, a duplicate `connected` ack must not wipe frames
+  controller.nativeVideoActive = true;
+  controller.pendingBrowserTarget = null;
+  controller.clearVideoFrames.mockClear();
+  controller.handleYoutubeStatus({ runId: controller.captureRunId, status: 'connected' });
+  expect(controller.clearVideoFrames).not.toHaveBeenCalled();
+  expect(statusHistory).toEqual([
+    'Connecting to selected Chrome tab…',
+    'Waiting for video frames from Chrome…',
+  ]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
