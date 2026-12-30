@@ -130,7 +130,13 @@ export function engineGlossarySaveFields(
   return glossaryChanged ? { translationTerms: validateGlossaryTerms(listTerms) } : {};
 }
 
-export const SettingsDialog: React.FC<SettingsDialogProps> = ({
+interface SettingsDialogInnerProps extends SettingsDialogProps {
+  lastFocusedApiKeySeqRef: React.MutableRefObject<number>;
+  lastFocusedServerSeqRef: React.MutableRefObject<number>;
+  lastFocusedRoomSeqRef: React.MutableRefObject<number>;
+}
+
+const SettingsDialogContent: React.FC<SettingsDialogInnerProps> = ({
   controller,
   snapshot,
   open,
@@ -140,6 +146,9 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   focusApiKeySeq,
   focusServerSeq = 0,
   focusRoomSeq = 0,
+  lastFocusedApiKeySeqRef,
+  lastFocusedServerSeqRef,
+  lastFocusedRoomSeqRef,
 }) => {
   const {
     state,
@@ -179,9 +188,6 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const serverOriginInputRef = useRef<HTMLInputElement | null>(null);
   const roomInviteInputRef = useRef<HTMLInputElement | null>(null);
   const newTermSourceRef = useRef<HTMLInputElement | null>(null);
-  const lastFocusedApiKeySeqRef = useRef(0);
-  const lastFocusedServerSeqRef = useRef(0);
-  const lastFocusedRoomSeqRef = useRef(0);
   const hydratedRef = useRef(false);
 
   useEffect(() => {
@@ -1673,3 +1679,18 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     </>
   );
 };
+
+export const SettingsDialog: React.FC<SettingsDialogProps> = React.memo((props) => {
+  const lastFocusedApiKeySeqRef = useRef(0);
+  const lastFocusedServerSeqRef = useRef(0);
+  const lastFocusedRoomSeqRef = useRef(0);
+  if (!props.open) return null;
+  return (
+    <SettingsDialogContent
+      {...props}
+      lastFocusedApiKeySeqRef={lastFocusedApiKeySeqRef}
+      lastFocusedServerSeqRef={lastFocusedServerSeqRef}
+      lastFocusedRoomSeqRef={lastFocusedRoomSeqRef}
+    />
+  );
+});

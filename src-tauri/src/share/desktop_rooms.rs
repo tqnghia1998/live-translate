@@ -169,10 +169,15 @@ async fn request_stream(
     translation_terms: &[TranslationTerm],
 ) -> Result<(serde_json::Value, Option<&'static str>), String> {
     let url = socket_url(origin, STREAM_PATH)?;
-    let (ws, response) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(&url))
+    let (mut ws, response) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(&url))
         .await
         .map_err(|_| "Timed out connecting to room server.".to_string())?
         .map_err(|e| format!("Could not connect to room server: {e}"))?;
+    let _ = match ws.get_mut() {
+        tokio_tungstenite::MaybeTlsStream::Plain(tcp) => tcp.set_nodelay(true),
+        tokio_tungstenite::MaybeTlsStream::Rustls(tls) => tls.get_ref().0.set_nodelay(true),
+        _ => Ok(()),
+    };
 
     if !translation_terms.is_empty() {
         first["translationTerms"] = serde_json::json!(translation_terms);
@@ -235,6 +240,7 @@ struct RoomsInner {
     invite: Option<RoomInvite>,
     languages: Vec<SupportedLanguage>,
     ws_tx: Option<mpsc::UnboundedSender<Message>>,
+    cancel_tx: Option<tokio::sync::watch::Sender<bool>>,
     conn_seq: u64,
     phase: u64,
     generation: Option<u32>,
@@ -310,6 +316,9 @@ impl RoomsInner {
 
     fn disconnect(&mut self) {
         self.conn_seq += 1;
+        if let Some(cancel) = self.cancel_tx.take() {
+            let _ = cancel.send(true);
+        }
         self.ws_tx = None;
         self.generation = None;
         self.reset_playback();
@@ -335,6 +344,7 @@ impl DesktopRooms {
                 invite: None,
                 languages: Vec::new(),
                 ws_tx: None,
+                cancel_tx: None,
                 conn_seq: 0,
                 phase: 0,
                 generation: None,
@@ -637,14 +647,24 @@ impl DesktopRooms {
             let Ok(ws_url) = socket_url(&invite.origin, STREAM_PATH) else {
                 return;
             };
-            let ws_res = tokio_tungstenite::connect_async(&ws_url).await;
-            let Ok((ws_stream, _)) = ws_res else {
+            let ws_res = tokio::time::timeout(
+                Duration::from_secs(12),
+                tokio_tungstenite::connect_async(&ws_url),
+            )
+            .await;
+            let Ok(Ok((mut ws_stream, _))) = ws_res else {
                 this.handle_disconnect(conn_seq, None, publish);
                 return;
+            };
+            let _ = match ws_stream.get_mut() {
+                tokio_tungstenite::MaybeTlsStream::Plain(tcp) => tcp.set_nodelay(true),
+                tokio_tungstenite::MaybeTlsStream::Rustls(tls) => tls.get_ref().0.set_nodelay(true),
+                _ => Ok(()),
             };
 
             let (mut sink, mut stream) = ws_stream.split();
             let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<Message>();
+            let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
 
             let join_msg = if let Some((_, ref pub_token)) = publish {
                 serde_json::json!({
@@ -674,6 +694,9 @@ impl DesktopRooms {
                     return;
                 }
                 g.ws_tx = Some(ws_tx.clone());
+                if let Some(prev_cancel) = g.cancel_tx.replace(cancel_tx) {
+                    let _ = prev_cancel.send(true);
+                }
             }
 
             let writer = tokio::spawn(async move {
@@ -716,7 +739,14 @@ impl DesktopRooms {
 
             let mut close_code: Option<u16> = None;
 
-            while let Some(msg_res) = stream.next().await {
+            loop {
+                let msg_res = tokio::select! {
+                    _ = cancel_rx.changed() => break,
+                    next = stream.next() => match next {
+                        Some(m) => m,
+                        None => break,
+                    }
+                };
                 if this.inner.lock().conn_seq != conn_seq {
                     break;
                 }

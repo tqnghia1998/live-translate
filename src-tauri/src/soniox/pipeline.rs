@@ -596,6 +596,39 @@ impl SonioxTranslationPipeline {
         let this = self.clone();
         tokio::spawn(async move {
             while let Some(evt) = rx.recv().await {
+                // Run YIN + FFT speaker pitch analysis completely outside `this.inner.lock()`
+                // and `speaker_assigner.lock()` so 20ms STT audio frames and TTS dispatch never stall.
+                if let SttEvent::SpeakerSegment(seg) = evt {
+                    let extracted = {
+                        let g = this.inner.lock();
+                        if g.lifecycle_epoch != epoch || g.stt_seq != seq {
+                            break;
+                        }
+                        let assigner = g.speaker_assigner.clone();
+                        drop(g);
+                        let samples = assigner.lock().extract_speaker_segment_samples(
+                            &seg.speaker,
+                            seg.start_ms,
+                            seg.end_ms,
+                        );
+                        samples.map(|s| (assigner, s))
+                    };
+                    if let Some((assigner, samples)) = extracted {
+                        let (turn_f0_opt, frames) =
+                            crate::audio::speaker_pitch::analyze_voice_samples(&samples);
+                        if let Some(turn_f0) = turn_f0_opt {
+                            assigner.lock().commit_speaker_observation(
+                                &seg.speaker,
+                                seg.start_ms,
+                                seg.end_ms,
+                                turn_f0,
+                                &frames,
+                            );
+                        }
+                    }
+                    continue;
+                }
+
                 let mut should_reconnect = false;
                 {
                     let mut g = this.inner.lock();
@@ -603,16 +636,7 @@ impl SonioxTranslationPipeline {
                         break;
                     }
                     match evt {
-                        SttEvent::InputAudio { .. } => {
-                            // Clock anchor and usage accounting are recorded synchronously inside send_audio_frame
-                        }
-                        SttEvent::SpeakerSegment(seg) => {
-                            g.speaker_assigner.lock().observe_speaker_segment(
-                                &seg.speaker,
-                                seg.start_ms,
-                                seg.end_ms,
-                            );
-                        }
+                        SttEvent::InputAudio { .. } | SttEvent::SpeakerSegment(_) => {}
                         SttEvent::SameLangWindow(win) => {
                             let now = chrono::Utc::now().timestamp_millis() as f64;
                             let start_wall = win

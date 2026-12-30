@@ -34,7 +34,12 @@ import {
 } from './lipSyncMath';
 import { WebAudioPlaybackEngine } from './audioEngine';
 import { isTauriRuntime, sendStickyDelay, type StickyFrameStats } from './tauriBridge';
-import { drawCroppedVideoFrame } from './videoCrop';
+import { drawCroppedVideoFrame, VideoCanvasRenderer } from './videoCrop';
+import {
+  configureAnnexBDecoder,
+  DECODE_LEAD_MS,
+  MAX_DECODED_QUEUE,
+} from './videoDecoderConfig';
 
 const BACKLOG_BOOST_ON_QUEUE_MS = 750;
 const BACKLOG_BOOST_HOLD_MS = 300;
@@ -134,6 +139,7 @@ interface QueuedEncodedPacket {
   chunk: EncodedVideoChunk;
   capturedAtMs: number;
   isKeyFrame: boolean;
+  codec?: string;
 }
 
 class EncodedDelayQueue {
@@ -153,8 +159,8 @@ class EncodedDelayQueue {
   clear(): void {
     this.queue = [];
   }
-  push(chunk: EncodedVideoChunk, capturedAtMs: number): void {
-    this.queue.push({ chunk, capturedAtMs, isKeyFrame: chunk.type === 'key' });
+  push(chunk: EncodedVideoChunk, capturedAtMs: number, codec?: string): void {
+    this.queue.push({ chunk, capturedAtMs, isKeyFrame: chunk.type === 'key', codec });
     while (this.queue.length > 2 && capturedAtMs - this.queue[0].capturedAtMs > this.maxBufferMs) {
       const nextKey = this.queue.findIndex((item, idx) => idx > 0 && item.isKeyFrame);
       if (nextKey > 0) this.queue.splice(0, nextKey);
@@ -212,8 +218,6 @@ interface DecodedVideoItem {
   presentAtPerf: number;
 }
 
-const DECODE_LEAD_MS = 35;
-const MAX_DECODED_QUEUE = 6;
 const SENTENCE_END_TAIL_RE = /[.!?。！？]["'”’»）)]*$/;
 
 function createCueTrack(): SubtitleCueTrack {
@@ -299,14 +303,15 @@ function formatActiveCue(text: string, latinMaxChars: number): string {
 }
 
 function extractAvcCodecFromAnnexB(data: Uint8Array): string | null {
-  for (let i = 0; i + 7 < data.length; i++) {
+  const limit = Math.min(data.length, 4096);
+  for (let i = 0; i + 7 < limit; i++) {
     let naluOffset = -1;
     if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 0 && data[i + 3] === 1) {
       naluOffset = i + 4;
     } else if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1) {
       naluOffset = i + 3;
     }
-    if (naluOffset !== -1 && naluOffset + 3 < data.length) {
+    if (naluOffset !== -1 && naluOffset + 3 < limit) {
       const nalType = data[naluOffset] & 0x1f;
       if (nalType === 7) {
         const profile = data[naluOffset + 1].toString(16).padStart(2, '0').toUpperCase();
@@ -339,6 +344,7 @@ export class MediaController {
   // Direct DOM refs for 60Hz zero-rerender rendering
   private videoCanvas: HTMLCanvasElement | null = null;
   private videoCtx: CanvasRenderingContext2D | null = null;
+  private videoRenderer: VideoCanvasRenderer | null = null;
   private lastRenderedFrame: VideoFrame | null = null;
 
   // State fields
@@ -393,6 +399,7 @@ export class MediaController {
   private translatedCaptionFaded = false;
   private syncStatus: SyncStatus = EMPTY_SYNC_STATUS;
   private usage: UsageSnapshot | null = null;
+  private settingsOpen = false;
   private roomState: RoomSnapshot | null = null;
   private toast: ToastMessage | null = null;
   private toastSeq = 0;
@@ -422,6 +429,8 @@ export class MediaController {
   private decodedFramesSinceDecoderReset = 0;
   private flushingForFirstFrame = false;
   private lastNativeCodec = 'avc1.64002A';
+  private preferHwDecode = true;
+  private consecutiveHwDecodeErrors = 0;
   private videoDecoder: VideoDecoder | null = null;
   private readonly decodedFrameQueue: DecodedVideoItem[] = [];
   private renderRafId: number | null = null;
@@ -564,10 +573,22 @@ export class MediaController {
   }
 
   attachCanvas(canvas: HTMLCanvasElement | null): void {
+    if (this.videoCanvas === canvas) return;
+    this.videoRenderer?.dispose();
+    this.videoRenderer = null;
     this.videoCanvas = canvas;
-    this.videoCtx = canvas ? canvas.getContext('2d', { alpha: false, desynchronized: true }) : null;
-    if (canvas && this.videoCtx && this.lastRenderedFrame) {
-      this.drawFrameToCanvas(this.lastRenderedFrame);
+    this.videoCtx = null;
+    if (canvas) {
+      const renderer = new VideoCanvasRenderer(canvas);
+      if (renderer.isWebGL) {
+        this.videoRenderer = renderer;
+      } else {
+        renderer.dispose();
+        this.videoCtx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+      }
+      if ((this.videoRenderer || this.videoCtx) && this.lastRenderedFrame) {
+        this.drawFrameToCanvas(this.lastRenderedFrame);
+      }
     }
   }
 
@@ -576,7 +597,7 @@ export class MediaController {
   }
 
   private drawFrameToCanvas(frame: VideoFrame): void {
-    if (!this.videoCanvas || !this.videoCtx) return;
+    if (!this.videoCanvas || (!this.videoRenderer && !this.videoCtx)) return;
     const contentCrop =
       this.viewMode === 'cinema' &&
       this.nativeVideoActive &&
@@ -594,7 +615,12 @@ export class MediaController {
       this.viewMode === 'sticky'
         ? this.overlayLayout.crop
         : (contentCrop ?? { left: 0, top: 0, right: 0, bottom: 0 });
-    drawCroppedVideoFrame(this.videoCanvas, this.videoCtx, frame, crop);
+    if (this.videoRenderer && this.videoRenderer.draw(frame, crop)) {
+      return;
+    }
+    if (this.videoCtx) {
+      drawCroppedVideoFrame(this.videoCanvas, this.videoCtx, frame, crop);
+    }
   }
 
   private clearLastRenderedFrame(): void {
@@ -741,6 +767,10 @@ export class MediaController {
 
   private handleBeforeUnload = (): void => {
     this.clearMovieSubtitles();
+    if (this.toastTimer !== null) {
+      window.clearTimeout(this.toastTimer);
+      this.toastTimer = null;
+    }
     if (this.idleAppPollTimer !== null) {
       window.clearInterval(this.idleAppPollTimer);
       this.idleAppPollTimer = null;
@@ -756,8 +786,17 @@ export class MediaController {
     this.initSeq++;
     window.removeEventListener('beforeunload', this.handleBeforeUnload);
     this.handleBeforeUnload();
+    this.audioEngine.dispose();
     for (const unsub of this.unsubscribers) unsub();
     this.unsubscribers.length = 0;
+  }
+
+  setSettingsOpen(open: boolean): void {
+    if (this.settingsOpen === open) return;
+    this.settingsOpen = open;
+    if (open) {
+      this.emitChange();
+    }
   }
 
   // MARK: - Picker & App Selection
@@ -1601,7 +1640,10 @@ export class MediaController {
       this.api.onStateChanged((snapshot) => this.applyStateSnapshot(snapshot)),
       this.api.onUsageChanged((usage) => {
         this.usage = usage;
-        this.emitChange();
+        // Only trigger a React tree re-render on 1Hz usage ticks while SettingsDialog is open
+        if (this.settingsOpen) {
+          this.emitChange();
+        }
       }),
       this.api.onSubtitle((payload) => this.handleSubtitle(payload)),
       this.api.onTranslatedAudio((payload) => this.handleTranslatedAudio(payload)),
@@ -1641,6 +1683,9 @@ export class MediaController {
         ? [
             this.api.onOverlayLayout((layout) => {
               this.overlayLayout = layout;
+              // In Tauri Sticky mode, `sticky-overlay` receives `overlay:layout` directly from Rust;
+              // skip re-rendering `main` at 30 Hz to prevent redundant IPC echoes.
+              if (this.isTauriStickyActive()) return;
               if (this.viewMode === 'sticky' && this.lastRenderedFrame) {
                 this.drawFrameToCanvas(this.lastRenderedFrame);
               }
@@ -1852,6 +1897,7 @@ export class MediaController {
   private resetActivePlaybackState(): void {
     this.clearBacklogSpeedBoost();
     this.audioEngine.flushAll();
+    this.audioEngine.suspend();
     this.clearMovieSubtitles();
     this.syncStatus = EMPTY_SYNC_STATUS;
   }
@@ -2000,6 +2046,7 @@ export class MediaController {
     const TAIL_HOLD_MS = 2200;
     const MIN_CUE_VISIBLE_MS = 1800;
 
+    let captionChanged = false;
     while (this.spokenCueQueue.length > 0 && this.spokenCueQueue[0].startAtPerf - LEAD_MS <= now + 15) {
       const next = this.spokenCueQueue.shift()!;
       if (this.activeSpokenCue && this.activeSpokenCue.streamId !== next.streamId) {
@@ -2017,6 +2064,9 @@ export class MediaController {
       }
       this.translatedCaption = next.text;
       this.translatedCaptionFaded = false;
+      captionChanged = true;
+    }
+    if (captionChanged) {
       this.emitChange();
     }
 
@@ -2074,6 +2124,7 @@ export class MediaController {
         endAtPerf: startAtPerf + chunkDurMs,
       };
       this.spokenCuesById.set(payload.streamId, cue);
+      evictOldestMapEntries(this.spokenCuesById, 64);
       this.spokenCueQueue.push(cue);
       this.lastScheduledSpokenEndPerf = cue.endAtPerf;
       this.tickSpokenSubtitleScheduler();
@@ -2102,7 +2153,6 @@ export class MediaController {
     if (!this.state?.running || this.state.paused) return;
     if (payload.latencyMs !== undefined) {
       this.lipSyncMath.recordTranslationLatency(payload.latencyMs);
-      this.updateSyncStatusTooltip();
     }
 
     const isSource = payload.kind === 'source';
@@ -2166,7 +2216,6 @@ export class MediaController {
           alignPadMs = Math.min(550, Math.round(earlyByMs));
         }
       }
-      this.updateSyncStatusTooltip();
     }
     this.scheduleSpokenSubtitleForAudio(payload, alignPadMs);
     this.audioEngine.playTranslatedPcm24k(payload.pcm24k, payload.latencyMs, alignPadMs);
@@ -2380,7 +2429,7 @@ export class MediaController {
     if (stats.decodeMs > 0) {
       this.lipSyncMath.recordDecodeMs(stats.decodeMs);
     }
-    this.lipSyncMath.recordVisualDelayMs(stats.visualDelayMs, stats.poppedDelayMs, true);
+    this.lipSyncMath.recordVisualDelayMs(stats.visualDelayMs, stats.poppedDelayMs, true, stats.dtMs);
     if (stats.fps > 0) {
       this.currentFps = stats.fps;
     }
@@ -2399,7 +2448,7 @@ export class MediaController {
       isFirst,
       true
     );
-    if (Math.abs(nextDelay - this.delayQueue.getDelayMs()) >= 1) {
+    if (Math.abs(nextDelay - this.delayQueue.getDelayMs()) >= 0.05) {
       this.updateDelayTarget(nextDelay);
     }
 
@@ -2412,18 +2461,38 @@ export class MediaController {
   }
 
   private updateDelayTarget(ms: number): void {
-    const clamped = Math.max(0, Math.min(MAX_VIDEO_QUEUE_DELAY_MS, Math.round(ms)));
+    // Keep fractional ms precision so 120 Hz ProMotion slew steps aren't quantized away
+    const clamped = Math.max(0, Math.min(MAX_VIDEO_QUEUE_DELAY_MS, ms));
     this.delayQueue.setDelayMs(clamped);
     if (this.isTauriStickyActive()) {
-      if (this.lastSentStickyDelayMs < 0 || Math.abs(clamped - this.lastSentStickyDelayMs) >= 4) {
-        this.lastSentStickyDelayMs = clamped;
-        sendStickyDelay(clamped);
+      const rounded = Math.round(clamped);
+      if (this.lastSentStickyDelayMs < 0 || Math.abs(rounded - this.lastSentStickyDelayMs) >= 4) {
+        this.lastSentStickyDelayMs = rounded;
+        sendStickyDelay(rounded);
       }
     }
     if (this.cinemaOpen && !this.hasRenderedFirstFrame) {
       const b = this.lipSyncMath.getBreakdown(clamped);
       this.audioEngine.setBackgroundDelayMs(this.computeBackgroundDelayMs(b));
     }
+  }
+
+  private setSyncStatusIfChanged(next: SyncStatus): void {
+    const prev = this.syncStatus;
+    if (
+      prev.visible === next.visible &&
+      prev.severity === next.severity &&
+      prev.syncLabel === next.syncLabel &&
+      prev.delayLabel === next.delayLabel &&
+      prev.fpsLabel === next.fpsLabel &&
+      prev.syncTooltip === next.syncTooltip &&
+      prev.delayTooltip === next.delayTooltip &&
+      prev.fpsTooltip === next.fpsTooltip
+    ) {
+      return;
+    }
+    this.syncStatus = next;
+    this.emitChange();
   }
 
   private updateSyncStatusTooltip(): void {
@@ -2460,7 +2529,8 @@ export class MediaController {
       const syncTooltip = `${offsetDesc}${manualOffsetTag}`;
       const fpsTooltip = `Video · ${this.currentFps} fps`;
 
-      this.syncStatus = {
+      this.audioEngine.setBackgroundDelayMs(this.computeBackgroundDelayMs(b));
+      this.setSyncStatusIfChanged({
         visible: true,
         severity,
         syncLabel,
@@ -2469,11 +2539,9 @@ export class MediaController {
         syncTooltip,
         delayTooltip,
         fpsTooltip,
-      };
-      this.audioEngine.setBackgroundDelayMs(this.computeBackgroundDelayMs(b));
-      this.emitChange();
+      });
     } else if (!this.cinemaOpen) {
-      this.syncStatus = {
+      this.setSyncStatusIfChanged({
         visible: true,
         severity: 'neutral',
         syncLabel: '',
@@ -2482,8 +2550,7 @@ export class MediaController {
         syncTooltip: '',
         delayTooltip,
         fpsTooltip: '',
-      };
-      this.emitChange();
+      });
     }
   }
 
@@ -2564,7 +2631,9 @@ export class MediaController {
     if (!this.state?.running || this.cinemaOpen) {
       this.syncStatus = EMPTY_SYNC_STATUS;
     }
-    if (this.videoCtx && this.videoCanvas && this.videoCanvas.width > 0 && this.videoCanvas.height > 0) {
+    if (this.videoRenderer) {
+      this.videoRenderer.clear();
+    } else if (this.videoCtx && this.videoCanvas && this.videoCanvas.width > 0 && this.videoCanvas.height > 0) {
       this.videoCtx.clearRect(0, 0, this.videoCanvas.width, this.videoCanvas.height);
     }
     this.emitChange();
@@ -2610,12 +2679,7 @@ export class MediaController {
 
     if (this.nativeVideoActive) {
       const codec = this.lastNativeCodec || 'avc1.42C032';
-      this.videoDecoder.configure({
-        codec,
-        hardwareAcceleration: 'prefer-software',
-        optimizeForLatency: true,
-        avc: { format: 'annexb' },
-      } as VideoDecoderConfig);
+      configureAnnexBDecoder(this.videoDecoder, codec, this.preferHwDecode);
     }
   }
 
@@ -2632,14 +2696,14 @@ export class MediaController {
       const dtMs = Math.min(100, Math.max(1, rawDtMs));
 
       // In Tauri Sticky mode, the native `sticky-overlay` window owns H.264 decoding and drives
-      // lip-sync timing via `handleStickyFrameStats()` so macOS hidden-WKWebView rAF throttling
-      // on `main` can never corrupt `visualBiasMsEma` or stall auto-delay slewing.
+      // lip-sync timing via `handleStickyFrameStats()`. Park `main`'s rAF completely until
+      // `resumeCinemaDecoderAfterSticky()` switches back to Cinema mode.
       if (this.isTauriStickyActive()) {
-        this.renderRafId = requestAnimationFrame(tick);
+        this.renderRafId = null;
         return;
       }
 
-      const canRenderCanvas = Boolean(this.videoCtx && this.videoCanvas);
+      const canRenderCanvas = Boolean(this.videoCanvas && (this.videoRenderer || this.videoCtx));
       if (this.decodedFrameQueue.length > 0 && canRenderCanvas) {
         let dueItem: DecodedVideoItem | null = null;
         while (this.decodedFrameQueue.length > 0 && this.decodedFrameQueue[0].presentAtPerf <= now + 4) {
@@ -2664,7 +2728,8 @@ export class MediaController {
             this.lipSyncMath.recordVisualDelayMs(
               now - dueItem.capPerf + 30,
               dueItem.poppedDelayMs,
-              true
+              true,
+              dtMs
             );
           }
           if (!this.hasRenderedFirstFrame) {
@@ -2683,7 +2748,7 @@ export class MediaController {
         !this.hasRenderedFirstFrame,
         true
       );
-      if (Math.abs(nextDelay - this.delayQueue.getDelayMs()) >= 1) {
+      if (Math.abs(nextDelay - this.delayQueue.getDelayMs()) >= 0.05) {
         this.updateDelayTarget(nextDelay);
       }
 
@@ -2724,16 +2789,19 @@ export class MediaController {
             this.reconfigureVideoDecoder(false);
           }
         } else {
-          const freeSlots = Math.max(
-            0,
-            MAX_DECODED_QUEUE - this.decodedFrameQueue.length - this.videoDecoder.decodeQueueSize
-          );
+          // Decouple decodedFrameQueue capacity from decodeQueueSize so multi-frame software
+          // fallback buffering never starves feeding.
+          const freeSlots = Math.max(0, MAX_DECODED_QUEUE - this.decodedFrameQueue.length);
           const popBudget = Math.min(4, freeSlots);
           const due =
             popBudget > 0 ? this.delayQueue.popDue(now + DECODE_LEAD_MS, popBudget) : [];
           const currentTargetDelay = this.delayQueue.getDelayMs();
           for (const item of due) {
-            if (this.decoderNeedsKeyFrame) {
+            if (item.isKeyFrame && item.codec && item.codec !== this.lastNativeCodec) {
+              this.lastNativeCodec = item.codec;
+              this.reconfigureVideoDecoder(false);
+              this.decoderNeedsKeyFrame = false;
+            } else if (this.decoderNeedsKeyFrame) {
               if (!item.isKeyFrame) continue;
               this.decoderNeedsKeyFrame = false;
             }
@@ -2745,7 +2813,7 @@ export class MediaController {
               });
               evictOldestMapEntries(this.decodeStartTimes, 480);
               evictOldestMapEntries(this.frameCapturePerfTimes, 480);
-              this.videoDecoder.decode(item.chunk);
+              this.videoDecoder?.decode(item.chunk);
               if (this.fedFramesSinceDecoderReset === 0) {
                 this.firstFedAtPerf = now;
               }
@@ -2810,9 +2878,18 @@ export class MediaController {
   }
 
   private createSharedVideoDecoder(): VideoDecoder {
-    return new VideoDecoder({
+    const dec = new VideoDecoder({
       output: (decodedFrame: VideoFrame) => {
+        if (this.videoDecoder !== dec || !this.nativeVideoActive) {
+          try {
+            decodedFrame.close();
+          } catch {
+            // Ignore
+          }
+          return;
+        }
         this.decodedFramesSinceDecoderReset++;
+        this.consecutiveHwDecodeErrors = 0;
         const nowPerf = performance.now();
         const decodeStart = this.decodeStartTimes.get(decodedFrame.timestamp);
         if (decodeStart !== undefined) {
@@ -2843,17 +2920,26 @@ export class MediaController {
         }
       },
       error: (err) => {
+        if (this.videoDecoder !== dec) return;
         console.error('[Sync] VideoDecoder error (self-healing on next keyframe):', err);
+        if (this.preferHwDecode) {
+          this.consecutiveHwDecodeErrors++;
+          if (this.consecutiveHwDecodeErrors >= 2) {
+            this.preferHwDecode = false;
+            console.warn('[Sync] Falling back to software H.264 VideoDecoder after hardware errors.');
+          }
+        }
         this.decoderNeedsKeyFrame = true;
         if (this.state?.running && this.nativeVideoActive) {
           queueMicrotask(() => {
-            if (this.state?.running && this.nativeVideoActive) {
+            if (this.videoDecoder === dec && this.state?.running && this.nativeVideoActive) {
               this.reconfigureVideoDecoder(true);
             }
           });
         }
       },
     });
+    return dec;
   }
 
   private async startNativeMacCursorFreeCapture(
@@ -3155,19 +3241,13 @@ export class MediaController {
   private enqueueAnnexBFrame(frame: NativeVideoFramePayload): void {
     if (!this.nativeVideoActive || !this.state?.running) return;
     if (this.isTauriStickyActive()) return;
+    let packetCodec: string | undefined;
     if (frame.isKeyFrame && this.videoDecoder) {
-      const codec = extractAvcCodecFromAnnexB(frame.data);
+      packetCodec = extractAvcCodecFromAnnexB(frame.data) ?? undefined;
       if (this.videoDecoder.state === 'unconfigured') {
-        const resolvedCodec = codec ?? 'avc1.42C032';
+        const resolvedCodec = packetCodec ?? 'avc1.42C032';
         this.lastNativeCodec = resolvedCodec;
-        this.videoDecoder.configure({
-          codec: resolvedCodec,
-          hardwareAcceleration: 'prefer-software',
-          optimizeForLatency: true,
-          avc: { format: 'annexb' },
-        } as VideoDecoderConfig);
-      } else if (codec && codec !== this.lastNativeCodec) {
-        this.lastNativeCodec = codec;
+        configureAnnexBDecoder(this.videoDecoder, resolvedCodec, this.preferHwDecode);
       }
     } else if (this.videoDecoder && this.videoDecoder.state === 'unconfigured') {
       return;
@@ -3194,7 +3274,6 @@ export class MediaController {
         this.nativePtsOffsetMs === null ||
         this.lastNativePtsMs < 0 ||
         ptsMs < this.lastNativePtsMs ||
-        ptsMs - this.lastNativePtsMs > 500 ||
         Math.abs(measuredOffset - this.nativePtsOffsetMs) > 250
       ) {
         this.nativePtsOffsetMs = measuredOffset;
@@ -3208,7 +3287,7 @@ export class MediaController {
       smoothCapPerf = this.lastSmoothCapPerf + 1;
     }
     this.lastSmoothCapPerf = smoothCapPerf;
-    this.delayQueue.push(chunk, smoothCapPerf);
+    this.delayQueue.push(chunk, smoothCapPerf, packetCodec);
   }
 
   private async syncVideoToApp(

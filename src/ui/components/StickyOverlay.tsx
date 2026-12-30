@@ -10,16 +10,6 @@ interface StickyOverlayProps {
 }
 
 export const OVERLAY_STYLES = `
-  @property --peek-fade-px {
-    syntax: '<length>';
-    inherits: true;
-    initial-value: 0px;
-  }
-  @property --peek-edge-alpha {
-    syntax: '<number>';
-    inherits: true;
-    initial-value: 1;
-  }
   html, body, #root {
     margin: 0;
     padding: 0;
@@ -38,13 +28,6 @@ export const OVERLAY_STYLES = `
     background: transparent;
     border-radius: 12px;
     container-type: inline-size;
-    --peek-fade-px: 0px;
-    --peek-edge-alpha: 1;
-    transition:
-      --peek-fade-px 0.18s ease,
-      --peek-edge-alpha 0.18s ease,
-      border-bottom-left-radius 0.14s ease,
-      border-bottom-right-radius 0.14s ease;
   }
   .sticky-overlay-fullscreen {
     border-radius: 0;
@@ -64,8 +47,6 @@ export const OVERLAY_STYLES = `
   .sticky-overlay-peeking {
     border-bottom-left-radius: 0;
     border-bottom-right-radius: 0;
-    --peek-fade-px: 44px;
-    --peek-edge-alpha: 0;
   }
   .sticky-video-canvas {
     width: 100%;
@@ -74,17 +55,21 @@ export const OVERLAY_STYLES = `
     object-fit: fill;
     pointer-events: none;
     transition: opacity 0.16s ease;
+  }
+  /* Only apply the bottom fade mask while actively peeking so 99% of 60fps playback
+     avoids an extra offscreen mask texture + alpha-compositing pass on the live canvas. */
+  .sticky-overlay-peeking .sticky-video-canvas {
     -webkit-mask-image: linear-gradient(
       to bottom,
       rgba(0, 0, 0, 1) 0%,
-      rgba(0, 0, 0, 1) calc(100% - var(--peek-fade-px)),
-      rgba(0, 0, 0, var(--peek-edge-alpha)) 100%
+      rgba(0, 0, 0, 1) calc(100% - 44px),
+      rgba(0, 0, 0, 0) 100%
     );
     mask-image: linear-gradient(
       to bottom,
       rgba(0, 0, 0, 1) 0%,
-      rgba(0, 0, 0, 1) calc(100% - var(--peek-fade-px)),
-      rgba(0, 0, 0, var(--peek-edge-alpha)) 100%
+      rgba(0, 0, 0, 1) calc(100% - 44px),
+      rgba(0, 0, 0, 0) 100%
     );
   }
   .sticky-video-hidden {
@@ -500,7 +485,7 @@ export const OVERLAY_STYLES = `
   }
 `;
 
-export const StickyOverlay: React.FC<StickyOverlayProps> = ({
+export const StickyOverlay: React.FC<StickyOverlayProps> = React.memo(({
   controller,
   snapshot,
   onOpenSettings,
@@ -508,12 +493,71 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
   const isTauri = isTauriRuntime();
   const latestSnapshotRef = useRef(snapshot);
   latestSnapshotRef.current = snapshot;
+  const onOpenSettingsRef = useRef(onOpenSettings);
+  onOpenSettingsRef.current = onOpenSettings;
+  const lastPushedRef = useRef<{
+    stageMode: UISnapshot['stageMode'];
+    paused: boolean;
+    captionsEnabled: boolean;
+    sourceCaption: string;
+    sourceCaptionFaded: boolean;
+    translatedCaption: string;
+    translatedCaptionFaded: boolean;
+    syncStatus: UISnapshot['syncStatus'];
+    audioSyncOffsetMs: number;
+    targetLanguage: SupportedLanguage;
+    startStopPending: UISnapshot['startStopPending'];
+    pausePending: UISnapshot['pausePending'];
+    appLabel: string;
+    toastId: number | null;
+  } | null>(null);
 
-  const pushStickyState = () => {
+  const pushStickyState = (force = false) => {
     const snap = latestSnapshotRef.current;
+    const paused = Boolean(snap.state?.paused);
+    const targetLanguage = snap.state?.targetLanguage ?? 'en';
+    const appLabel = snap.selectedApp?.name || snap.state?.selectedAppName || 'Browser';
+    const toastId = snap.toast?.id ?? null;
+    const prev = lastPushedRef.current;
+    if (
+      !force &&
+      prev &&
+      prev.stageMode === snap.stageMode &&
+      prev.paused === paused &&
+      prev.captionsEnabled === snap.captionsEnabled &&
+      prev.sourceCaption === snap.sourceCaption &&
+      prev.sourceCaptionFaded === snap.sourceCaptionFaded &&
+      prev.translatedCaption === snap.translatedCaption &&
+      prev.translatedCaptionFaded === snap.translatedCaptionFaded &&
+      prev.syncStatus === snap.syncStatus &&
+      prev.audioSyncOffsetMs === snap.audioSyncOffsetMs &&
+      prev.targetLanguage === targetLanguage &&
+      prev.startStopPending === snap.startStopPending &&
+      prev.pausePending === snap.pausePending &&
+      prev.appLabel === appLabel &&
+      prev.toastId === toastId
+    ) {
+      return;
+    }
+    lastPushedRef.current = {
+      stageMode: snap.stageMode,
+      paused,
+      captionsEnabled: snap.captionsEnabled,
+      sourceCaption: snap.sourceCaption,
+      sourceCaptionFaded: snap.sourceCaptionFaded,
+      translatedCaption: snap.translatedCaption,
+      translatedCaptionFaded: snap.translatedCaptionFaded,
+      syncStatus: snap.syncStatus,
+      audioSyncOffsetMs: snap.audioSyncOffsetMs,
+      targetLanguage,
+      startStopPending: snap.startStopPending,
+      pausePending: snap.pausePending,
+      appLabel,
+      toastId,
+    };
     sendStickyState({
       stageMode: snap.stageMode,
-      paused: Boolean(snap.state?.paused),
+      paused,
       captionsEnabled: snap.captionsEnabled,
       sourceCaption: snap.sourceCaption,
       sourceCaptionFaded: snap.sourceCaptionFaded,
@@ -522,24 +566,24 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
       syncStatus: snap.syncStatus,
       overlayLayout: snap.overlayLayout,
       audioSyncOffsetMs: snap.audioSyncOffsetMs,
-      targetLanguage: snap.state?.targetLanguage ?? 'en',
+      targetLanguage,
       startStopPending: snap.startStopPending,
       pausePending: snap.pausePending,
-      appLabel: snap.selectedApp?.name || snap.state?.selectedAppName || 'Browser',
+      appLabel,
       toast: snap.toast,
       videoDelayMs: controller.getVideoDelayMs(),
     });
   };
 
   // In Tauri v2, the sticky overlay is a native transparent always-on-top WebviewWindow
-  // (`?window=sticky`) that decodes H.264 frames directly from Rust's loopback binary WebSocket.
+  // (`sticky.html`) that decodes H.264 frames directly from Rust's loopback binary WebSocket.
   // Push HUD/subtitle/sync/delay state into it and handle user actions coming back.
   useEffect(() => {
     if (!isTauri) return;
     const unsub = onStickyAction((action) => {
       switch (action.type) {
         case 'ready':
-          pushStickyState();
+          pushStickyState(true);
           sendStickyDelay(controller.getVideoDelayMs());
           break;
         case 'toggle-pause':
@@ -563,7 +607,7 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
           break;
         case 'open-settings':
           void controller.setViewMode('cinema');
-          onOpenSettings();
+          onOpenSettingsRef.current();
           break;
         case 'set-cinema':
           void controller.setViewMode('cinema');
@@ -576,12 +620,12 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = ({
       }
     });
     return unsub;
-  }, [isTauri, controller, onOpenSettings]);
+  }, [isTauri, controller]);
 
   useEffect(() => {
     if (!isTauri) return;
-    pushStickyState();
+    pushStickyState(false);
   }, [isTauri, controller, snapshot]);
 
   return null;
-};
+});

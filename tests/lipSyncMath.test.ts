@@ -196,6 +196,23 @@ describe('LiveLipSyncMath (Shared Production & E2E Lip-Sync Controller)', () => 
     math.setExpectedTtsProvider('soniox');
     expect(math.getBreakdown().translationMs).toBe(2450);
   });
+
+  it('preserves fractional slew steps on 120Hz ProMotion displays instead of clamping to 1ms/tick', () => {
+    const math = new LiveLipSyncMath({ headless: true });
+    for (let i = 0; i < 6; i++) {
+      math.recordTranslationLatency(2400);
+    }
+    const target = math.getBreakdown().targetQueueDelayMs;
+    // Lock initial delay
+    expect(math.stepAutoDelay(target, 16, true, true)).toBe(target);
+
+    // 50ms drift (> 35ms deadband) stepped at 120Hz (dt=8.33ms):
+    // slew = max(45, 50*0.65) = 45 ms/s -> step should be ~0.375ms, NOT 1.0ms (which would be 120ms/s!)
+    const start = target - 50;
+    const next = math.stepAutoDelay(start, 8.333, false, true);
+    expect(next - start).toBeGreaterThan(0.3);
+    expect(next - start).toBeLessThan(0.5);
+  });
 });
 
 describe('SyncSeverityDwellTracker', () => {

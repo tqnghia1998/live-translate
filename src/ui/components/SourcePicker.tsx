@@ -92,7 +92,7 @@ interface SourcePickerProps {
   onOpenChange: (open: boolean) => void;
 }
 
-export const SourcePicker: React.FC<SourcePickerProps> = ({
+export const SourcePicker: React.FC<SourcePickerProps> = React.memo(({
   controller,
   snapshot,
   open,
@@ -542,6 +542,7 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
           maxWidth: 'calc(100vw - 24px)',
         }}
       >
+        {open && (
         <Flex align="stretch" style={{ width: '100%' }}>
           <Flex
             direction="column"
@@ -700,7 +701,8 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
             </>
           )}
         </Flex>
+        )}
       </Popover.Content>
     </Popover.Root>
   );
-};
+});

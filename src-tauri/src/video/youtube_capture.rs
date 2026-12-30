@@ -509,6 +509,17 @@ impl YoutubeCapture {
         false
     }
 
+    pub fn request_keyframe(&self) {
+        let g = self.inner.lock();
+        if let Some(client) = g.clients.get(&g.active_browser) {
+            if let Some(tab_id) = client.selected_tab_id {
+                let payload =
+                    serde_json::json!({ "type": "request-keyframe", "tabId": tab_id }).to_string();
+                let _ = client.tx.send(payload);
+            }
+        }
+    }
+
     pub fn stop_tab(&self, browser: Option<&str>) {
         let mut g = self.inner.lock();
         let keys: Vec<String> = match browser {

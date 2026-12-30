@@ -13,6 +13,8 @@ export interface WorkletQueueTelemetry {
   primed?: boolean;
 }
 
+const EMPTY_U8 = new Uint8Array(0);
+
 /**
  * Native 24kHz Real-Time AudioWorklet Engine (+ Vis-Synced AI BGM Playback &
  * Cinema Mode 0ms-lip-sync same-target-language original voice passthrough).
@@ -38,6 +40,7 @@ export class WebAudioPlaybackEngine {
   private bgWorkletInitPromise: Promise<void> | null = null;
   private videoBufferingGated = false;
   private bufferingGateTimer: number | null = null;
+  private suspendTimer: number | null = null;
   private pendingBgmChunks: Array<{
     left: Float32Array<ArrayBuffer>;
     right: Float32Array<ArrayBuffer>;
@@ -45,9 +48,14 @@ export class WebAudioPlaybackEngine {
     capturedAtMs?: number;
     chunkDurMs: number;
   }> = [];
+  private pendingRawChunks: Array<{
+    left: Float32Array<ArrayBuffer>;
+    right: Float32Array<ArrayBuffer>;
+    endWallMs: number;
+  }> = [];
   private pendingPassWindows: RawPassWindowPayload[] = [];
-  private bgmByteRemainder: Uint8Array = new Uint8Array(0);
-  private rawByteRemainder: Uint8Array = new Uint8Array(0);
+  private bgmByteRemainder: Uint8Array = EMPTY_U8;
+  private rawByteRemainder: Uint8Array = EMPTY_U8;
   private bgTargetDelayMs = 25;
   private bgLastSentDelayMs = -1;
   private bgTargetGain = 0;
@@ -63,7 +71,65 @@ export class WebAudioPlaybackEngine {
    *  Keep `bgmCtx` lazy until BGM or same-language raw passthrough actually arrives so
    *  Bluetooth AirPods in 24kHz HFP mode (Zoom) don't run an unnecessary second 48kHz stream. */
   warmUp(): void {
+    this.cancelPendingSuspend();
     this.ensureTranslatedWorklet();
+  }
+
+  private cancelPendingSuspend(): void {
+    if (this.suspendTimer !== null) {
+      window.clearTimeout(this.suspendTimer);
+      this.suspendTimer = null;
+    }
+  }
+
+  /**
+   * Suspends idle AudioContexts after Stop/Pause so CoreAudio stops waking the
+   * 24 kHz + 48 kHz AudioWorklet threads (~560 wakeups/sec) while idle.
+   */
+  suspend(): void {
+    this.cancelPendingSuspend();
+    this.suspendTimer = window.setTimeout(() => {
+      this.suspendTimer = null;
+      if (this.translatedCtx && this.translatedCtx.state === 'running') {
+        void this.translatedCtx.suspend().catch(() => {});
+      }
+      if (this.bgmCtx && this.bgmCtx.state === 'running') {
+        void this.bgmCtx.suspend().catch(() => {});
+      }
+    }, 60);
+  }
+
+  dispose(): void {
+    this.cancelPendingSuspend();
+    if (this.bufferingGateTimer !== null) {
+      window.clearTimeout(this.bufferingGateTimer);
+      this.bufferingGateTimer = null;
+    }
+    this.flushAll();
+    if (this.translatedCtx) {
+      try {
+        void this.translatedCtx.close();
+      } catch {
+        // Ignore
+      }
+      this.translatedCtx = null;
+      this.translatedGain = null;
+      this.workletNode = null;
+      this.workletReady = false;
+      this.workletInitPromise = null;
+    }
+    if (this.bgmCtx) {
+      try {
+        void this.bgmCtx.close();
+      } catch {
+        // Ignore
+      }
+      this.bgmCtx = null;
+      this.bgmGain = null;
+      this.bgWorkletNode = null;
+      this.bgWorkletReady = false;
+      this.bgWorkletInitPromise = null;
+    }
   }
 
   /**
@@ -123,6 +189,7 @@ export class WebAudioPlaybackEngine {
   }
 
   private ensureTranslatedWorklet(): void {
+    this.cancelPendingSuspend();
     if (!this.translatedCtx) {
       this.translatedCtx = new AudioContext({
         sampleRate: 24000,
@@ -197,6 +264,7 @@ export class WebAudioPlaybackEngine {
   }
 
   private ensureBgWorklet(sampleRate: number): void {
+    this.cancelPendingSuspend();
     const targetSr = sampleRate > 0 ? sampleRate : 48000;
     if (this.bgmCtx && this.bgmSampleRate !== targetSr) {
       try {
@@ -210,6 +278,7 @@ export class WebAudioPlaybackEngine {
       this.bgWorkletReady = false;
       this.bgWorkletInitPromise = null;
       this.pendingBgmChunks = [];
+      this.pendingRawChunks = [];
     }
 
     if (!this.bgmCtx) {
@@ -271,6 +340,20 @@ export class WebAudioPlaybackEngine {
             );
           }
           this.pendingBgmChunks = [];
+          for (const raw of this.pendingRawChunks) {
+            const tailAgeMs = Math.max(0, Math.min(6500, flushNow - raw.endWallMs));
+            node.port.postMessage(
+              {
+                type: 'rawPcm',
+                left: raw.left,
+                right: raw.right,
+                endWallMs: raw.endWallMs,
+                tailAgeMs,
+              },
+              [raw.left.buffer, raw.right.buffer]
+            );
+          }
+          this.pendingRawChunks = [];
           for (const win of this.pendingPassWindows) {
             node.port.postMessage({
               type: 'passWindow',
@@ -288,7 +371,7 @@ export class WebAudioPlaybackEngine {
   }
 
   setBackgroundDelayMs(delayMs: number): void {
-    const clamped = Math.max(25, Math.min(5000, Math.round(delayMs)));
+    const clamped = Math.max(25, Math.min(6500, Math.round(delayMs)));
     this.bgTargetDelayMs = clamped;
     if (
       this.bgWorkletReady &&
@@ -367,7 +450,7 @@ export class WebAudioPlaybackEngine {
     this.bgmByteRemainder =
       consumedBytes < combined.byteLength
         ? combined.slice(consumedBytes)
-        : new Uint8Array(0);
+        : EMPTY_U8;
     if (frames === 0) return;
 
     const view = new DataView(combined.buffer, combined.byteOffset, consumedBytes);
@@ -422,7 +505,6 @@ export class WebAudioPlaybackEngine {
   playRawPcmForPassthrough(payload: RawPassthroughAudioPayload): void {
     const sr = payload.sampleRate || 48000;
     this.ensureBgWorklet(sr);
-    if (!this.bgWorkletReady || !this.bgWorkletNode) return;
 
     const channels = Math.max(1, payload.channels);
     const bytesPerSample = payload.format === 's16le' ? 2 : 4;
@@ -439,7 +521,7 @@ export class WebAudioPlaybackEngine {
     const frames = Math.floor(combined.byteLength / bytesPerFrame);
     const consumedBytes = frames * bytesPerFrame;
     this.rawByteRemainder =
-      consumedBytes < combined.byteLength ? combined.slice(consumedBytes) : new Uint8Array(0);
+      consumedBytes < combined.byteLength ? combined.slice(consumedBytes) : EMPTY_U8;
     if (frames === 0) return;
 
     const view = new DataView(combined.buffer, combined.byteOffset, consumedBytes);
@@ -474,17 +556,24 @@ export class WebAudioPlaybackEngine {
       }
     }
 
-    const tailAgeMs = Math.max(0, Math.min(4500, Date.now() - payload.endWallMs));
-    this.bgWorkletNode.port.postMessage(
-      {
-        type: 'rawPcm',
-        left,
-        right,
-        endWallMs: payload.endWallMs,
-        tailAgeMs,
-      },
-      [left.buffer, right.buffer]
-    );
+    if (this.bgWorkletReady && this.bgWorkletNode) {
+      const tailAgeMs = Math.max(0, Math.min(6500, Date.now() - payload.endWallMs));
+      this.bgWorkletNode.port.postMessage(
+        {
+          type: 'rawPcm',
+          left,
+          right,
+          endWallMs: payload.endWallMs,
+          tailAgeMs,
+        },
+        [left.buffer, right.buffer]
+      );
+    } else {
+      this.pendingRawChunks.push({ left, right, endWallMs: payload.endWallMs });
+      if (this.pendingRawChunks.length > 200) {
+        this.pendingRawChunks.shift();
+      }
+    }
   }
 
   addRawPassWindow(win: RawPassWindowPayload): void {
@@ -515,16 +604,17 @@ export class WebAudioPlaybackEngine {
   }
 
   flushBgmOnly(): void {
-    this.bgmByteRemainder = new Uint8Array(0);
+    this.bgmByteRemainder = EMPTY_U8;
     this.pendingBgmChunks = [];
     this.bgTargetGain = 0;
     this.bgWorkletNode?.port.postMessage({ type: 'flushBgm' });
   }
 
   flushOriginalAudio(): void {
-    this.bgmByteRemainder = new Uint8Array(0);
-    this.rawByteRemainder = new Uint8Array(0);
+    this.bgmByteRemainder = EMPTY_U8;
+    this.rawByteRemainder = EMPTY_U8;
     this.pendingBgmChunks = [];
+    this.pendingRawChunks = [];
     this.pendingPassWindows = [];
     if (this.bgWorkletNode) {
       this.bgWorkletNode.port.postMessage({ type: 'flush' });
@@ -532,7 +622,8 @@ export class WebAudioPlaybackEngine {
   }
 
   clearCinemaOriginalVoice(): void {
-    this.rawByteRemainder = new Uint8Array(0);
+    this.rawByteRemainder = EMPTY_U8;
+    this.pendingRawChunks = [];
     this.pendingPassWindows = [];
     this.bgWorkletNode?.port.postMessage({ type: 'flushRaw' });
   }

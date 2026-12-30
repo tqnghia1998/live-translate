@@ -81,6 +81,7 @@
     let height;
     let lastFrameAt = 0;
     let lastReattachAt = 0;
+    let lastFullVideoScanAt = 0;
     let nextEncodeAt = -Infinity;
     let lastKeyAt = -Infinity;
     let lastTimestampUs = -1;
@@ -331,7 +332,7 @@
       const mediaTime = video.currentTime;
       if (paused && !needsKey && pausedEncodedTime === mediaTime && width === w && height === h) return;
       const minInterval = 1000 / limits.fps;
-      if (now < nextEncodeAt - minInterval * 0.25 || pendingFrames >= 4) return;
+      if (now < nextEncodeAt - minInterval * 0.25 || pendingFrames >= 10) return;
       waiting = false;
       try {
         if (!encoder || width !== w || height !== h) {
@@ -341,7 +342,7 @@
           const next = new VideoEncoder({
             output(chunk) {
               if (encoder !== next || !connected) return;
-              if (pendingFrames >= 4 || chunk.byteLength > 2 * 1024 * 1024 - 21) {
+              if (pendingFrames >= 10 || chunk.byteLength > 2 * 1024 * 1024 - 21) {
                 needsKey = true;
                 return;
               }
@@ -568,7 +569,21 @@
 
     function observeVideo() {
       if (!connected || failed) return;
-      const player = findMainVideo(video);
+      const now = performance.now();
+      // Avoid 4 Hz full-DOM `querySelectorAll('*')` scans on non-YouTube pages while our
+      // attached `<video>` is connected and actively playing; re-scan immediately if missing/paused
+      // or at most every 2s to notice a better candidate.
+      const attachedHealthy =
+        video &&
+        video.isConnected &&
+        !video.paused &&
+        !video.ended &&
+        video.readyState >= 2;
+      let player = video;
+      if (!attachedHealthy || isYoutubeWatch() || now - lastFullVideoScanAt >= 2000) {
+        lastFullVideoScanAt = now;
+        player = findMainVideo(video);
+      }
       if (player !== video) {
         stopGeometryWatchers();
         detachSource();
@@ -582,7 +597,6 @@
         return;
       }
       sendGeometry();
-      const now = performance.now();
       if (!video.paused && now - lastFrameAt > 1800) {
         unavailable();
         if (usingTrackCapture) {

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Button, Callout, Flex, IconButton, Spinner, Text, Theme } from '@radix-ui/themes';
 import { AlertCircle, AlertTriangle, Check, Copy, Info, Maximize2, Play, RefreshCw, X } from 'lucide-react';
 import type { MediaController } from './mediaController';
@@ -82,18 +82,30 @@ export const App: React.FC<AppProps> = ({ controller }) => {
     controller.clearCredentialsPrompt();
   }, [snapshot.needsCredentialsPrompt, controller]);
 
-  const handleOpenSettings = (tab: 'engine' | 'controls' | 'usage' = 'engine') => {
+  useEffect(() => {
+    controller.setSettingsOpen(settingsOpen);
+  }, [controller, settingsOpen]);
+
+  const handleOpenSettings = useCallback((tab: 'engine' | 'controls' | 'usage' = 'engine') => {
     setPickerOpen(false);
     setSettingsTab(tab);
     setSettingsOpen(true);
-  };
+  }, []);
 
-  const handleOpenRoomSettings = () => {
+  const handleOpenControlsSettings = useCallback(() => {
+    handleOpenSettings('controls');
+  }, [handleOpenSettings]);
+
+  const handleOpenRoomSettings = useCallback(() => {
     setPickerOpen(false);
     setSettingsTab('engine');
     setSettingsOpen(true);
     setFocusRoomSeq((n) => n + 1);
-  };
+  }, []);
+
+  const handleOpenPicker = useCallback(() => {
+    setPickerOpen(true);
+  }, []);
 
   const toastColor: 'teal' | 'amber' | 'red' =
     snapshot.toast?.level === 'error'
@@ -127,7 +139,7 @@ export const App: React.FC<AppProps> = ({ controller }) => {
               <StickyOverlay
                 controller={controller}
                 snapshot={snapshot}
-                onOpenSettings={() => handleOpenSettings('controls')}
+                onOpenSettings={handleOpenControlsSettings}
               />
               <main className="stage-shell stage-idle-bg no-drag" style={{ padding: 24 }}>
                 <Flex direction="column" align="center" gap="3" style={{ maxWidth: 360, textAlign: 'center' }}>
@@ -191,7 +203,7 @@ export const App: React.FC<AppProps> = ({ controller }) => {
             <Stage
               controller={controller}
               snapshot={snapshot}
-              onOpenPicker={() => setPickerOpen(true)}
+              onOpenPicker={handleOpenPicker}
               onOpenEngineSettings={handleOpenRoomSettings}
             />
           )}

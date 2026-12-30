@@ -4,6 +4,7 @@ import CoreAudio
 import CoreGraphics
 import Darwin
 import Foundation
+import os
 
 // MARK: - JSON Models
 
@@ -300,9 +301,16 @@ func listAppsCommand(includeIcons: Bool) {
 
     // Exclude our own parent Electron app's audio helpers so its translated speech output
     // doesn't falsely mark IDE/terminal ancestors (e.g. Antigravity) as producing audio!
-    let audioProcesses = getAllAudioProcesses().filter { proc in
+    var ancestorsByPid: [pid_t: Set<pid_t>] = [:]
+    let rawAudioProcesses = getAllAudioProcesses()
+    for proc in rawAudioProcesses {
+        if ancestorsByPid[proc.pid] == nil {
+            ancestorsByPid[proc.pid] = getAncestorPids(of: proc.pid)
+        }
+    }
+    let audioProcesses = rawAudioProcesses.filter { proc in
         if proc.pid == myPid || proc.pid == myParentPid { return false }
-        if myParentPid > 1 && getAncestorPids(of: proc.pid).contains(myParentPid) { return false }
+        if myParentPid > 1 && (ancestorsByPid[proc.pid]?.contains(myParentPid) ?? false) { return false }
         return true
     }
     let windowsByPid = getWindowIdsByPid()
@@ -317,7 +325,7 @@ func listAppsCommand(includeIcons: Bool) {
         // Find all audio processes belonging to this app's process tree or helper bundle IDs
         let matchingAudio = audioProcesses.filter { proc in
             if proc.pid == pid { return true }
-            if getAncestorPids(of: proc.pid).contains(pid) { return true }
+            if ancestorsByPid[proc.pid]?.contains(pid) ?? false { return true }
             if !bundleId.isEmpty && !proc.bundleId.isEmpty && bundleId != "com.github.Electron" {
                 if proc.bundleId == bundleId || proc.bundleId.hasPrefix(bundleId + ".") {
                     return true
@@ -447,6 +455,32 @@ func getDefaultOutputLatencyInfo() -> (latencyMs: Int, transport: String, device
     _ = AudioObjectGetPropertyData(dev, &safAddr, 0, nil, &u32Sz, &safety)
     _ = AudioObjectGetPropertyData(dev, &bufAddr, 0, nil, &u32Sz, &bufFrames)
 
+    // Include kAudioStreamPropertyLatency from the device's output stream (where USB DACs,
+    // HDMI/DP monitors, and Bluetooth codecs report additional hardware/interface latency).
+    var streamLat: UInt32 = 0
+    var streamsAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyStreams,
+        mScope: kAudioObjectPropertyScopeOutput,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var streamsSize: UInt32 = 0
+    if AudioObjectGetPropertyDataSize(dev, &streamsAddr, 0, nil, &streamsSize) == noErr,
+       streamsSize >= UInt32(MemoryLayout<AudioStreamID>.stride)
+    {
+        let count = Int(streamsSize) / MemoryLayout<AudioStreamID>.stride
+        var streams = [AudioStreamID](repeating: kAudioObjectUnknown, count: count)
+        if AudioObjectGetPropertyData(dev, &streamsAddr, 0, nil, &streamsSize, &streams) == noErr,
+           let firstStream = streams.first, firstStream != kAudioObjectUnknown
+        {
+            var sLatAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioStreamPropertyLatency,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            _ = AudioObjectGetPropertyData(firstStream, &sLatAddr, 0, nil, &u32Sz, &streamLat)
+        }
+    }
+
     var transportType: UInt32 = 0
     var trAddr = AudioObjectPropertyAddress(
         mSelector: kAudioDevicePropertyTransportType,
@@ -455,7 +489,7 @@ func getDefaultOutputLatencyInfo() -> (latencyMs: Int, transport: String, device
     )
     _ = AudioObjectGetPropertyData(dev, &trAddr, 0, nil, &u32Sz, &transportType)
 
-    let halMs = Int(round(Double(devLat + safety + bufFrames) * 1000.0 / sr))
+    let halMs = Int(round(Double(devLat + safety + bufFrames + streamLat) * 1000.0 / sr))
     let isBluetooth =
         transportType == kAudioDeviceTransportTypeBluetooth
         || transportType == kAudioDeviceTransportTypeBluetoothLE
@@ -489,7 +523,14 @@ final class ProcessTapController: @unchecked Sendable {
     private var ioProcID: AudioDeviceIOProcID?
     private var processListListenerBlock: AudioObjectPropertyListenerBlock?
     private var defaultOutputListenerBlock: AudioObjectPropertyListenerBlock?
+    private var outputDeviceRateListenerBlock: AudioObjectPropertyListenerBlock?
+    private var watchedOutputDeviceID: AudioDeviceID = kAudioObjectUnknown
     private var tapListListenerBlock: AudioObjectPropertyListenerBlock?
+    private var processRefreshWorkItem: DispatchWorkItem?
+    private let listenerQueue = DispatchQueue(
+        label: "com.universal.translator.ca-listeners",
+        qos: .utility
+    )
 
     private var currentSampleRate: Double = 48000
     private var currentChannels: UInt32 = 2
@@ -501,6 +542,19 @@ final class ProcessTapController: @unchecked Sendable {
         label: "com.universal.translator.pcm-stdout",
         qos: .userInteractive
     )
+    // Pre-allocated real-time SPSC PCM ring buffer (512 KB ≈ 1.36s @ 48kHz stereo f32le)
+    // + pre-allocated planar interleave scratch so the 5.33ms CoreAudio IOProc performs
+    // zero heap allocations, zero ARC retains, zero Obj-C NSLocks, and zero DispatchQueue.async calls.
+    private let ringCapacity: Int = 524_288
+    private let ringBuffer: UnsafeMutablePointer<UInt8>
+    private let interleaveScratchCap: Int = 32_768
+    private let interleaveScratch: UnsafeMutablePointer<Float>
+    private var ringIndexLock = os_unfair_lock_s()
+    private var ringHead: Int = 0
+    private var ringTail: Int = 0
+    private var ringCount: Int = 0
+    private var writerStopped: Bool = false
+    private let dataReadySem = DispatchSemaphore(value: 0)
     private var lastTappedObjectIDs: [AudioObjectID] = []
     private var emptyPollTimer: DispatchSourceTimer?
 
@@ -508,6 +562,13 @@ final class ProcessTapController: @unchecked Sendable {
         self.targetPid = targetPid
         self.isMuted = initialMuted
         self.targetBundleId = NSRunningApplication(processIdentifier: targetPid)?.bundleIdentifier
+        self.ringBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: ringCapacity)
+        self.interleaveScratch = UnsafeMutablePointer<Float>.allocate(capacity: interleaveScratchCap)
+    }
+
+    deinit {
+        ringBuffer.deallocate()
+        interleaveScratch.deallocate()
     }
 
     func start() throws {
@@ -519,13 +580,16 @@ final class ProcessTapController: @unchecked Sendable {
         let initialObjectIDs = matched.map { $0.objectID }.sorted()
         lastTappedObjectIDs = initialObjectIDs
 
-        // 2. Build Process Tap + Aggregate Device + IOProc
+        // 2. Start dedicated stdout PCM writer loop and build Process Tap + Aggregate Device + IOProc
+        startStdoutWriterLoop()
         try buildTapAndAggregateDeviceLocked(objectIDs: initialObjectIDs)
 
         // 3. Watch for new child processes, output route switches (Speakers <-> AirPods),
+        //    Bluetooth A2DP <-> HFP profile switches (NominalSampleRate / Latency on active device),
         //    and external system-audio taps (screen recorders) that can disturb CoreAudio mute state
         installProcessListListener()
         installDefaultOutputListener()
+        installActiveOutputDeviceListener()
         installTapListListener()
 
         // If no audio process existed yet when Start was clicked, poll lightly every 250ms
@@ -775,13 +839,23 @@ final class ProcessTapController: @unchecked Sendable {
             mElement: kAudioObjectPropertyElementMain
         )
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.refreshTappedProcesses(forceReapplyMute: false)
+            guard let self else { return }
+            // Debounce browser helper process bursts by 120ms to avoid back-to-back tap rebuilds
+            self.listenerQueue.async { [weak self] in
+                guard let self else { return }
+                self.processRefreshWorkItem?.cancel()
+                let item = DispatchWorkItem { [weak self] in
+                    self?.refreshTappedProcesses(forceReapplyMute: false)
+                }
+                self.processRefreshWorkItem = item
+                self.listenerQueue.asyncAfter(deadline: .now() + 0.12, execute: item)
+            }
         }
         self.processListListenerBlock = block
         AudioObjectAddPropertyListenerBlock(
             AudioObjectID(kAudioObjectSystemObject),
             &address,
-            DispatchQueue.global(qos: .utility),
+            listenerQueue,
             block
         )
     }
@@ -795,6 +869,7 @@ final class ProcessTapController: @unchecked Sendable {
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             // Delay briefly so Bluetooth A2DP / AirPods finish settling on the new route, then rebuild tap cleanly
             DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                self?.installActiveOutputDeviceListener()
                 self?.rebuildTapOnRouteChange()
             }
         }
@@ -802,9 +877,83 @@ final class ProcessTapController: @unchecked Sendable {
         AudioObjectAddPropertyListenerBlock(
             AudioObjectID(kAudioObjectSystemObject),
             &address,
-            DispatchQueue.global(qos: .utility),
+            listenerQueue,
             block
         )
+    }
+
+    private func removeActiveOutputDeviceListener(deviceID: AudioDeviceID, block: AudioObjectPropertyListenerBlock?) {
+        guard deviceID != kAudioObjectUnknown, let block else { return }
+        var srAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var latAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyLatency,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectRemovePropertyListenerBlock(deviceID, &srAddr, listenerQueue, block)
+        AudioObjectRemovePropertyListenerBlock(deviceID, &latAddr, listenerQueue, block)
+    }
+
+    /// Watches `NominalSampleRate` and `Latency` on the active default output device so Bluetooth
+    /// A2DP (48 kHz, ~185 ms) <-> HFP call mode (16/24 kHz, ~65 ms) transitions emit `output_route_changed`
+    /// even when the default output `AudioDeviceID` stays unchanged!
+    private func installActiveOutputDeviceListener() {
+        var defAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dev: AudioDeviceID = kAudioObjectUnknown
+        var sz = UInt32(MemoryLayout<AudioDeviceID>.stride)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &defAddr, 0, nil, &sz, &dev) == noErr,
+              dev != kAudioObjectUnknown
+        else { return }
+
+        stateLock.lock()
+        let prevDev = watchedOutputDeviceID
+        let prevBlock = outputDeviceRateListenerBlock
+        if prevDev == dev && prevBlock != nil {
+            stateLock.unlock()
+            return
+        }
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                guard let self else { return }
+                self.stateLock.lock()
+                let active = !self.isStopped && self.tapID != kAudioObjectUnknown
+                self.stateLock.unlock()
+                guard active else { return }
+                let outInfo = getDefaultOutputLatencyInfo()
+                emitEvent([
+                    "type": "output_route_changed",
+                    "outputHwLatencyMs": outInfo.latencyMs,
+                    "outputTransport": outInfo.transport,
+                    "outputDeviceName": outInfo.deviceName,
+                ])
+            }
+        }
+        watchedOutputDeviceID = dev
+        outputDeviceRateListenerBlock = block
+        stateLock.unlock()
+
+        removeActiveOutputDeviceListener(deviceID: prevDev, block: prevBlock)
+
+        var srAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var latAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyLatency,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectAddPropertyListenerBlock(dev, &srAddr, listenerQueue, block)
+        AudioObjectAddPropertyListenerBlock(dev, &latAddr, listenerQueue, block)
     }
 
     private func installTapListListener() {
@@ -961,55 +1110,90 @@ final class ProcessTapController: @unchecked Sendable {
         guard !audioBufferList.isEmpty else { return }
 
         if !isNonInterleaved || audioBufferList.count == 1 {
-            // Interleaved Float32 PCM (standard for stereo/mono mixdown tap)
+            // Interleaved Float32 PCM (standard for stereo/mono mixdown tap) — zero heap allocs
             let buf = audioBufferList[0]
             guard let mData = buf.mData, buf.mDataByteSize > 0 else { return }
-            let data = Data(bytes: mData, count: Int(buf.mDataByteSize))
-            writePCMToStdout(data)
+            enqueuePcmBytesRT(
+                mData.assumingMemoryBound(to: UInt8.self),
+                count: Int(buf.mDataByteSize)
+            )
         } else {
-            // Non-interleaved planar Float32 -> interleave into [L0, R0, L1, R1, ...]
+            // Non-interleaved planar Float32 -> interleave into pre-allocated scratch (zero heap allocs)
             let channelCount = min(audioBufferList.count, expectedChannels)
-            guard channelCount > 0, let firstData = audioBufferList[0].mData else { return }
+            guard channelCount > 0, audioBufferList[0].mData != nil else { return }
             let frameCount = Int(audioBufferList[0].mDataByteSize) / MemoryLayout<Float>.stride
-            guard frameCount > 0 else { return }
+            let totalFloats = frameCount * channelCount
+            guard frameCount > 0, totalFloats <= interleaveScratchCap else { return }
 
-            var interleaved = [Float](repeating: 0, count: frameCount * channelCount)
             for ch in 0..<channelCount {
                 guard let chData = audioBufferList[ch].mData else { continue }
                 let chSamples = chData.bindMemory(to: Float.self, capacity: frameCount)
                 for frame in 0..<frameCount {
-                    interleaved[frame * channelCount + ch] = chSamples[frame]
+                    interleaveScratch[frame * channelCount + ch] = chSamples[frame]
                 }
             }
-            _ = firstData
-            let data = interleaved.withUnsafeBufferPointer { ptr in
-                Data(buffer: ptr)
-            }
-            writePCMToStdout(data)
+            let rawBytes = UnsafeRawPointer(interleaveScratch).assumingMemoryBound(to: UInt8.self)
+            enqueuePcmBytesRT(rawBytes, count: totalFloats * MemoryLayout<Float>.stride)
         }
     }
 
-    private let pendingWriteLock = NSLock()
-    private var pendingWriteChunks: Int = 0
-
-    private func writePCMToStdout(_ data: Data) {
-        pendingWriteLock.lock()
-        if pendingWriteChunks >= 40 {
-            pendingWriteLock.unlock()
+    /// Real-time safe SPSC enqueue into pre-allocated ring buffer (zero heap allocations, zero ARC,
+    /// zero blocking syscalls; `os_unfair_lock` protects only O(1) index updates, ~10 ns).
+    @inline(__always)
+    private func enqueuePcmBytesRT(_ src: UnsafePointer<UInt8>, count: Int) {
+        guard count > 0, count <= ringCapacity else { return }
+        os_unfair_lock_lock(&ringIndexLock)
+        if writerStopped || (ringCapacity - ringCount) < count {
+            os_unfair_lock_unlock(&ringIndexLock)
             return
         }
-        pendingWriteChunks += 1
-        pendingWriteLock.unlock()
+        let tail = ringTail
+        os_unfair_lock_unlock(&ringIndexLock)
 
-        writeQueue.async {
-            defer {
-                self.pendingWriteLock.lock()
-                self.pendingWriteChunks = max(0, self.pendingWriteChunks - 1)
-                self.pendingWriteLock.unlock()
-            }
-            data.withUnsafeBytes { rawBuf in
-                guard let base = rawBuf.baseAddress else { return }
-                var remaining = rawBuf.count
+        let first = min(count, ringCapacity - tail)
+        memcpy(ringBuffer.advanced(by: tail), src, first)
+        let rem = count - first
+        if rem > 0 {
+            memcpy(ringBuffer, src.advanced(by: first), rem)
+        }
+
+        os_unfair_lock_lock(&ringIndexLock)
+        let wasEmpty = (ringCount == 0)
+        ringTail = (tail + count) & (ringCapacity - 1)
+        ringCount += count
+        os_unfair_lock_unlock(&ringIndexLock)
+
+        if wasEmpty {
+            dataReadySem.signal()
+        }
+    }
+
+    private func startStdoutWriterLoop() {
+        os_unfair_lock_lock(&ringIndexLock)
+        writerStopped = false
+        ringHead = 0
+        ringTail = 0
+        ringCount = 0
+        os_unfair_lock_unlock(&ringIndexLock)
+
+        writeQueue.async { [weak self] in
+            guard let self else { return }
+            while true {
+                os_unfair_lock_lock(&self.ringIndexLock)
+                let stopped = self.writerStopped
+                let avail = self.ringCount
+                let head = self.ringHead
+                os_unfair_lock_unlock(&self.ringIndexLock)
+
+                if avail == 0 {
+                    if stopped { return }
+                    self.dataReadySem.wait()
+                    continue
+                }
+
+                let chunkLen = min(avail, self.ringCapacity - head)
+                let base = self.ringBuffer.advanced(by: head)
+                var remaining = chunkLen
                 var offset = 0
                 while remaining > 0 {
                     let written = Darwin.write(STDOUT_FILENO, base.advanced(by: offset), remaining)
@@ -1022,6 +1206,11 @@ final class ProcessTapController: @unchecked Sendable {
                     offset += written
                     remaining -= written
                 }
+
+                os_unfair_lock_lock(&self.ringIndexLock)
+                self.ringHead = (head + chunkLen) & (self.ringCapacity - 1)
+                self.ringCount -= chunkLen
+                os_unfair_lock_unlock(&self.ringIndexLock)
             }
         }
     }
@@ -1045,8 +1234,17 @@ final class ProcessTapController: @unchecked Sendable {
         processListListenerBlock = nil
         let outListener = defaultOutputListenerBlock
         defaultOutputListenerBlock = nil
+        let watchedDev = watchedOutputDeviceID
+        watchedOutputDeviceID = kAudioObjectUnknown
+        let rateListener = outputDeviceRateListenerBlock
+        outputDeviceRateListenerBlock = nil
         let tapListener = tapListListenerBlock
         tapListListenerBlock = nil
+
+        os_unfair_lock_lock(&ringIndexLock)
+        writerStopped = true
+        os_unfair_lock_unlock(&ringIndexLock)
+        dataReadySem.signal()
 
         // Fail-safe: explicitly unmute BEFORE destroying tap or waiting on property listeners
         if tapID != kAudioObjectUnknown, let desc = tapDescription {
@@ -1080,6 +1278,8 @@ final class ProcessTapController: @unchecked Sendable {
         stateLock.unlock()
 
         // Remove CoreAudio property listeners outside stateLock (safe if callback awaits stateLock)
+        removeActiveOutputDeviceListener(deviceID: watchedDev, block: rateListener)
+
         if let block = procListener {
             var address = AudioObjectPropertyAddress(
                 mSelector: kAudioHardwarePropertyProcessObjectList,
@@ -1089,7 +1289,7 @@ final class ProcessTapController: @unchecked Sendable {
             AudioObjectRemovePropertyListenerBlock(
                 AudioObjectID(kAudioObjectSystemObject),
                 &address,
-                DispatchQueue.global(qos: .utility),
+                listenerQueue,
                 block
             )
         }
@@ -1103,7 +1303,7 @@ final class ProcessTapController: @unchecked Sendable {
             AudioObjectRemovePropertyListenerBlock(
                 AudioObjectID(kAudioObjectSystemObject),
                 &address,
-                DispatchQueue.global(qos: .utility),
+                listenerQueue,
                 block
             )
         }

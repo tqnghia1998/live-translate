@@ -295,7 +295,8 @@ export class LiveLipSyncMath {
   recordVisualDelayMs(
     ms: number,
     poppedTargetDelayMs?: number,
-    decodeLeadAbsorbed = true
+    decodeLeadAbsorbed = true,
+    dtMs?: number
   ): void {
     if (!Number.isFinite(ms) || ms < 0 || ms > 8000) return;
     this.visualDelayMsEma =
@@ -306,7 +307,13 @@ export class LiveLipSyncMath {
         this.videoDisplayOverheadMs +
         (decodeLeadAbsorbed ? 0 : this.decodeMsEma);
       const residual = Math.max(-100, Math.min(200, ms - modeled));
-      this.visualBiasMsEma = this.visualBiasMsEma * 0.88 + residual * 0.12;
+      // Use time-constant EMA (~135ms) when dtMs is provided so 12.5 Hz Sticky stats and
+      // 30/60/120 Hz Cinema frames converge at the exact same speed.
+      const alpha =
+        typeof dtMs === 'number' && Number.isFinite(dtMs) && dtMs > 0
+          ? 1 - Math.exp(-Math.max(8, Math.min(200, dtMs)) / 135)
+          : 0.12;
+      this.visualBiasMsEma = this.visualBiasMsEma * (1 - alpha) + residual * alpha;
     }
   }
 
@@ -420,7 +427,8 @@ export class LiveLipSyncMath {
           : this.maxSlewMsPerSec;
     const gain = inManualBurst ? 1.5 : inWarmup ? 0.85 : 0.65;
     const slew = Math.min(slewCap, Math.max(this.minSlewMsPerSec, absErr * gain));
-    const maxStep = Math.max(1, (slew * Math.max(0, dtMs)) / 1000);
+    // Keep fractional ms step so 120 Hz ProMotion displays don't clamp 0.375ms -> 1ms/tick (120 ms/s!)
+    const maxStep = (slew * Math.max(0, dtMs)) / 1000;
     return absErr <= maxStep ? target : currentDelayMs + Math.sign(err) * maxStep;
   }
 }

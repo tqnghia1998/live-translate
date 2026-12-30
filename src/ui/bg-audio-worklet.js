@@ -26,8 +26,8 @@ class BgAudioProcessor extends AudioWorkletBase {
     const optSr = options && options.processorOptions && options.processorOptions.sampleRate;
     this.sr = (typeof sampleRate === 'number' && sampleRate > 0 ? sampleRate : optSr) || 48000;
 
-    // 6-second stereo ring buffer (~2.3 MB)
-    this.cap = Math.round(this.sr * 6);
+    // 8-second stereo ring buffer (supports up to 6.5s Cinema Vis delay + jitter cushion)
+    this.cap = Math.round(this.sr * 8);
     this.leftRing = new Float32Array(this.cap);
     this.rightRing = new Float32Array(this.cap);
     this.totalWritten = 0;
@@ -39,8 +39,12 @@ class BgAudioProcessor extends AudioWorkletBase {
     this.targetGain = 0;
     this.currentGain = 0;
     this.playbackStep = 1.0;
+    this.currentPlaybackStep = 1.0;
+    this.lastBgmL = 0;
+    this.lastBgmR = 0;
     this.lastChunkFrames = 0;
     this.lastTailAgeMs = 0;
+    this.samplesPlayedSincePush = 0;
     this.emptyBlocks = 0;
     this.reprimeAfterBlocks = Math.round((this.sr * 1.5) / 128);
     this.wasStarved = false;
@@ -77,7 +81,7 @@ class BgAudioProcessor extends AudioWorkletBase {
         }
         const tailAgeMs =
           typeof msg.tailAgeMs === 'number' && Number.isFinite(msg.tailAgeMs)
-            ? Math.max(0, Math.min(5000, msg.tailAgeMs))
+            ? Math.max(0, Math.min(6500, msg.tailAgeMs))
             : 0;
         this.pushStereo(msg.left, msg.right, tailAgeMs);
       } else if (
@@ -89,7 +93,7 @@ class BgAudioProcessor extends AudioWorkletBase {
           typeof msg.endWallMs === 'number' && Number.isFinite(msg.endWallMs) ? msg.endWallMs : 0;
         const tailAgeMs =
           typeof msg.tailAgeMs === 'number' && Number.isFinite(msg.tailAgeMs)
-            ? Math.max(0, Math.min(5000, msg.tailAgeMs))
+            ? Math.max(0, Math.min(6500, msg.tailAgeMs))
             : 0;
         this.pushRawStereo(msg.left, msg.right, endWallMs, tailAgeMs);
       } else if (
@@ -101,7 +105,7 @@ class BgAudioProcessor extends AudioWorkletBase {
       } else if (msg.type === 'config') {
         if (typeof msg.delayMs === 'number' && Number.isFinite(msg.delayMs)) {
           const prevTargetMs = this.targetDelayMs;
-          this.targetDelayMs = Math.max(25, Math.min(5000, msg.delayMs));
+          this.targetDelayMs = Math.max(25, Math.min(6500, msg.delayMs));
           if (this.startupDelaySamples > 0) {
             const deltaSamples = Math.round(((this.targetDelayMs - prevTargetMs) / 1000) * this.sr);
             this.startupDelaySamples = Math.max(
@@ -109,7 +113,12 @@ class BgAudioProcessor extends AudioWorkletBase {
               Math.min(Math.round(this.sr * 1.5), this.startupDelaySamples + deltaSamples)
             );
           } else if (this.primed && this.lastChunkFrames > 0) {
-            this.updateRateForDrift(this.lastChunkFrames, this.lastTailAgeMs, false);
+            this.updateRateForDrift(
+              this.lastChunkFrames,
+              this.lastTailAgeMs,
+              false,
+              this.samplesPlayedSincePush
+            );
           }
         }
         if (typeof msg.gain === 'number' && Number.isFinite(msg.gain)) {
@@ -135,8 +144,12 @@ class BgAudioProcessor extends AudioWorkletBase {
     this.targetGain = 0;
     this.currentGain = 0;
     this.playbackStep = 1.0;
+    this.currentPlaybackStep = 1.0;
+    this.lastBgmL = 0;
+    this.lastBgmR = 0;
     this.lastChunkFrames = 0;
     this.lastTailAgeMs = 0;
+    this.samplesPlayedSincePush = 0;
     this.emptyBlocks = 0;
     this.wasStarved = false;
     this.xfadeRemaining = 0;
@@ -260,8 +273,9 @@ class BgAudioProcessor extends AudioWorkletBase {
     return Math.min(maxLag, Math.max(remainingSamples, minHopCushion));
   }
 
-  updateRateForDrift(chunkFrames, tailAgeMs, allowForwardSkip) {
-    const desiredLag = this.computeDesiredLagSamples(chunkFrames, tailAgeMs);
+  updateRateForDrift(chunkFrames, tailAgeMs, allowForwardSkip, elapsedSincePushSamples = 0) {
+    const desiredLagAtArrival = this.computeDesiredLagSamples(chunkFrames, tailAgeMs);
+    const desiredLag = Math.max(0, desiredLagAtArrival - elapsedSincePushSamples);
     const lag = this.totalWritten - this.totalRead;
     const err = lag - desiredLag;
 
@@ -287,6 +301,7 @@ class BgAudioProcessor extends AudioWorkletBase {
     if (frames === 0) return;
     this.lastChunkFrames = frames;
     this.lastTailAgeMs = tailAgeMs;
+    this.samplesPlayedSincePush = 0;
 
     for (let i = 0; i < frames; i++) {
       const idx = this.totalWritten % this.cap;
@@ -340,10 +355,21 @@ class BgAudioProcessor extends AudioWorkletBase {
   }
 
   sampleRing(pos, ring) {
-    const i0 = Math.floor(pos) % this.cap;
-    const i1 = (i0 + 1) % this.cap;
-    const frac = pos - Math.floor(pos);
-    return ring[i0] + (ring[i1] - ring[i0]) * frac;
+    const floorPos = Math.floor(pos);
+    const frac = pos - floorPos;
+    const cap = this.cap;
+    const i1 = ((floorPos % cap) + cap) % cap;
+    const i0 = i1 === 0 ? cap - 1 : i1 - 1;
+    const i2 = i1 + 1 === cap ? 0 : i1 + 1;
+    const i3 = i2 + 1 === cap ? 0 : i2 + 1;
+    const y0 = ring[i0];
+    const y1 = ring[i1];
+    const y2 = ring[i2];
+    const y3 = ring[i3];
+    const c1 = 0.5 * (y2 - y0);
+    const c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    const c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+    return ((c3 * frac + c2) * frac + c1) * frac + y1;
   }
 
   process(_inputs, outputs) {
@@ -389,13 +415,17 @@ class BgAudioProcessor extends AudioWorkletBase {
       wantRaw = this.isWallMsInPassWindow(readWallMs);
     }
 
-    if (!bgmActive && !rawAvailable && this.rawMix <= 0.0001) {
+    const hasStarvationTail =
+      !bgmActive && (Math.abs(this.lastBgmL) > 1e-5 || Math.abs(this.lastBgmR) > 1e-5);
+    if (!bgmActive && !hasStarvationTail && !rawAvailable && this.rawMix <= 0.0001) {
+      this.lastBgmL = 0;
+      this.lastBgmR = 0;
       outL.fill(0);
       outR.fill(0);
       return true;
     }
 
-    const step = this.playbackStep;
+    const targetStep = this.playbackStep;
     // Never freeze Ring B while audible (wantRaw or fading out); fall back to gentle 0.98x
     const rStep = this.rawStep === 0 && (wantRaw || this.rawMix > 0) ? 0.98 : this.rawStep;
     const mixDelta = this.rawMixStep;
@@ -404,6 +434,10 @@ class BgAudioProcessor extends AudioWorkletBase {
       let bgmL = 0;
       let bgmR = 0;
       if (bgmActive) {
+        // Slew playback rate smoothly (~42ms time constant) to prevent audible pitch steps
+        this.currentPlaybackStep += 0.0005 * (targetStep - this.currentPlaybackStep);
+        const step = this.currentPlaybackStep;
+
         let sampleL = this.sampleRing(this.totalRead, this.leftRing);
         let sampleR = this.sampleRing(this.totalRead, this.rightRing);
 
@@ -418,6 +452,7 @@ class BgAudioProcessor extends AudioWorkletBase {
         }
 
         this.totalRead += step;
+        this.samplesPlayedSincePush += step;
 
         // Smooth gain ramp (zero zipper noise on slider/toggle changes)
         this.currentGain += 0.002 * (this.targetGain - this.currentGain);
@@ -428,6 +463,14 @@ class BgAudioProcessor extends AudioWorkletBase {
         }
         bgmL = sampleL * g;
         bgmR = sampleR * g;
+        this.lastBgmL = bgmL;
+        this.lastBgmR = bgmR;
+      } else if (hasStarvationTail) {
+        // Click-free ~10ms exponential fade-out when Ring A drains
+        this.lastBgmL *= 0.992;
+        this.lastBgmR *= 0.992;
+        bgmL = this.lastBgmL;
+        bgmR = this.lastBgmR;
       }
 
       let rawL = 0;

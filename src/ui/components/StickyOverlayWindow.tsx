@@ -30,7 +30,12 @@ import {
   onStickyState,
   sendStickyAction,
 } from '../tauriBridge';
-import { drawCroppedVideoFrame } from '../videoCrop';
+import { drawCroppedVideoFrame, VideoCanvasRenderer } from '../videoCrop';
+import {
+  configureAnnexBDecoder,
+  DECODE_LEAD_MS,
+  MAX_DECODED_QUEUE,
+} from '../videoDecoderConfig';
 import { OVERLAY_STYLES } from './StickyOverlay';
 
 export interface StickyMirrorState {
@@ -89,14 +94,15 @@ const DEFAULT_MIRROR: StickyMirrorState = {
 };
 
 function extractAvcCodec(data: Uint8Array): string | null {
-  for (let i = 0; i + 7 < data.length; i++) {
+  const limit = Math.min(data.length, 4096);
+  for (let i = 0; i + 7 < limit; i++) {
     let nalu = -1;
     if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 0 && data[i + 3] === 1) {
       nalu = i + 4;
     } else if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1) {
       nalu = i + 3;
     }
-    if (nalu !== -1 && nalu + 3 < data.length && (data[nalu] & 0x1f) === 7) {
+    if (nalu !== -1 && nalu + 3 < limit && (data[nalu] & 0x1f) === 7) {
       const p = data[nalu + 1].toString(16).padStart(2, '0').toUpperCase();
       const c = data[nalu + 2].toString(16).padStart(2, '0').toUpperCase();
       const l = data[nalu + 3].toString(16).padStart(2, '0').toUpperCase();
@@ -106,14 +112,26 @@ function extractAvcCodec(data: Uint8Array): string | null {
   return null;
 }
 
-const DECODE_LEAD_MS = 35;
-const MAX_DECODED_QUEUE = 6;
 const MAX_BUFFER_MS = 7000;
 
 interface StickyQueuedPacket {
   chunk: EncodedVideoChunk;
   capturedAtPerf: number;
   isKeyFrame: boolean;
+  codec?: string;
+}
+
+function layoutUiFlagsEqual(a: OverlayLayoutPayload, b: OverlayLayoutPayload): boolean {
+  return (
+    a.visible === b.visible &&
+    a.occluded === b.occluded &&
+    a.hoverPeeking === b.hoverPeeking &&
+    a.topBarVisible === b.topBarVisible &&
+    a.floatingBarOnly === b.floatingBarOnly &&
+    a.isFullscreen === b.isFullscreen &&
+    a.windowAttached === b.windowAttached &&
+    a.contentCropped === b.contentCropped
+  );
 }
 
 interface StickyDecodedItem {
@@ -142,6 +160,7 @@ export const StickyOverlayWindow: React.FC = () => {
   const mountedAtPerfRef = useRef(performance.now());
   const videoDelayMsRef = useRef<number>(DEFAULT_MIRROR.videoDelayMs);
   const redrawLastFrameRef = useRef<(() => void) | null>(null);
+  const wakeRenderLoopRef = useRef<(() => void) | null>(null);
   mirrorRef.current = mirror;
 
   useEffect(() => {
@@ -159,8 +178,15 @@ export const StickyOverlayWindow: React.FC = () => {
     const unsubLayout = onStickyOverlayLayout((layout) => {
       hasDirectLayoutRef.current = true;
       hasMirrorStateRef.current = true;
+      const prevLayout = mirrorRef.current.overlayLayout;
       mirrorRef.current = { ...mirrorRef.current, overlayLayout: layout };
-      setMirror((prev) => ({ ...prev, overlayLayout: layout }));
+      // Skip React re-render when only crop coordinates changed (canvas redraw handles crop directly)
+      if (!layoutUiFlagsEqual(prevLayout, layout)) {
+        setMirror((prev) => ({ ...prev, overlayLayout: layout }));
+      }
+      if (layout.visible && !layout.occluded && !layout.floatingBarOnly) {
+        wakeRenderLoopRef.current?.();
+      }
       redrawLastFrameRef.current?.();
     });
     const unsubState = onStickyState<StickyMirrorState>((next) => {
@@ -178,6 +204,8 @@ export const StickyOverlayWindow: React.FC = () => {
       }
       if (next.paused || next.stageMode !== 'live') {
         setHasDrawnFrame(false);
+      } else {
+        wakeRenderLoopRef.current?.();
       }
     });
     const unsubDelay = onStickyDelay((delayMs) => {
@@ -201,8 +229,11 @@ export const StickyOverlayWindow: React.FC = () => {
   // throttling never stalls or corrupts LiveLipSyncMath).
   useEffect(() => {
     if (typeof VideoDecoder === 'undefined') return;
+    let disposed = false;
     let decoder: VideoDecoder | null = null;
     let lastCodec = 'avc1.64002A';
+    let preferHwDecode = true;
+    let consecutiveHwDecodeErrors = 0;
     let needsKey = true;
     let drawnOnce = false;
     let fedFramesSinceReset = 0;
@@ -210,6 +241,9 @@ export const StickyOverlayWindow: React.FC = () => {
     let decodedFramesSinceReset = 0;
     let flushingForFirstFrame = false;
     let lastRenderedFrame: VideoFrame | null = null;
+    let cachedCtxCanvas: HTMLCanvasElement | null = null;
+    let cachedRenderer: VideoCanvasRenderer | null = null;
+    let cachedCtx: CanvasRenderingContext2D | null = null;
     const queue: StickyQueuedPacket[] = [];
     const decodedQueue: StickyDecodedItem[] = [];
     const decodeStartTimes = new Map<number, number>();
@@ -270,9 +304,27 @@ export const StickyOverlayWindow: React.FC = () => {
     const drawFrame = (frame: VideoFrame) => {
       const canvas = canvasRef.current;
       if (!canvas) return;
-      const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
-      if (!ctx) return;
-      drawCroppedVideoFrame(canvas, ctx, frame, mirrorRef.current.overlayLayout.crop);
+      if (canvas !== cachedCtxCanvas || (!cachedRenderer && !cachedCtx)) {
+        cachedRenderer?.dispose();
+        cachedRenderer = null;
+        cachedCtx = null;
+        cachedCtxCanvas = canvas;
+        const glRenderer = new VideoCanvasRenderer(canvas);
+        if (glRenderer.isWebGL) {
+          cachedRenderer = glRenderer;
+        } else {
+          glRenderer.dispose();
+          cachedCtx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+        }
+      }
+      const crop = mirrorRef.current.overlayLayout.crop;
+      if (cachedRenderer && cachedRenderer.draw(frame, crop)) {
+        // Rendered via WebGL2 GPU UV crop (zero backing-store reallocation on crop shifts)
+      } else if (cachedCtx) {
+        drawCroppedVideoFrame(canvas, cachedCtx, frame, crop);
+      } else {
+        return;
+      }
       if (!drawnOnce) {
         drawnOnce = true;
         setHasDrawnFrame(true);
@@ -304,9 +356,18 @@ export const StickyOverlayWindow: React.FC = () => {
         } catch {
           // Ignore
         }
-        decoder = new VideoDecoder({
+        const created = new VideoDecoder({
           output: (decodedFrame) => {
+            if (disposed || decoder !== created) {
+              try {
+                decodedFrame.close();
+              } catch {
+                // Ignore
+              }
+              return;
+            }
             decodedFramesSinceReset++;
+            consecutiveHwDecodeErrors = 0;
             const nowPerf = performance.now();
             const decodeStart = decodeStartTimes.get(decodedFrame.timestamp);
             if (decodeStart !== undefined) {
@@ -337,12 +398,22 @@ export const StickyOverlayWindow: React.FC = () => {
             }
           },
           error: () => {
+            if (disposed || decoder !== created) return;
+            if (preferHwDecode) {
+              consecutiveHwDecodeErrors++;
+              if (consecutiveHwDecodeErrors >= 2) {
+                preferHwDecode = false;
+              }
+            }
             needsKey = true;
             queueMicrotask(() => {
-              reconfigureDecoder(lastCodec, true);
+              if (!disposed && decoder === created) {
+                reconfigureDecoder(lastCodec, true);
+              }
             });
           },
         });
+        decoder = created;
       } else {
         try {
           decoder.reset();
@@ -352,12 +423,7 @@ export const StickyOverlayWindow: React.FC = () => {
         }
       }
 
-      decoder.configure({
-        codec,
-        optimizeForLatency: true,
-        hardwareAcceleration: 'prefer-software',
-        avc: { format: 'annexb' },
-      } as VideoDecoderConfig);
+      configureAnnexBDecoder(decoder, codec, preferHwDecode);
     };
 
     const popDuePackets = (nowPerf: number, delayMs: number, maxPop: number): StickyQueuedPacket[] => {
@@ -384,16 +450,19 @@ export const StickyOverlayWindow: React.FC = () => {
     };
 
     const detach = attachStickyVideoChannel((pkt) => {
-      if (mirrorRef.current.paused || mirrorRef.current.overlayLayout.floatingBarOnly) {
+      const m = mirrorRef.current;
+      if (m.paused || m.overlayLayout.floatingBarOnly) {
         resetPipelineBuffers(true);
         return;
       }
+      if (hasMirrorStateRef.current && m.overlayLayout.occluded) {
+        return;
+      }
+      let packetCodec: string | undefined;
       if (pkt.isKeyFrame) {
-        const parsed = extractAvcCodec(pkt.data);
+        packetCodec = extractAvcCodec(pkt.data) ?? undefined;
         if (!decoder || decoder.state !== 'configured') {
-          reconfigureDecoder(parsed || lastCodec, true);
-        } else if (parsed && parsed !== lastCodec) {
-          reconfigureDecoder(parsed, false);
+          reconfigureDecoder(packetCodec || lastCodec, true);
         }
       } else if (!decoder || decoder.state !== 'configured') {
         return;
@@ -416,7 +485,6 @@ export const StickyOverlayWindow: React.FC = () => {
           nativePtsOffsetMs === null ||
           lastNativePtsMs < 0 ||
           ptsMs < lastNativePtsMs ||
-          ptsMs - lastNativePtsMs > 500 ||
           Math.abs(measuredOffset - nativePtsOffsetMs) > 250
         ) {
           nativePtsOffsetMs = measuredOffset;
@@ -436,16 +504,26 @@ export const StickyOverlayWindow: React.FC = () => {
         timestamp: pkt.timestampUs,
         data: pkt.data,
       });
-      queue.push({ chunk, capturedAtPerf: smoothCapPerf, isKeyFrame: pkt.isKeyFrame });
+      queue.push({ chunk, capturedAtPerf: smoothCapPerf, isKeyFrame: pkt.isKeyFrame, codec: packetCodec });
       while (queue.length > 2 && smoothCapPerf - queue[0].capturedAtPerf > MAX_BUFFER_MS) {
         const nextKey = queue.findIndex((item, idx) => idx > 0 && item.isKeyFrame);
         if (nextKey > 0) queue.splice(0, nextKey);
         else queue.shift();
       }
+      wakeRenderLoopRef.current?.();
     });
 
+    const scheduleNextTick = () => {
+      if (!disposed && rafId === 0) {
+        lastTickPerf = performance.now();
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+    wakeRenderLoopRef.current = scheduleNextTick;
+
     const tick = () => {
-      rafId = requestAnimationFrame(tick);
+      rafId = 0;
+      if (disposed) return;
       const now = performance.now();
       const rawTickDtMs = now - lastTickPerf;
       lastTickPerf = now;
@@ -459,7 +537,7 @@ export const StickyOverlayWindow: React.FC = () => {
       }
       if (hiddenOrOccluded) {
         if (!m.overlayLayout.visible && !m.overlayLayout.occluded) {
-          // Overlay exited Sticky mode or stopped — discard queued packets so re-entry starts fresh
+          // Overlay exited Sticky mode or stopped — discard queued packets and sleep rAF until re-entry
           resetPipelineBuffers(true);
         } else {
           clearDecodedQueue();
@@ -468,6 +546,7 @@ export const StickyOverlayWindow: React.FC = () => {
         }
         return;
       }
+      rafId = requestAnimationFrame(tick);
 
       statsAccumDtMs += dtMs;
 
@@ -542,13 +621,16 @@ export const StickyOverlayWindow: React.FC = () => {
       }
 
       const currentDelayMs = videoDelayMsRef.current;
-      // Never pop more frames than decodedQueue can hold without evicting freshly decoded frames!
-      const freeSlots = Math.max(0, MAX_DECODED_QUEUE - decodedQueue.length - decoder.decodeQueueSize);
+      // Decouple decodedQueue capacity from decodeQueueSize (already capped at 12 above)
+      const freeSlots = Math.max(0, MAX_DECODED_QUEUE - decodedQueue.length);
       if (freeSlots === 0) return;
       const popBudget = Math.min(4, freeSlots);
       const due = popDuePackets(now + DECODE_LEAD_MS, currentDelayMs, popBudget);
       for (const item of due) {
-        if (needsKey) {
+        if (item.isKeyFrame && item.codec && item.codec !== lastCodec) {
+          reconfigureDecoder(item.codec, false);
+          needsKey = false;
+        } else if (needsKey) {
           if (!item.isKeyFrame) continue;
           needsKey = false;
         }
@@ -560,7 +642,7 @@ export const StickyOverlayWindow: React.FC = () => {
           });
           evictOldest(decodeStartTimes, 480);
           evictOldest(frameCapturePerfTimes, 480);
-          decoder.decode(item.chunk);
+          decoder?.decode(item.chunk);
           if (fedFramesSinceReset === 0) {
             firstFedAtPerf = now;
           }
@@ -600,9 +682,17 @@ export const StickyOverlayWindow: React.FC = () => {
     rafId = requestAnimationFrame(tick);
 
     return () => {
+      disposed = true;
       redrawLastFrameRef.current = null;
-      cancelAnimationFrame(rafId);
+      wakeRenderLoopRef.current = null;
+      if (rafId !== 0) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
       detach();
+      cachedRenderer?.dispose();
+      cachedRenderer = null;
+      cachedCtx = null;
       resetPipelineBuffers(false);
       try {
         decoder?.close();

@@ -46,16 +46,21 @@
 #include <audioclient.h>
 #include <audioclientactivationparams.h>
 #include <audiopolicy.h>
+#include <avrt.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <psapi.h>
 #include <tlhelp32.h>
 #include <wrl/client.h>
 #include <wrl/implements.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <io.h>
 #include <iostream>
@@ -65,6 +70,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -162,6 +168,126 @@ BOOL CALLBACK EnumWindowsForPid(HWND hwnd, LPARAM lParam) {
     return TRUE;
 }
 
+BOOL CALLBACK EnumAllVisibleWindows(HWND hwnd, LPARAM lParam) {
+    auto* titles = reinterpret_cast<std::unordered_map<DWORD, std::string>*>(lParam);
+    if (!IsWindowVisible(hwnd)) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0 || titles->find(pid) != titles->end()) return TRUE;
+    int len = GetWindowTextLengthW(hwnd);
+    if (len > 0) {
+        std::wstring buf(len + 1, L'\0');
+        GetWindowTextW(hwnd, buf.data(), len + 1);
+        buf.resize(len);
+        (*titles)[pid] = WideToUtf8(buf);
+    }
+    return TRUE;
+}
+
+std::unordered_map<DWORD, std::string> SnapshotWindowTitlesByPid() {
+    std::unordered_map<DWORD, std::string> titles;
+    EnumWindows(EnumAllVisibleWindows, reinterpret_cast<LPARAM>(&titles));
+    return titles;
+}
+
+// Lock-free SPSC PCM ring buffer (512 KB, power of 2) so WASAPI GetBuffer/ReleaseBuffer
+// never blocks on stdout pipe writes or causes AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.
+class PcmSpscRingBuffer {
+public:
+    static constexpr size_t kCapacity = 524288;
+    static constexpr size_t kMask = kCapacity - 1;
+
+    PcmSpscRingBuffer() : buf_(kCapacity, 0) {}
+
+    bool Push(const BYTE* data, size_t len) {
+        if (len == 0 || len > kCapacity) return false;
+        const size_t head = head_.load(std::memory_order_acquire);
+        const size_t tail = tail_.load(std::memory_order_relaxed);
+        const size_t used = tail - head;
+        if (kCapacity - used < len) return false;
+
+        const size_t offset = tail & kMask;
+        const size_t first = std::min(len, kCapacity - offset);
+        if (data) {
+            std::memcpy(buf_.data() + offset, data, first);
+            if (len > first) {
+                std::memcpy(buf_.data(), data + first, len - first);
+            }
+        } else {
+            std::memset(buf_.data() + offset, 0, first);
+            if (len > first) {
+                std::memset(buf_.data(), 0, len - first);
+            }
+        }
+
+        tail_.store(tail + len, std::memory_order_release);
+        if (used == 0) {
+            cv_.notify_one();
+        }
+        return true;
+    }
+
+    void DrainToStdout(std::atomic<bool>& running) {
+        while (true) {
+            const size_t head = head_.load(std::memory_order_relaxed);
+            const size_t tail = tail_.load(std::memory_order_acquire);
+            const size_t avail = tail - head;
+            if (avail == 0) {
+                if (!running.load(std::memory_order_acquire)) break;
+                std::unique_lock<std::mutex> lk(waitMu_);
+                cv_.wait_for(lk, std::chrono::milliseconds(15), [&]() {
+                    return !running.load(std::memory_order_acquire) ||
+                           tail_.load(std::memory_order_acquire) != head_.load(std::memory_order_relaxed);
+                });
+                continue;
+            }
+            const size_t offset = head & kMask;
+            const size_t chunk = std::min(avail, kCapacity - offset);
+            const size_t written = fwrite(buf_.data() + offset, 1, chunk, stdout);
+            if (written < chunk) {
+                running.store(false, std::memory_order_release);
+                break;
+            }
+            fflush(stdout);
+            head_.store(head + chunk, std::memory_order_release);
+        }
+    }
+
+    void Wake() {
+        cv_.notify_one();
+    }
+
+private:
+    std::vector<BYTE> buf_;
+    std::atomic<size_t> head_{0};
+    std::atomic<size_t> tail_{0};
+    std::mutex waitMu_;
+    std::condition_variable cv_;
+};
+
+int QueryDefaultRenderLatencyMs() {
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (FAILED(CoCreateInstance(
+            __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)))) {
+        return 15;
+    }
+    ComPtr<IMMDevice> device;
+    if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device))) {
+        return 15;
+    }
+    ComPtr<IAudioClient> renderClient;
+    if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &renderClient))) {
+        return 15;
+    }
+    REFERENCE_TIME defaultPeriod = 0;
+    REFERENCE_TIME minPeriod = 0;
+    REFERENCE_TIME streamLatency = 0;
+    (void)renderClient->GetDevicePeriod(&defaultPeriod, &minPeriod);
+    (void)renderClient->GetStreamLatency(&streamLatency);
+    const double totalMs = static_cast<double>(streamLatency + defaultPeriod) / 10000.0;
+    return std::max(15, static_cast<int>(std::lround(totalMs)));
+}
+
 std::string GetMainWindowTitle(DWORD pid) {
     WindowTitleSearch search{pid, ""};
     EnumWindows(EnumWindowsForPid, reinterpret_cast<LPARAM>(&search));
@@ -208,6 +334,10 @@ void RestoreOriginalAudioState() {
     std::lock_guard<std::mutex> lock(g_stateMutex);
     if (!g_endpointRerouted && !g_muted.load()) return;
 
+    // Ensure COM is initialized on OS-spawned ConsoleCtrlHandler threads
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool shouldUninit = (comHr == S_OK || comHr == S_FALSE);
+
     // Restore any per-process session volume/mute modifications across the process tree
     ComPtr<IMMDeviceEnumerator> enumerator;
     if (SUCCEEDED(CoCreateInstance(
@@ -241,6 +371,9 @@ void RestoreOriginalAudioState() {
         }
     }
 
+    if (shouldUninit) {
+        CoUninitialize();
+    }
     g_endpointRerouted = false;
     g_muted.store(false);
 }
@@ -338,6 +471,7 @@ int ListAppsCommand() {
     };
 
     std::map<DWORD, AppEntry> apps;
+    const auto windowTitles = SnapshotWindowTitlesByPid();
 
     for (int i = 0; i < count; ++i) {
         ComPtr<IAudioSessionControl> ctrl;
@@ -363,7 +497,10 @@ int ListAppsCommand() {
         entry.pid = pid;
         if (entry.name.empty()) {
             entry.name = GetProcessNameByPid(pid);
-            entry.windowTitle = GetMainWindowTitle(pid);
+            auto it = windowTitles.find(pid);
+            if (it != windowTitles.end()) {
+                entry.windowTitle = it->second;
+            }
         }
         entry.isProducingAudio = entry.isProducingAudio || (state == AudioSessionStateActive);
         entry.isMuted = (isMuted == TRUE);
@@ -535,13 +672,24 @@ int TapProcessCommand(DWORD targetPid, bool initialMuted) {
         return 1;
     }
 
+    const int outputHwLatencyMs = QueryDefaultRenderLatencyMs();
     EmitEvent(
         "{\"type\":\"ready\",\"sampleRate\":48000,\"channels\":2,\"format\":\"f32le\",\"muted\":"
         + std::string(initialMuted ? "true" : "false")
-        + ",\"targetPid\":" + std::to_string(targetPid) + "}");
+        + ",\"targetPid\":" + std::to_string(targetPid)
+        + ",\"outputHwLatencyMs\":" + std::to_string(outputHwLatencyMs)
+        + ",\"outputTransport\":\"other\",\"outputDeviceName\":\"Default Output\"}");
+
+    // Elevate capture thread priority via MMCSS so background CPU load never causes WASAPI dropouts
+    DWORD mmcssTaskIndex = 0;
+    HANDLE mmcssHandle = AvSetMmThreadCharacteristicsW(L"Pro Audio", &mmcssTaskIndex);
+
+    PcmSpscRingBuffer pcmRing;
+    std::thread writerThread([&pcmRing]() {
+        pcmRing.DrainToStdout(g_running);
+    });
 
     const UINT32 bytesPerFrame = wfx.Format.nBlockAlign;
-    std::vector<BYTE> silenceBuf;
 
     while (g_running.load()) {
         DWORD waitRes = WaitForSingleObject(sampleReadyEvent, 100);
@@ -557,18 +705,17 @@ int TapProcessCommand(DWORD targetPid, bool initialMuted) {
 
             const size_t byteCount = static_cast<size_t>(numFrames) * bytesPerFrame;
             if (byteCount > 0) {
-                if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
-                    silenceBuf.assign(byteCount, 0);
-                    fwrite(silenceBuf.data(), 1, byteCount, stdout);
-                } else if (data) {
-                    fwrite(data, 1, byteCount, stdout);
-                }
-                fflush(stdout);
+                // Copy directly into lock-free ring buffer and release WASAPI buffer immediately
+                pcmRing.Push((flags & AUDCLNT_BUFFERFLAGS_SILENT) ? nullptr : data, byteCount);
             }
 
             captureClient->ReleaseBuffer(numFrames);
         }
     }
+
+    pcmRing.Wake();
+    if (writerThread.joinable()) writerThread.join();
+    if (mmcssHandle) AvRevertMmThreadCharacteristics(mmcssHandle);
 
     audioClient->Stop();
     RestoreOriginalAudioState();

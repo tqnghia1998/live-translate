@@ -49,6 +49,12 @@ ort = { version = "2.0.0-rc.15", default-features = false, features = ["coreml"]
 [target.'cfg(target_os = "windows")'.dependencies]
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["directml"] }
 
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
 [profile.release.build-override]
 opt-level = 0
 strip = "none"

@@ -44,16 +44,20 @@ class PcmSpeechProcessor extends PcmWorkletBase {
     this.reprimeAfterQuanta = Math.round((this.sr * 0.6) / 128);
     this.lastFadeSample = 0;
     this.pendingFadeOutSamples = 0;
+    this.fadeInTotal = Math.round(this.sr * 0.004); // 4ms anti-click prime ramp
+    this.fadeInRemaining = 0;
     this.queueReportCounter = 0;
     this.pendingTrimmedSamples = 0;
 
-    // Lossless adaptive pause trimming: when queue > 120ms, trim only dead silence (> 25ms at < -46 dBFS);
+    // Lossless adaptive pause trimming: when queue > 120ms, trim only dead silence (> 25ms at < -47 dBFS)
+    // detected via a short decay envelope + 4-sample lookahead so soft speech tails never alias/buzz;
     // under deeper bursts (> 600ms), tighten silence keep to 10ms and skip 7:1 to recover sync faster!
     this.pauseTrimThresholdSamples = Math.round(this.sr * 0.12);
     this.deepBacklogThresholdSamples = Math.round(this.sr * 0.6);
     this.minSilenceKeepSamples = Math.round(this.sr * 0.025);
     this.deepMinSilenceKeepSamples = Math.round(this.sr * 0.01);
-    this.silenceAmpThreshold = 0.005;
+    this.silenceAmpThreshold = 0.0045;
+    this.silenceEnv = 0;
     this.consecutiveSilentSamples = 0;
 
     this.port.onmessage = (e) => {
@@ -76,7 +80,9 @@ class PcmSpeechProcessor extends PcmWorkletBase {
     this.primed = false;
     this.unprimedQuanta = 0;
     this.emptyQuanta = 0;
+    this.silenceEnv = 0;
     this.consecutiveSilentSamples = 0;
+    this.fadeInRemaining = 0;
     this.pendingTrimmedSamples = 0;
     // Smooth ~10ms anti-click decay from lastFadeSample instead of abrupt DC step
     this.pendingFadeOutSamples = Math.abs(this.lastFadeSample) > 0.0005 ? 240 : 0;
@@ -172,6 +178,7 @@ class PcmSpeechProcessor extends PcmWorkletBase {
         this.unprimedQuanta = 0;
         this.emptyQuanta = 0;
         this.pendingFadeOutSamples = 0;
+        this.fadeInRemaining = this.fadeInTotal;
       } else if (this.outCount > 0) {
         this.unprimedQuanta++;
         if (this.unprimedQuanta >= this.maxUnprimedQuanta) {
@@ -180,6 +187,7 @@ class PcmSpeechProcessor extends PcmWorkletBase {
           this.unprimedQuanta = 0;
           this.emptyQuanta = 0;
           this.pendingFadeOutSamples = 0;
+          this.fadeInRemaining = this.fadeInTotal;
         }
       } else {
         this.unprimedQuanta = 0;
@@ -223,7 +231,10 @@ class PcmSpeechProcessor extends PcmWorkletBase {
           skipped < maxSkip &&
           this.outCount > this.pauseTrimThresholdSamples &&
           !this.isCursorProtected(this.readCursor) &&
-          Math.abs(this.outRing[this.outRead]) < this.silenceAmpThreshold
+          Math.abs(this.outRing[this.outRead]) < this.silenceAmpThreshold &&
+          Math.abs(this.outRing[(this.outRead + 1) % this.outCap]) < this.silenceAmpThreshold &&
+          Math.abs(this.outRing[(this.outRead + 2) % this.outCap]) < this.silenceAmpThreshold &&
+          Math.abs(this.outRing[(this.outRead + 3) % this.outCap]) < this.silenceAmpThreshold
         ) {
           this.outRead = (this.outRead + 1) % this.outCap;
           this.outCount--;
@@ -233,18 +244,25 @@ class PcmSpeechProcessor extends PcmWorkletBase {
         }
       }
 
-      const sample = this.outRing[this.outRead];
+      let sample = this.outRing[this.outRead];
       this.outRead = (this.outRead + 1) % this.outCap;
       this.outCount--;
       this.readCursor++;
-      channel[i] = sample;
-      written++;
 
-      if (Math.abs(sample) < this.silenceAmpThreshold) {
+      const absSample = Math.abs(sample);
+      this.silenceEnv = absSample > this.silenceEnv ? absSample : this.silenceEnv * 0.985;
+      if (this.silenceEnv < this.silenceAmpThreshold) {
         this.consecutiveSilentSamples++;
       } else {
         this.consecutiveSilentSamples = 0;
       }
+
+      if (this.fadeInRemaining > 0) {
+        sample *= 1 - this.fadeInRemaining / this.fadeInTotal;
+        this.fadeInRemaining--;
+      }
+      channel[i] = sample;
+      written++;
     }
 
     if (written > 0) {
@@ -255,7 +273,7 @@ class PcmSpeechProcessor extends PcmWorkletBase {
     if (written < channel.length) {
       const rem = channel.length - written;
       for (let i = 0; i < rem; i++) {
-        this.lastFadeSample *= 0.85;
+        this.lastFadeSample *= 0.97;
         channel[written + i] = this.lastFadeSample;
       }
       if (this.outCount === 0) {

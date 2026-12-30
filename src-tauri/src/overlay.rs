@@ -15,10 +15,26 @@ mod macos_cg {
         pub y: f64,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct CGSize {
+        pub width: f64,
+        pub height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct CGRect {
+        pub origin: CGPoint,
+        pub size: CGSize,
+    }
+
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGEventCreate(source: *const c_void) -> *mut c_void;
         fn CGEventGetLocation(event: *const c_void) -> CGPoint;
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayBounds(display: u32) -> CGRect;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -164,6 +180,27 @@ mod macos_cg {
         };
         msg_set(ns_window, sel_set, level);
     }
+
+    /// Atomically updates an NSWindow's frame (`[nsWindow setFrame:rect display:YES]`) in a single
+    /// AppKit transaction, converting CoreGraphics top-left coordinates to AppKit bottom-left coordinates.
+    pub unsafe fn set_window_frame_atomic(ns_window: *mut c_void, x: f64, y: f64, w: f64, h: f64) {
+        if ns_window.is_null() {
+            return;
+        }
+        let main_bounds = CGDisplayBounds(CGMainDisplayID());
+        let appkit_y = main_bounds.size.height - (y + h);
+        let rect = CGRect {
+            origin: CGPoint { x, y: appkit_y },
+            size: CGSize {
+                width: w,
+                height: h,
+            },
+        };
+        let sel_set = sel_registerName(c"setFrame:display:".as_ptr());
+        let msg_set: extern "C" fn(*mut c_void, *mut c_void, CGRect, i8) =
+            std::mem::transmute(objc_msgSend as *const ());
+        msg_set(ns_window, sel_set, rect, 1);
+    }
 }
 
 pub fn get_cursor_screen_point() -> Option<(f64, f64)> {
@@ -208,9 +245,11 @@ pub fn select_display_metrics(
     Some(displays[0])
 }
 
-pub fn get_display_metrics_for_box(app: &AppHandle, target: ScreenBox) -> Option<DisplayMetrics> {
-    let monitors = app.available_monitors().ok()?;
-    let displays: Vec<DisplayMetrics> = monitors
+pub fn get_all_display_metrics(app: &AppHandle) -> Vec<DisplayMetrics> {
+    let Ok(monitors) = app.available_monitors() else {
+        return Vec::new();
+    };
+    monitors
         .iter()
         .map(|mon| {
             let scale = mon.scale_factor();
@@ -232,7 +271,11 @@ pub fn get_display_metrics_for_box(app: &AppHandle, target: ScreenBox) -> Option
                 },
             }
         })
-        .collect();
+        .collect()
+}
+
+pub fn get_display_metrics_for_box(app: &AppHandle, target: ScreenBox) -> Option<DisplayMetrics> {
+    let displays = get_all_display_metrics(app);
     select_display_metrics(&displays, target)
 }
 
@@ -247,6 +290,15 @@ pub fn set_window_logical_bounds(win: &WebviewWindow, b: ScreenBox) {
     let h = b.height.max(36.0);
     let win_clone = win.clone();
     let _ = win.run_on_main_thread(move || {
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(ns_win) = win_clone.ns_window() {
+                unsafe {
+                    macos_cg::set_window_frame_atomic(ns_win, b.x, b.y, w, h);
+                }
+                return;
+            }
+        }
         let _ = win_clone.set_size(LogicalSize::new(w, h));
         let _ = win_clone.set_position(LogicalPosition::new(b.x, b.y));
     });
@@ -277,7 +329,7 @@ pub fn ensure_sticky_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     let mut builder = WebviewWindowBuilder::new(
         app,
         STICKY_WINDOW_LABEL,
-        WebviewUrl::App("index.html?window=sticky".into()),
+        WebviewUrl::App("sticky.html".into()),
     )
     .title("Live Translator Overlay")
     .inner_size(320.0, 180.0)

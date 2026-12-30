@@ -55,12 +55,81 @@ pub enum TapEvent {
     Closed(Option<i32>),
 }
 
+/// Independent lock-free-friendly emergency unmute handle shared with `AppState`.
+/// Allows `emergency_fail_safe_cleanup()` to immediately send `STOP\n` / `MUTE 0\nSTOP\n`
+/// and close stdin on exit even while `ProcessTap::start_capture()` holds the async mutex
+/// awaiting the helper's `ready` handshake.
+struct EmergencyTapSlot {
+    stdin: Option<ChildStdin>,
+    stopping: Arc<AtomicBool>,
+}
+
+pub struct ProcessTapEmergencyHandle {
+    slot: parking_lot::Mutex<Option<EmergencyTapSlot>>,
+}
+
+impl Default for ProcessTapEmergencyHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProcessTapEmergencyHandle {
+    pub fn new() -> Self {
+        Self {
+            slot: parking_lot::Mutex::new(None),
+        }
+    }
+
+    fn set_active(&self, stdin: Option<ChildStdin>, stopping: Arc<AtomicBool>) {
+        let mut g = self.slot.lock();
+        if let Some(mut prev) = g.take() {
+            prev.stopping.store(true, Ordering::SeqCst);
+            Self::write_stop_and_drop(prev.stdin.take());
+        }
+        *g = Some(EmergencyTapSlot { stdin, stopping });
+    }
+
+    fn write_mute(&self, muted: bool) {
+        let mut g = self.slot.lock();
+        if let Some(slot) = g.as_mut() {
+            if let Some(stdin) = slot.stdin.as_mut() {
+                let cmd = if muted { b"MUTE 1\n" } else { b"MUTE 0\n" };
+                let _ = stdin.write_all(cmd);
+                let _ = stdin.flush();
+            }
+        }
+    }
+
+    fn write_stop_and_drop(stdin: Option<ChildStdin>) {
+        if let Some(mut stdin) = stdin {
+            let stop_cmd: &[u8] = if cfg!(target_os = "macos") {
+                b"STOP\n"
+            } else {
+                b"MUTE 0\nSTOP\n"
+            };
+            let _ = stdin.write_all(stop_cmd);
+            let _ = stdin.flush();
+            drop(stdin); // EOF also guarantees helper unmutes immediately
+        }
+    }
+
+    /// Crash-safe immediate unmute + stop: never blocks on async locks or process waits.
+    pub fn emergency_restore_sync(&self) {
+        let taken = self.slot.lock().take();
+        if let Some(mut slot) = taken {
+            slot.stopping.store(true, Ordering::SeqCst);
+            Self::write_stop_and_drop(slot.stdin.take());
+        }
+    }
+}
+
 /// Crash-safe per-app native audio tap wrapper (CoreAudio Process Tap on macOS, WASAPI on Windows).
 /// Drop / stop_capture always writes STOP (and MUTE 0 on Windows) + closes stdin so the helper
 /// immediately restores original speaker audio even on unexpected teardown.
 pub struct ProcessTap {
     child: Option<Child>,
-    stdin: Option<ChildStdin>,
+    emergency: Arc<ProcessTapEmergencyHandle>,
     stopping: Arc<AtomicBool>,
     target_pid: Option<u32>,
     original_muted: bool,
@@ -75,14 +144,22 @@ impl Default for ProcessTap {
 
 impl ProcessTap {
     pub fn new() -> Self {
+        Self::new_with_emergency(Arc::new(ProcessTapEmergencyHandle::new()))
+    }
+
+    pub fn new_with_emergency(emergency: Arc<ProcessTapEmergencyHandle>) -> Self {
         Self {
             child: None,
-            stdin: None,
+            emergency,
             stopping: Arc::new(AtomicBool::new(false)),
             target_pid: None,
             original_muted: false,
             format: None,
         }
+    }
+
+    pub fn emergency_handle(&self) -> Arc<ProcessTapEmergencyHandle> {
+        self.emergency.clone()
     }
 
     pub fn is_capturing(&self) -> bool {
@@ -120,6 +197,9 @@ impl ProcessTap {
             .map_err(|e| format!("Failed to spawn native audio tap: {e}"))?;
 
         let stdin = child.stdin.take();
+        // Register stdin in the emergency handle immediately after spawn so exit cleanup
+        // can ALWAYS unmute even if the app quits during the 10s `ready_rx` await.
+        self.emergency.set_active(stdin, stopping.clone());
         let stdout = child.stdout.take().ok_or("Missing stdout on audio tap")?;
         let stderr = child.stderr.take().ok_or("Missing stderr on audio tap")?;
 
@@ -269,7 +349,6 @@ impl ProcessTap {
             .map_err(|e| format!("Failed to spawn stderr reader: {e}"))?;
 
         self.child = Some(child);
-        self.stdin = stdin;
         self.stopping = stopping;
         self.target_pid = Some(pid);
         self.original_muted = muted;
@@ -296,28 +375,41 @@ impl ProcessTap {
 
     pub fn set_original_muted(&mut self, muted: bool) {
         self.original_muted = muted;
-        if let Some(stdin) = self.stdin.as_mut() {
-            let cmd = if muted { b"MUTE 1\n" } else { b"MUTE 0\n" };
-            let _ = stdin.write_all(cmd);
-            let _ = stdin.flush();
-        }
+        self.emergency.write_mute(muted);
     }
 
     pub fn stop_capture(&mut self) {
         self.stopping.store(true, Ordering::SeqCst);
         self.original_muted = false;
-        if let Some(mut stdin) = self.stdin.take() {
-            let stop_cmd: &[u8] = if cfg!(target_os = "macos") {
-                b"STOP\n"
-            } else {
-                b"MUTE 0\nSTOP\n"
-            };
-            let _ = stdin.write_all(stop_cmd);
-            let _ = stdin.flush();
-            drop(stdin); // EOF also guarantees helper unmutes immediately
-        }
+        self.emergency.emergency_restore_sync();
         if let Some(mut child) = self.child.take() {
-            let deadline = std::time::Instant::now() + Duration::from_millis(600);
+            // Reap the helper off the Tokio worker / main thread so stop/switch never stalls up to 600ms.
+            // Stdin was already closed above, so the helper immediately unmutes & exits cleanly.
+            std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_millis(600);
+                loop {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        return;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            });
+        }
+        self.target_pid = None;
+        self.format = None;
+    }
+
+    pub fn emergency_restore_sync(&mut self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.original_muted = false;
+        self.emergency.emergency_restore_sync();
+        if let Some(mut child) = self.child.take() {
+            let deadline = std::time::Instant::now() + Duration::from_millis(150);
             loop {
                 if let Ok(Some(_)) = child.try_wait() {
                     break;
@@ -327,15 +419,11 @@ impl ProcessTap {
                     let _ = child.wait();
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(15));
+                std::thread::sleep(Duration::from_millis(10));
             }
         }
         self.target_pid = None;
         self.format = None;
-    }
-
-    pub fn emergency_restore_sync(&mut self) {
-        self.stop_capture();
     }
 }
 

@@ -44,6 +44,9 @@ pub struct MediaBroadcaster {
     video_ws_senders: WsSenderMap,
     /// Explicit gate so hiding (without destroying) `sticky-overlay` immediately returns video to `main`.
     sticky_video_active: Arc<AtomicBool>,
+    /// Set when the bounded video WebSocket queue overflows so dependent P-frames are dropped
+    /// until the next IDR keyframe arrives (prevents WebCodecs macroblock corruption).
+    video_needs_keyframe: Arc<AtomicBool>,
     /// Lazily initialized loopback WebSocket endpoint (`127.0.0.1:<ephemeral>`).
     ws_endpoint: Arc<Mutex<Option<MediaWsEndpoint>>>,
     ws_conn_seq: Arc<std::sync::atomic::AtomicU64>,
@@ -218,33 +221,64 @@ impl MediaBroadcaster {
 
     /// Route 60fps H.264 frames exclusively to `sticky-overlay` only while Sticky mode is active
     /// and its video transport is registered; otherwise always route to `main`.
-    fn send_video(&self, payload: Vec<u8>) {
+    /// Returns `true` when the bounded queue overflowed so the caller can request a fresh IDR keyframe.
+    fn send_video(&self, payload: Vec<u8>, is_key_frame: bool) -> bool {
+        if !is_key_frame && self.video_needs_keyframe.load(Ordering::Acquire) {
+            return false;
+        }
         let sticky_active = self.sticky_video_active.load(Ordering::Relaxed);
         {
             let ws_guard = self.video_ws_senders.lock();
             if sticky_active {
                 if let Some((_, tx)) = ws_guard.get(STICKY_WINDOW_LABEL) {
-                    let _ = tx.try_send(payload);
-                    return;
+                    return match tx.try_send(payload) {
+                        Ok(()) => {
+                            if is_key_frame {
+                                self.video_needs_keyframe.store(false, Ordering::Release);
+                            }
+                            false
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            self.video_needs_keyframe.store(true, Ordering::Release);
+                            true
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => false,
+                    };
                 }
             }
             if !sticky_active || !self.video_channels.lock().contains_key(STICKY_WINDOW_LABEL) {
                 if let Some((_, tx)) = ws_guard.get("main") {
-                    let _ = tx.try_send(payload);
-                    return;
+                    return match tx.try_send(payload) {
+                        Ok(()) => {
+                            if is_key_frame {
+                                self.video_needs_keyframe.store(false, Ordering::Release);
+                            }
+                            false
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            self.video_needs_keyframe.store(true, Ordering::Release);
+                            true
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => false,
+                    };
                 }
             }
         }
         let guard = self.video_channels.lock();
         if sticky_active {
             if let Some(sticky_ch) = guard.get(STICKY_WINDOW_LABEL) {
-                let _ = sticky_ch.send(InvokeResponseBody::Raw(payload));
-                return;
+                if sticky_ch.send(InvokeResponseBody::Raw(payload)).is_ok() && is_key_frame {
+                    self.video_needs_keyframe.store(false, Ordering::Release);
+                }
+                return false;
             }
         }
         if let Some(main_ch) = guard.get("main") {
-            let _ = main_ch.send(InvokeResponseBody::Raw(payload));
+            if main_ch.send(InvokeResponseBody::Raw(payload)).is_ok() && is_key_frame {
+                self.video_needs_keyframe.store(false, Ordering::Release);
+            }
         }
+        false
     }
 
     /// `[1u8][u32le json_meta_len][json_meta_utf8][pcm24k_bytes]`
@@ -320,14 +354,14 @@ impl MediaBroadcaster {
         captured_at_ms: i64,
         is_key_frame: bool,
         h264: &[u8],
-    ) {
+    ) -> bool {
         let mut buf = Vec::with_capacity(1 + 8 + 8 + 1 + h264.len());
         buf.push(TAG_NATIVE_VIDEO_FRAME);
         buf.extend_from_slice(&timestamp_us.to_le_bytes());
         buf.extend_from_slice(&captured_at_ms.to_le_bytes());
         buf.push(if is_key_frame { 1 } else { 0 });
         buf.extend_from_slice(h264);
-        self.send_video(buf);
+        self.send_video(buf, is_key_frame)
     }
 
     /// `[5u8][i64le run_id][i64le timestamp_us][i64le captured_at_ms][u8 is_keyframe][h264_bytes]`
@@ -338,7 +372,7 @@ impl MediaBroadcaster {
         captured_at_ms: i64,
         is_key_frame: bool,
         h264: &[u8],
-    ) {
+    ) -> bool {
         let mut buf = Vec::with_capacity(1 + 8 + 8 + 8 + 1 + h264.len());
         buf.push(TAG_YOUTUBE_VIDEO_FRAME);
         buf.extend_from_slice(&run_id.to_le_bytes());
@@ -346,7 +380,7 @@ impl MediaBroadcaster {
         buf.extend_from_slice(&captured_at_ms.to_le_bytes());
         buf.push(if is_key_frame { 1 } else { 0 });
         buf.extend_from_slice(h264);
-        self.send_video(buf);
+        self.send_video(buf, is_key_frame)
     }
 }
 

@@ -434,7 +434,15 @@ impl NativeWindowCapture {
                         line.clear();
                     }
 
-                    let code = child_arc.lock().wait().ok().and_then(|s| s.code());
+                    // Never hold `child_arc.lock()` across blocking `wait()` — otherwise
+                    // `emergency_stop_sync()` on the main thread deadlocks trying to call `kill()`.
+                    let code = loop {
+                        match child_arc.lock().try_wait() {
+                            Ok(Some(status)) => break status.code(),
+                            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                            Err(_) => break None,
+                        }
+                    };
                     {
                         let mut slot = active_arc.lock();
                         if let Some(cur) = slot.as_ref() {
@@ -678,7 +686,14 @@ impl NativeWindowTracker {
                     line.clear();
                 }
 
-                let _ = child_arc.lock().wait();
+                // Never hold `child_arc.lock()` across blocking `wait()` — otherwise
+                // `NativeWindowTracker::stop()` on the main thread deadlocks trying to call `kill()`.
+                loop {
+                    match child_arc.lock().try_wait() {
+                        Ok(Some(_)) | Err(_) => break,
+                        Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                    }
+                }
                 let mut was_current = false;
                 {
                     let mut slot = active_arc.lock();

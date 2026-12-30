@@ -1,8 +1,9 @@
 use num_complex::Complex32;
-use rustfft::FftPlanner;
+use rustfft::{Fft, FftPlanner};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::f32::consts::{PI, SQRT_2};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -79,26 +80,64 @@ fn design_biquad(highpass: bool, cutoff_hz: f32) -> BiquadCoeffs {
     }
 }
 
-fn apply_biquad(input: &[f32], c: BiquadCoeffs) -> Vec<f32> {
-    let mut out = vec![0.0f32; input.len()];
-    let (mut x1, mut x2, mut y1, mut y2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    for (i, &x0) in input.iter().enumerate() {
-        let y0 = c.b0 * x0 + c.b1 * x1 + c.b2 * x2 - c.a1 * y1 - c.a2 * y2;
-        out[i] = y0;
-        x2 = x1;
-        x1 = x0;
-        y2 = y1;
-        y1 = y0;
-    }
-    out
+struct PitchDspResources {
+    fft: Arc<dyn Fft<f32>>,
+    fft_scratch_len: usize,
+    hann: Vec<f32>,
+    hp: BiquadCoeffs,
+    lp: BiquadCoeffs,
 }
 
-fn bandpass_for_pitch(samples: &[f32]) -> Vec<f32> {
-    let hp = design_biquad(true, 80.0);
-    let lp = design_biquad(false, 850.0);
-    let a = apply_biquad(samples, hp);
-    let b = apply_biquad(&a, hp);
-    apply_biquad(&b, lp)
+fn pitch_dsp() -> &'static PitchDspResources {
+    static DSP: OnceLock<PitchDspResources> = OnceLock::new();
+    DSP.get_or_init(|| {
+        let mut planner = FftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(FFT_SIZE);
+        let fft_scratch_len = fft.get_inplace_scratch_len();
+        let hann: Vec<f32> = (0..FRAME_SIZE)
+            .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / (FRAME_SIZE - 1) as f32).cos()))
+            .collect();
+        let hp = design_biquad(true, 80.0);
+        let lp = design_biquad(false, 850.0);
+        PitchDspResources {
+            fft,
+            fft_scratch_len,
+            hann,
+            hp,
+            lp,
+        }
+    })
+}
+
+/// Fused 3-stage bandpass (80 Hz HP × 2 -> 850 Hz LP) in a single pass & single allocation
+/// instead of 3 separate `Vec<f32>` passes.
+fn bandpass_for_pitch(samples: &[f32], hp: BiquadCoeffs, lp: BiquadCoeffs) -> Vec<f32> {
+    let mut out = Vec::with_capacity(samples.len());
+    let (mut a_x1, mut a_x2, mut a_y1, mut a_y2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut b_x1, mut b_x2, mut b_y1, mut b_y2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut c_x1, mut c_x2, mut c_y1, mut c_y2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for &x0 in samples {
+        let y_a = hp.b0 * x0 + hp.b1 * a_x1 + hp.b2 * a_x2 - hp.a1 * a_y1 - hp.a2 * a_y2;
+        a_x2 = a_x1;
+        a_x1 = x0;
+        a_y2 = a_y1;
+        a_y1 = y_a;
+
+        let y_b = hp.b0 * y_a + hp.b1 * b_x1 + hp.b2 * b_x2 - hp.a1 * b_y1 - hp.a2 * b_y2;
+        b_x2 = b_x1;
+        b_x1 = y_a;
+        b_y2 = b_y1;
+        b_y1 = y_b;
+
+        let y_c = lp.b0 * y_b + lp.b1 * c_x1 + lp.b2 * c_x2 - lp.a1 * c_y1 - lp.a2 * c_y2;
+        c_x2 = c_x1;
+        c_x1 = y_b;
+        c_y2 = c_y1;
+        c_y1 = y_c;
+
+        out.push(y_c);
+    }
+    out
 }
 
 fn weighted_percentile(frames: &[VoicedFrameObservation], percentile: f32) -> f32 {
@@ -134,9 +173,10 @@ fn has_odd_subharmonics(
     filtered: &[f32],
     offset: usize,
     candidate_f0: f32,
-    fft: &dyn rustfft::Fft<f32>,
+    fft: &dyn Fft<f32>,
     hann: &[f32],
     buf: &mut [Complex32],
+    scratch: &mut [Complex32],
 ) -> bool {
     if !(160.0..=315.0).contains(&candidate_f0) {
         return false;
@@ -147,7 +187,7 @@ fn has_odd_subharmonics(
     for slot in &mut buf[FRAME_SIZE..FFT_SIZE] {
         *slot = Complex32::new(0.0, 0.0);
     }
-    fft.process(buf);
+    fft.process_with_scratch(buf, scratch);
 
     let e1 = peak_mag_near(buf, candidate_f0);
     if e1 <= 1e-6 {
@@ -190,29 +230,24 @@ pub fn analyze_voice_samples(samples: &[f32]) -> (Option<f32>, Vec<VoicedFrameOb
     if samples.len() < FRAME_SIZE {
         return (None, Vec::new());
     }
-    let filtered = bandpass_for_pitch(samples);
+    let dsp = pitch_dsp();
+    let filtered = bandpass_for_pitch(samples, dsp.hp, dsp.lp);
     let half_window = FRAME_SIZE - MAX_LAG;
-    let mut diff = vec![0.0f32; MAX_LAG + 1];
-    let mut cmndf = vec![0.0f32; MAX_LAG + 1];
-    let mut planner = FftPlanner::<f32>::new();
-    let fft = planner.plan_fft_forward(FFT_SIZE);
-    let hann: Vec<f32> = (0..FRAME_SIZE)
-        .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / (FRAME_SIZE - 1) as f32).cos()))
-        .collect();
+    let mut diff = [0.0f32; MAX_LAG + 1];
+    let mut cmndf = [0.0f32; MAX_LAG + 1];
     let mut fft_buf = vec![Complex32::new(0.0, 0.0); FFT_SIZE];
+    let mut fft_scratch = vec![Complex32::new(0.0, 0.0); dsp.fft_scratch_len];
     let mut frames = Vec::new();
 
     let mut offset = 0;
     while offset + FRAME_SIZE <= samples.len() {
         let mut raw_sum_sq = 0.0f32;
         let mut filt_sum_sq = 0.0f32;
-        let mut filt_mean = 0.0f32;
         for i in 0..FRAME_SIZE {
             let r = samples[offset + i];
             let f = filtered[offset + i];
             raw_sum_sq += r * r;
             filt_sum_sq += f * f;
-            filt_mean += f;
         }
         let raw_rms = (raw_sum_sq / FRAME_SIZE as f32).sqrt();
         let filt_rms = (filt_sum_sq / FRAME_SIZE as f32).sqrt();
@@ -220,17 +255,17 @@ pub fn analyze_voice_samples(samples: &[f32]) -> (Option<f32>, Vec<VoicedFrameOb
             offset += HOP_SIZE;
             continue;
         }
-        filt_mean /= FRAME_SIZE as f32;
 
         diff[0] = 0.0;
         cmndf[0] = 1.0;
         let mut running_sum = 0.0f32;
+        let win = &filtered[offset..offset + FRAME_SIZE];
         for tau in 1..=MAX_LAG {
             let mut acc = 0.0f32;
+            let a_slice = &win[..half_window];
+            let b_slice = &win[tau..tau + half_window];
             for j in 0..half_window {
-                let a = filtered[offset + j] - filt_mean;
-                let b = filtered[offset + j + tau] - filt_mean;
-                let d = a - b;
+                let d = a_slice[j] - b_slice[j];
                 acc += d * d;
             }
             diff[tau] = acc;
@@ -308,7 +343,15 @@ pub fn analyze_voice_samples(samples: &[f32]) -> (Option<f32>, Vec<VoicedFrameOb
         }
 
         if f0 >= 160.0
-            && has_odd_subharmonics(&filtered, offset, f0, fft.as_ref(), &hann, &mut fft_buf)
+            && has_odd_subharmonics(
+                &filtered,
+                offset,
+                f0,
+                dsp.fft.as_ref(),
+                &dsp.hann,
+                &mut fft_buf,
+                &mut fft_scratch,
+            )
         {
             let halved = f0 * 0.5;
             if halved >= 72.0 {
@@ -356,13 +399,13 @@ impl PcmPitchRingBuffer {
         self.total_samples += count;
     }
 
-    pub fn analyze_segment(
+    pub fn extract_segment_samples(
         &self,
         start_stream_ms: f64,
         end_stream_ms: f64,
-    ) -> (Option<f32>, Vec<VoicedFrameObservation>) {
+    ) -> Option<Vec<f32>> {
         if self.total_samples < FRAME_SIZE {
-            return (None, Vec::new());
+            return None;
         }
         let end_sample = self
             .total_samples
@@ -377,13 +420,24 @@ impl PcmPitchRingBuffer {
         }
         let len = end_sample.saturating_sub(start_sample);
         if len < FRAME_SIZE {
-            return (None, Vec::new());
+            return None;
         }
         let mut slice = Vec::with_capacity(len);
         for i in 0..len {
             slice.push(self.ring[(start_sample + i) % RING_CAPACITY]);
         }
-        analyze_voice_samples(&slice)
+        Some(slice)
+    }
+
+    pub fn analyze_segment(
+        &self,
+        start_stream_ms: f64,
+        end_stream_ms: f64,
+    ) -> (Option<f32>, Vec<VoicedFrameObservation>) {
+        match self.extract_segment_samples(start_stream_ms, end_stream_ms) {
+            Some(slice) => analyze_voice_samples(&slice),
+            None => (None, Vec::new()),
+        }
     }
 
     pub fn reset(&mut self) {
@@ -431,18 +485,41 @@ impl SpeakerVoiceAssigner {
         self.pcm_ring.push_frame(pcm16k);
     }
 
+    /// Extracts the raw PCM window for lock-free pitch analysis outside `PipelineInner` / assigner locks.
+    pub fn extract_speaker_segment_samples(
+        &self,
+        speaker_id: &str,
+        start_stream_ms: f64,
+        end_stream_ms: f64,
+    ) -> Option<Vec<f32>> {
+        if !self.enabled || speaker_id.is_empty() {
+            return None;
+        }
+        self.pcm_ring
+            .extract_segment_samples(start_stream_ms, end_stream_ms)
+    }
+
     pub fn observe_speaker_segment(
         &mut self,
         speaker_id: &str,
         start_stream_ms: f64,
         end_stream_ms: f64,
     ) -> Option<f32> {
-        if !self.enabled || speaker_id.is_empty() {
-            return None;
-        }
-        let (turn_f0_opt, frames) = self.pcm_ring.analyze_segment(start_stream_ms, end_stream_ms);
+        let slice = self.extract_speaker_segment_samples(speaker_id, start_stream_ms, end_stream_ms)?;
+        let (turn_f0_opt, frames) = analyze_voice_samples(&slice);
         let turn_f0 = turn_f0_opt?;
-        if frames.is_empty() {
+        self.commit_speaker_observation(speaker_id, start_stream_ms, end_stream_ms, turn_f0, &frames)
+    }
+
+    pub fn commit_speaker_observation(
+        &mut self,
+        speaker_id: &str,
+        start_stream_ms: f64,
+        end_stream_ms: f64,
+        turn_f0: f32,
+        frames: &[VoicedFrameObservation],
+    ) -> Option<f32> {
+        if !self.enabled || speaker_id.is_empty() || frames.is_empty() {
             return None;
         }
 

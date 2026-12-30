@@ -48,7 +48,7 @@ interface TopBarProps {
 
 const LANGUAGES: SupportedLanguage[] = SUPPORTED_LANGUAGES.map((l) => l.code);
 
-export const TopBar: React.FC<TopBarProps> = ({
+export const TopBar: React.FC<TopBarProps> = React.memo(({
   controller,
   snapshot,
   pickerOpen,
@@ -404,4 +404,4 @@ export const TopBar: React.FC<TopBarProps> = ({
       </Flex>
     </header>
   );
-};
+});

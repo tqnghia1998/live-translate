@@ -84,7 +84,7 @@ const PausedNotice: React.FC<PausedNoticeProps> = ({ busy, resuming, onResume, o
   </Flex>
 );
 
-export const Stage: React.FC<StageProps> = ({
+export const Stage: React.FC<StageProps> = React.memo(({
   controller,
   snapshot,
   onOpenPicker,
@@ -514,4 +514,4 @@ export const Stage: React.FC<StageProps> = ({
       )}
     </section>
   );
-};
+});

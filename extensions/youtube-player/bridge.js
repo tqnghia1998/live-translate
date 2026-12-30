@@ -31,6 +31,7 @@ let activePort = null;
 let activeTabId = null;
 let lastRawGeometry = null;
 let geometryPushSeq = 0;
+let cachedTabMeta = null;
 let captureSeq = 0;
 let waitingForKey = true;
 let tabsDebounce = null;
@@ -140,44 +141,75 @@ function schedulePushTabs() {
   }, 150);
 }
 
-async function pushGeometry(rawGeometry = lastRawGeometry) {
+async function refreshTabMeta(tabId) {
+  const tab = typeof chrome.tabs?.get === 'function' ? await chrome.tabs.get(tabId) : null;
+  if (!tab) return null;
+  const [win, zoomFactor] = await Promise.all([
+    typeof chrome.windows?.get === 'function'
+      ? chrome.windows.get(tab.windowId).catch(() => null)
+      : Promise.resolve(null),
+    typeof chrome.tabs?.getZoom === 'function'
+      ? chrome.tabs.getZoom(tabId).catch(() => 1)
+      : Promise.resolve(1),
+  ]);
+  const windowState = win?.state || 'normal';
+  const windowBounds = win && Number.isFinite(win.left) && Number.isFinite(win.top) &&
+      Number.isFinite(win.width) && Number.isFinite(win.height)
+    ? { left: win.left, top: win.top, width: win.width, height: win.height }
+    : null;
+  return {
+    tabId,
+    windowId: tab.windowId ?? null,
+    tabActive: Boolean(tab.active),
+    windowState,
+    windowBounds,
+    zoomFactor: Number.isFinite(zoomFactor) && zoomFactor > 0 ? zoomFactor : 1,
+  };
+}
+
+function sendGeometryWithMeta(tabId, rawGeometry, meta) {
+  const tabActive = meta ? meta.tabActive : true;
+  const windowState = meta ? meta.windowState : 'normal';
+  const windowBounds = meta ? meta.windowBounds : null;
+  const zoomFactor = meta ? meta.zoomFactor : 1;
+  sendJson({
+    type: 'geometry',
+    tabId,
+    visible: Boolean(rawGeometry.visible) && tabActive && windowState !== 'minimized',
+    tabActive,
+    windowState,
+    windowBounds,
+    zoomFactor,
+    videoRect: rawGeometry.videoRect,
+    clipRect: rawGeometry.clipRect,
+    viewport: rawGeometry.viewport,
+    isFullscreen: Boolean(rawGeometry.isFullscreen),
+  });
+}
+
+async function pushGeometry(rawGeometry = lastRawGeometry, forceRefreshMeta = false) {
   if (phase !== 'ready' || socket?.readyState !== WebSocket.OPEN || !activeTabId) return;
   const tabId = activeTabId;
-  const seq = ++geometryPushSeq;
   if (!rawGeometry || !rawGeometry.visible) {
     sendJson({ type: 'geometry', tabId, visible: false });
     return;
   }
+  // Fast zero-await path during smooth page scrolling using cached tab/window/zoom metadata
+  if (!forceRefreshMeta && cachedTabMeta && cachedTabMeta.tabId === tabId) {
+    sendGeometryWithMeta(tabId, rawGeometry, cachedTabMeta);
+    return;
+  }
+  const seq = ++geometryPushSeq;
   try {
-    const tab = typeof chrome.tabs?.get === 'function' ? await chrome.tabs.get(tabId) : null;
+    const meta = await refreshTabMeta(tabId);
     if (seq !== geometryPushSeq || activeTabId !== tabId) return;
-    const win = tab && typeof chrome.windows?.get === 'function'
-      ? await chrome.windows.get(tab.windowId).catch(() => null)
-      : null;
-    if (seq !== geometryPushSeq || activeTabId !== tabId) return;
-    const zoomFactor = typeof chrome.tabs?.getZoom === 'function'
-      ? await chrome.tabs.getZoom(tabId).catch(() => 1)
-      : 1;
-    if (seq !== geometryPushSeq || activeTabId !== tabId) return;
-    const tabActive = tab ? Boolean(tab.active) : true;
-    const windowState = win?.state || 'normal';
-    const windowBounds = win && Number.isFinite(win.left) && Number.isFinite(win.top) &&
-        Number.isFinite(win.width) && Number.isFinite(win.height)
-      ? { left: win.left, top: win.top, width: win.width, height: win.height }
-      : null;
-    sendJson({
-      type: 'geometry',
-      tabId,
-      visible: Boolean(rawGeometry.visible) && tabActive && windowState !== 'minimized',
-      tabActive,
-      windowState,
-      windowBounds,
-      zoomFactor: Number.isFinite(zoomFactor) && zoomFactor > 0 ? zoomFactor : 1,
-      videoRect: rawGeometry.videoRect,
-      clipRect: rawGeometry.clipRect,
-      viewport: rawGeometry.viewport,
-      isFullscreen: Boolean(rawGeometry.isFullscreen),
-    });
+    if (meta) cachedTabMeta = meta;
+    const latestRaw = lastRawGeometry || rawGeometry;
+    if (!latestRaw || !latestRaw.visible) {
+      sendJson({ type: 'geometry', tabId, visible: false });
+      return;
+    }
+    sendGeometryWithMeta(tabId, latestRaw, meta);
   } catch {
     // Ignore transient tab/window query errors during navigation/close
   }
@@ -189,6 +221,7 @@ function disconnectActivePort(notifyEnded = false) {
   activePort = null;
   activeTabId = null;
   lastRawGeometry = null;
+  cachedTabMeta = null;
   waitingForKey = true;
   if (tabId) indicate(tabId, '', 'Connect Video Player');
   if (notifyEnded && tabId) {
@@ -425,7 +458,7 @@ async function captureTab(tabId) {
       indicate(tabId, 'ON', 'Connected to Live Translator');
       sendJson({ type: 'tab-selected', tabId });
       void pushTabs();
-      if (lastRawGeometry) void pushGeometry(lastRawGeometry);
+      if (lastRawGeometry) void pushGeometry(lastRawGeometry, true);
       return { ok: true };
     } catch {
       disconnectActivePort(false);
@@ -490,6 +523,7 @@ chrome.runtime.onConnect.addListener((port) => {
   }
   activePort = port;
   activeTabId = tabId;
+  cachedTabMeta = null;
   waitingForKey = true;
 
   port.onDisconnect.addListener(() => {
@@ -497,6 +531,7 @@ chrome.runtime.onConnect.addListener((port) => {
       activePort = null;
       activeTabId = null;
       lastRawGeometry = null;
+      cachedTabMeta = null;
       waitingForKey = true;
       indicate(tabId, '', 'Connect Video Player');
       sendJson({ type: 'tab-ended', tabId });
@@ -583,7 +618,7 @@ chrome.tabs?.onRemoved?.addListener?.((tabId) => {
 chrome.tabs?.onActivated?.addListener?.(() => {
   if (phase === 'ready') {
     schedulePushTabs();
-    if (activeTabId) void pushGeometry();
+    if (activeTabId) void pushGeometry(lastRawGeometry, true);
   } else {
     void ensureSocket();
   }
@@ -591,17 +626,34 @@ chrome.tabs?.onActivated?.addListener?.(() => {
 
 chrome.tabs?.onZoomChange?.addListener?.((info) => {
   if (phase === 'ready' && activeTabId && info?.tabId === activeTabId) {
-    void pushGeometry();
+    if (cachedTabMeta && cachedTabMeta.tabId === activeTabId &&
+        typeof info.newZoomFactor === 'number' && Number.isFinite(info.newZoomFactor) && info.newZoomFactor > 0) {
+      cachedTabMeta.zoomFactor = info.newZoomFactor;
+      void pushGeometry(lastRawGeometry, false);
+    } else {
+      void pushGeometry(lastRawGeometry, true);
+    }
   }
 });
 
-chrome.windows?.onBoundsChanged?.addListener?.(() => {
-  if (phase === 'ready' && activeTabId) void pushGeometry();
+chrome.windows?.onBoundsChanged?.addListener?.((win) => {
+  if (phase === 'ready' && activeTabId) {
+    if (cachedTabMeta && cachedTabMeta.tabId === activeTabId && win &&
+        cachedTabMeta.windowId === win.id &&
+        Number.isFinite(win.left) && Number.isFinite(win.top) &&
+        Number.isFinite(win.width) && Number.isFinite(win.height)) {
+      cachedTabMeta.windowState = win.state || cachedTabMeta.windowState;
+      cachedTabMeta.windowBounds = { left: win.left, top: win.top, width: win.width, height: win.height };
+      void pushGeometry(lastRawGeometry, false);
+    } else {
+      void pushGeometry(lastRawGeometry, true);
+    }
+  }
 });
 
 chrome.windows?.onFocusChanged?.addListener?.(() => {
   if (phase === 'ready') {
-    if (activeTabId) void pushGeometry();
+    if (activeTabId) void pushGeometry(lastRawGeometry, true);
   } else {
     void ensureSocket();
   }

@@ -2,7 +2,7 @@ use crate::audio::app_discovery::{
     find_remembered_app, list_audio_apps, resolve_audio_tap_binary, AppInfo,
 };
 use crate::audio::playback::{PlaybackController, PlaybackSettings, SoundMode};
-use crate::audio::process_tap::{ProcessTap, TapEvent, TapFormat};
+use crate::audio::process_tap::{ProcessTap, ProcessTapEmergencyHandle, TapEvent, TapFormat};
 use crate::audio::resampler::AudioResampler;
 use crate::audio::vad::SilenceGate;
 use crate::audio::vocal_separator::{AiVocalSeparator, VocalSeparatorEvent};
@@ -19,8 +19,9 @@ use crate::config::{
 use crate::media_channel::MediaBroadcaster;
 use crate::overlay::{
     apply_sticky_window_bounds, destroy_sticky_window, ensure_sticky_window,
-    get_cursor_screen_point, get_display_metrics_for_box, set_latency_critical_activity,
-    set_sticky_fullscreen_level, set_window_logical_bounds, STICKY_WINDOW_LABEL,
+    get_all_display_metrics, get_cursor_screen_point, select_display_metrics,
+    set_latency_critical_activity, set_sticky_fullscreen_level, set_window_logical_bounds,
+    STICKY_WINDOW_LABEL,
 };
 use crate::share::desktop_rooms::{DesktopRooms, RoomEvent};
 use crate::share::protocol::{validate_server_credentials, RoomInvite, ServerCredentials};
@@ -423,6 +424,7 @@ pub struct AppState {
     pub media: MediaBroadcaster,
     pub usage: Arc<Mutex<UsageTracker>>,
     pub process_tap: Arc<tokio::sync::Mutex<ProcessTap>>,
+    pub tap_emergency: Arc<ProcessTapEmergencyHandle>,
     pub vocal_separator: Arc<Mutex<AiVocalSeparator>>,
     pub native_video: Arc<NativeWindowCapture>,
     pub window_tracker: Arc<NativeWindowTracker>,
@@ -540,12 +542,16 @@ impl AppState {
             usage_tracker.set_tts_engine(g.settings.tts_provider, &g.settings.inworld_model);
         }
 
+        let tap_emergency = Arc::new(ProcessTapEmergencyHandle::new());
         let state = Self {
             app: app.clone(),
             core,
             media: MediaBroadcaster::new(),
             usage: Arc::new(Mutex::new(usage_tracker)),
-            process_tap: Arc::new(tokio::sync::Mutex::new(ProcessTap::new())),
+            process_tap: Arc::new(tokio::sync::Mutex::new(ProcessTap::new_with_emergency(
+                tap_emergency.clone(),
+            ))),
+            tap_emergency,
             vocal_separator,
             native_video: Arc::new(NativeWindowCapture::new()),
             window_tracker: Arc::new(NativeWindowTracker::new()),
@@ -725,7 +731,8 @@ impl AppState {
                             }
                             if audio.phrase_start {
                                 if let Some(ref txt) = audio.text {
-                                    let _ = st.app.emit(
+                                    let _ = st.app.emit_to(
+                                        "main",
                                         "translator:subtitle",
                                         serde_json::json!({
                                             "kind": "translated",
@@ -749,7 +756,8 @@ impl AppState {
                                 g.is_room_run() && g.running && !g.paused
                             };
                             if ok {
-                                let _ = st.app.emit(
+                                let _ = st.app.emit_to(
+                                    "main",
                                     "audio:rawPassWindow",
                                     serde_json::json!({
                                         "startWallMs": start_wall_ms,
@@ -785,7 +793,7 @@ impl AppState {
                     let running = st.core.lock().running;
                     if running {
                         let snap = st.usage.lock().snapshot();
-                        let _ = st.app.emit("translator:usage", &snap);
+                        let _ = st.app.emit_to("main", "translator:usage", &snap);
                     }
                 }
             });
@@ -809,13 +817,13 @@ impl AppState {
     pub fn broadcast_state(&self) {
         let snap = self.core.lock().snapshot();
         set_latency_critical_activity(snap.running && !snap.paused);
-        let _ = self.app.emit("translator:state", &snap);
+        let _ = self.app.emit_to("main", "translator:state", &snap);
     }
 
     pub fn emit_toast(&self, level: &str, text: &str) {
         let _ = self
             .app
-            .emit("translator:toast", serde_json::json!({ "level": level, "text": text }));
+            .emit_to("main", "translator:toast", serde_json::json!({ "level": level, "text": text }));
     }
 
     pub fn video_limits(&self) -> VideoLimits {
@@ -974,7 +982,7 @@ impl AppState {
                             }
                             g.latest_telemetry = Some(telem.clone());
                         }
-                        let _ = st.app.emit("translator:telemetry", &telem);
+                        let _ = st.app.emit_to("main", "translator:telemetry", &telem);
                         st.broadcast_state();
                     }
                     PipelineEvent::InputAudio { bytes } => {
@@ -1006,7 +1014,8 @@ impl AppState {
                         }
                     }
                     PipelineEvent::InputTranscript(evt) => {
-                        let _ = st.app.emit(
+                        let _ = st.app.emit_to(
+                            "main",
                             "translator:subtitle",
                             serde_json::json!({
                                 "kind": "source",
@@ -1020,7 +1029,8 @@ impl AppState {
                         );
                     }
                     PipelineEvent::OutputTranscript(evt) => {
-                        let _ = st.app.emit(
+                        let _ = st.app.emit_to(
+                            "main",
                             "translator:subtitle",
                             serde_json::json!({
                                 "kind": "translated",
@@ -1044,7 +1054,8 @@ impl AppState {
                             g.running && !g.switching_app && g.cinema_original_voice
                         };
                         if ok {
-                            let _ = st.app.emit(
+                            let _ = st.app.emit_to(
+                                "main",
                                 "audio:rawPassWindow",
                                 serde_json::json!({
                                     "startWallMs": start_wall_ms,
@@ -1575,7 +1586,7 @@ impl AppState {
         };
         self.usage.lock().flush_to_disk();
         let snap = self.usage.lock().snapshot();
-        let _ = self.app.emit("translator:usage", &snap);
+        let _ = self.app.emit_to("main", "translator:usage", &snap);
 
         if let Some(p) = pipe {
             p.stop();
@@ -1947,13 +1958,16 @@ impl AppState {
                             }
                         };
                         if let Some(run_id) = run_id_opt {
-                            st.media.send_youtube_video_frame(
+                            let dropped = st.media.send_youtube_video_frame(
                                 run_id,
                                 frame.timestamp_us,
                                 frame.captured_at_ms,
                                 frame.is_key_frame,
                                 &frame.data,
                             );
+                            if dropped {
+                                st.youtube.request_keyframe();
+                            }
                         }
                     }
                     YoutubeBridgeEvent::Status(status) => {
@@ -1974,7 +1988,7 @@ impl AppState {
                     }
                     YoutubeBridgeEvent::Tabs(tab_state) => {
                         let enriched = st.enrich_browser_tabs(tab_state.clone());
-                        let _ = st.app.emit("video:browserTabs", &enriched);
+                        let _ = st.app.emit_to("main", "video:browserTabs", &enriched);
                         // Auto-follow active audible tab in Sticky mode
                         let follow_tab = {
                             let mut g = st.core.lock();
@@ -2160,6 +2174,19 @@ impl AppState {
 
     pub fn update_sticky_overlay(&self) {
         let now = chrono::Utc::now().timestamp_millis();
+        // Fetch monitor bounds BEFORE acquiring `self.core.lock()` — on macOS,
+        // `app.available_monitors()` dispatches synchronously to the AppKit main thread,
+        // which would AB-BA deadlock against synchronous Tauri commands waiting on `core.lock()`.
+        let needs_displays = {
+            let g = self.core.lock();
+            g.view_mode == "sticky" && g.running
+        };
+        let displays = if needs_displays {
+            get_all_display_metrics(&self.app)
+        } else {
+            Vec::new()
+        };
+
         let (
             should_track,
             native_sticky,
@@ -2183,8 +2210,8 @@ impl AppState {
                         .find(|w| Some(w.window_id) == g.active_native_capture_window_id)
                 });
                 let disp = matched_win.and_then(|w| {
-                    get_display_metrics_for_box(
-                        &self.app,
+                    select_display_metrics(
+                        &displays,
                         ScreenBox {
                             x: w.x,
                             y: w.y,
@@ -2243,7 +2270,7 @@ impl AppState {
                             width: largest.width,
                             height: largest.height,
                         };
-                        let disp = get_display_metrics_for_box(&self.app, bx);
+                        let disp = select_display_metrics(&displays, bx);
                         fallback_fs = detect_native_window_fullscreen(bx, disp).0;
                     }
                 }
@@ -2385,7 +2412,7 @@ impl AppState {
                 }
             };
             if emit {
-                let _ = self.app.emit("overlay:layout", &payload);
+                let _ = self.app.emit_to(STICKY_WINDOW_LABEL, "overlay:layout", &payload);
             }
         }
     }
@@ -2418,6 +2445,7 @@ impl AppState {
         if let Some((pid, wid)) = target {
             self.media.set_video_route_sticky(true);
             self.native_video.request_keyframe();
+            self.youtube.request_keyframe();
             if cfg!(target_os = "macos") {
                 let st = self.clone();
                 self.window_tracker.start(
@@ -2441,6 +2469,7 @@ impl AppState {
         self.media.set_video_route_sticky(false);
         if !destroy {
             self.native_video.request_keyframe();
+            self.youtube.request_keyframe();
         }
         self.window_tracker.stop();
         {
@@ -2483,7 +2512,7 @@ impl AppState {
             if g.last_overlay_layout_json != json {
                 g.last_overlay_layout_json = json;
                 drop(g);
-                let _ = self.app.emit("overlay:layout", &payload);
+                let _ = self.app.emit_to(STICKY_WINDOW_LABEL, "overlay:layout", &payload);
             }
         }
     }
@@ -2672,6 +2701,8 @@ impl AppState {
     pub fn emergency_fail_safe_cleanup(&self) {
         set_latency_critical_activity(false);
         self.rooms.leave();
+        // Always write STOP + drop stdin unconditionally first (never skipped by async mutex contention)
+        self.tap_emergency.emergency_restore_sync();
         if let Ok(mut tap) = self.process_tap.try_lock() {
             tap.emergency_restore_sync();
         }
@@ -2781,12 +2812,15 @@ impl AppState {
                             g.running && !g.paused && g.session_seq == seq && g.pause_seq == p_seq
                         };
                         if ok {
-                            st.media.send_native_video_frame(
+                            let dropped = st.media.send_native_video_frame(
                                 frame.timestamp_us,
                                 frame.captured_at_ms,
                                 frame.is_key_frame,
                                 &frame.data,
                             );
+                            if dropped {
+                                st.native_video.request_keyframe();
+                            }
                         }
                     }
                     NativeVideoEvent::ContentRect(rect) => {

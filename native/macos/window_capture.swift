@@ -76,9 +76,9 @@ final class AnnexBH264Encoder: @unchecked Sendable {
         // ultra-fast in zero-reorder WebCodecs FFmpeg SIMD with 0ms keyframe stalls and minimal CPU.
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
-        let keyInterval = max(60, fps * 3)
+        let keyInterval = max(30, fps * 2)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: keyInterval))
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 3.0))
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 2.0))
         // Scale bitrate cleanly: 18 Mbps for Retina/QHD/4K, 10 Mbps for 1080p60, 4 Mbps for 720p/30fps low-spec mode
         let targetBitrate: Int
         if self.width <= 1280 || fps <= 30 {
@@ -89,6 +89,13 @@ final class AnnexBH264Encoder: @unchecked Sendable {
             targetBitrate = 18_000_000
         }
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: targetBitrate))
+        // Cap instantaneous 1s IDR/motion bursts to 1.5x average bitrate so 64 KB stdout pipe stays smooth
+        let maxBytesPerSec = Double(targetBitrate) * 1.5 / 8.0
+        VTSessionSetProperty(
+            sess,
+            key: kVTCompressionPropertyKey_DataRateLimits,
+            value: [NSNumber(value: maxBytesPerSec), NSNumber(value: 1.0)] as CFArray
+        )
 
         // Explicit BT.709 colorimetry tags for accurate colors in WebCodecs VideoDecoder
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
@@ -101,6 +108,7 @@ final class AnnexBH264Encoder: @unchecked Sendable {
     }
 
     private var forceNextKeyFrame = false
+    private var waitingForKeyFrame = false
     private var lastEncodedEpochMs: Int64 = 0
 
     func requestKeyFrame() {
@@ -123,7 +131,7 @@ final class AnnexBH264Encoder: @unchecked Sendable {
         let resumedAfterIdleGap = lastEncodedEpochMs > 0 && capturedEpochMs - lastEncodedEpochMs >= 800
         lastEncodedEpochMs = capturedEpochMs
 
-        if needForcedIdr || resumedAfterIdleGap || idx % Int64(max(60, fps * 3)) == 0 {
+        if needForcedIdr || resumedAfterIdleGap || idx % Int64(max(30, fps * 2)) == 0 {
             frameProps = [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary
         }
 
@@ -160,7 +168,45 @@ final class AnnexBH264Encoder: @unchecked Sendable {
             isKeyFrame = !notSync
         }
 
-        var annexB = Data()
+        // Gate backpressure & GOP recovery BEFORE allocating/copying Annex-B bytes:
+        // once any P-frame is dropped, drop all subsequent in-flight P-frames until the next IDR arrives
+        // so WebCodecs never decodes macroblock-corrupted references.
+        pendingLock.lock()
+        if !isKeyFrame && (waitingForKeyFrame || pendingWrites >= 24) {
+            if !waitingForKeyFrame {
+                waitingForKeyFrame = true
+                forceNextKeyFrame = true
+            }
+            pendingLock.unlock()
+            return
+        }
+        if isKeyFrame {
+            waitingForKeyFrame = false
+        }
+        pendingLock.unlock()
+
+        // Convert AVCC length-prefixed NALUs into a single pre-sized packet buffer (zero second copy):
+        // [uint32 LE payloadLen][int64 LE timestampUs][int64 LE capturedEpochMs][uint8 flags][annexB bytes]
+        var totalLength: Int = 0
+        var rawPtr: UnsafeMutablePointer<Int8>?
+        guard CMBlockBufferGetDataPointer(
+            dataBuffer,
+            atOffset: 0,
+            lengthAtOffsetOut: nil,
+            totalLengthOut: &totalLength,
+            dataPointerOut: &rawPtr
+        ) == noErr, let basePtr = rawPtr else { return }
+
+        var packet = Data(capacity: 21 + totalLength + 64)
+        var lenPlaceholder: UInt32 = 0
+        var tsLE = timestampUs.littleEndian
+        var capLE = capturedEpochMs.littleEndian
+        var flags: UInt8 = isKeyFrame ? 1 : 0
+        withUnsafeBytes(of: &lenPlaceholder) { packet.append(contentsOf: $0) }
+        withUnsafeBytes(of: &tsLE) { packet.append(contentsOf: $0) }
+        withUnsafeBytes(of: &capLE) { packet.append(contentsOf: $0) }
+        packet.append(&flags, count: 1)
+
         let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
 
         // Prepend SPS & PPS before every keyframe for self-contained Annex-B decoding in WebCodecs
@@ -185,22 +231,11 @@ final class AnnexBH264Encoder: @unchecked Sendable {
                     parameterSetCountOut: nil,
                     nalUnitHeaderLengthOut: nil
                 ) == noErr, let p = ptr, size > 0 {
-                    annexB.append(contentsOf: startCode)
-                    annexB.append(p, count: size)
+                    packet.append(contentsOf: startCode)
+                    packet.append(p, count: size)
                 }
             }
         }
-
-        // Convert AVCC length-prefixed NALUs into Annex-B start-code NALUs
-        var totalLength: Int = 0
-        var rawPtr: UnsafeMutablePointer<Int8>?
-        guard CMBlockBufferGetDataPointer(
-            dataBuffer,
-            atOffset: 0,
-            lengthAtOffsetOut: nil,
-            totalLengthOut: &totalLength,
-            dataPointerOut: &rawPtr
-        ) == noErr, let basePtr = rawPtr else { return }
 
         let u8Ptr = UnsafeRawPointer(basePtr).assumingMemoryBound(to: UInt8.self)
         var offset = 0
@@ -212,34 +247,19 @@ final class AnnexBH264Encoder: @unchecked Sendable {
                 | Int(u8Ptr[offset + 3])
             offset += 4
             guard naluLen > 0, offset + naluLen <= totalLength else { break }
-            annexB.append(contentsOf: startCode)
-            annexB.append(u8Ptr.advanced(by: offset), count: naluLen)
+            packet.append(contentsOf: startCode)
+            packet.append(u8Ptr.advanced(by: offset), count: naluLen)
             offset += naluLen
         }
 
-        guard !annexB.isEmpty else { return }
-
-        // Frame packet: [uint32 LE payloadLen][int64 LE timestampUs][int64 LE capturedEpochMs][uint8 flags][annexB bytes]
-        var packet = Data(capacity: 21 + annexB.count)
-        var lenLE = UInt32(annexB.count).littleEndian
-        var tsLE = timestampUs.littleEndian
-        var capLE = capturedEpochMs.littleEndian
-        var flags: UInt8 = isKeyFrame ? 1 : 0
-        withUnsafeBytes(of: &lenLE) { packet.append(contentsOf: $0) }
-        withUnsafeBytes(of: &tsLE) { packet.append(contentsOf: $0) }
-        withUnsafeBytes(of: &capLE) { packet.append(contentsOf: $0) }
-        packet.append(&flags, count: 1)
-        packet.append(annexB)
-
-        // Prevent unbounded pipe backlog if Electron IPC temporarily slows down;
-        // force an immediate IDR keyframe after any P-frame drop so GOP references never corrupt!
-        pendingLock.lock()
-        let queued = pendingWrites
-        if !isKeyFrame && queued >= 24 {
-            forceNextKeyFrame = true
-            pendingLock.unlock()
-            return
+        let payloadLen = packet.count - 21
+        guard payloadLen > 0 else { return }
+        var lenLE = UInt32(payloadLen).littleEndian
+        withUnsafeBytes(of: &lenLE) { rawLen in
+            packet.replaceSubrange(0..<4, with: rawLen)
         }
+
+        pendingLock.lock()
         pendingWrites += 1
         pendingLock.unlock()
 
@@ -303,12 +323,18 @@ private final class ZoomStageContentDetector {
     private var pendingRect: NormalizedContentRect? = nil
     private var pendingCount: Int = 0
     private var lastEmitted: NormalizedContentRect? = nil
+    private var grid = [UInt8](repeating: 0, count: 240 * 135)
+
+    // Precomputed 256-byte video-range Y -> full-range luma LUT (eliminates 32,400 divisions/sample)
+    private static let yToLumaLut: [UInt8] = (0..<256).map { v in
+        if v <= 16 { return 0 }
+        if v >= 235 { return 255 }
+        return UInt8((v - 16) * 255 / 219)
+    }
 
     @inline(__always)
     private static func videoYToLuma(_ y: UInt8) -> Int {
-        if y <= 16 { return 0 }
-        if y >= 235 { return 255 }
-        return (Int(y) - 16) * 255 / 219
+        return Int(yToLumaLut[Int(y)])
     }
 
     func reset() {
@@ -351,14 +377,14 @@ private final class ZoomStageContentDetector {
 
         let gw = 240
         let gh = 135
-        var grid = [UInt8](repeating: 0, count: gw * gh)
+        let lut = Self.yToLumaLut
         for gy in 0..<gh {
             let sy = (gy * srcH) / gh
             let rowOff = sy * bytesPerRow
             let dstOff = gy * gw
             for gx in 0..<gw {
                 let sx = (gx * srcW) / gw
-                grid[dstOff + gx] = UInt8(Self.videoYToLuma(ptr[rowOff + sx]))
+                grid[dstOff + gx] = lut[Int(ptr[rowOff + sx])]
             }
         }
         @inline(__always)
@@ -706,6 +732,12 @@ final class WindowCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
     private var stream: SCStream?
     private var encoder: AnnexBH264Encoder?
     private let sampleQueue = DispatchQueue(label: "com.universal.translator.sck-frames", qos: .userInteractive)
+    private let contentDetectQueue = DispatchQueue(label: "com.universal.translator.content-detect", qos: .utility)
+    private let utilityQueue = DispatchQueue(label: "com.universal.translator.window-util", qos: .utility)
+    private let asyncStateLock = NSLock()
+    private var contentDetectBusy = false
+    private var lastContentDispatchMs: Int64 = 0
+    private var resizeCheckBusy = false
     private var activeWindowId: CGWindowID = 0
     private var currentOutW: Int32 = 0
     private var currentOutH: Int32 = 0
@@ -787,14 +819,15 @@ final class WindowCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
         let config = SCStreamConfiguration()
         config.width = Int(width)
         config.height = Int(height)
-        // Slight vsync phase-jitter headroom (+2fps) while honoring 30fps light-tier cap cleanly
-        config.minimumFrameInterval = CMTime(value: 1, timescale: max(fps + 2, 32))
-        // Native VideoToolbox hardware NV12 + sRGB/BT.709 -> fastest zero-copy decode path in WebCodecs
+        // Match VideoToolbox ExpectedFrameRate directly (avoids fps+2 beat jitter)
+        config.minimumFrameInterval = CMTime(value: 1, timescale: max(fps, 15))
+        // Native VideoToolbox hardware NV12 + BT.709 -> matches H.264 colorimetry directly
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        config.colorSpaceName = CGColorSpace.sRGB
+        config.colorSpaceName = CGColorSpace.itur_709
         config.scalesToFit = true
-        // Lean surface pool (4 frames) keeps GPU capture memory low while absorbing keyframe spikes
-        config.queueDepth = 4
+        config.capturesAudio = false
+        // Extra pool slot when async content_rect inspection holds a CVPixelBuffer briefly
+        config.queueDepth = detectContentRect ? 5 : 4
         if #available(macOS 14.0, *) {
             config.captureResolution = .best
         }
@@ -881,48 +914,68 @@ final class WindowCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
         let capturedEpochMs = Int64(Date().timeIntervalSince1970 * 1000.0)
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
 
-        // Check true CoreGraphics window bounds every 1.2s (zero false-positive resets!)
+        // Check true CoreGraphics window bounds every 1.2s off sampleQueue so WindowServer IPC
+        // never stalls 60fps frame submission.
         if !isReconfiguring, activeWindowId != 0, capturedEpochMs - lastResizeCheckMs >= 1200 {
-            lastResizeCheckMs = capturedEpochMs
-            if let rect = Self.queryWindowBounds(activeWindowId) {
-                self.currentPointWidth = Double(rect.width)
-                let displayScale = Self.displayScaleForRect(rect)
-                let (wantW, wantH) = Self.computeOutputSize(
-                    pointWidth: Double(rect.width),
-                    pointHeight: Double(rect.height),
-                    scaleFactor: displayScale,
-                    maxWidth: maxOutWidth,
-                    maxHeight: maxOutHeight
-                )
-                if abs(wantW - currentOutW) >= 8 || abs(wantH - currentOutH) >= 8 {
-                    isReconfiguring = true
-                    let activeStream = stream
-                    let effectiveFps = min(targetFps, Self.displayMaxFpsForRect(rect))
-                    let newConfig = buildStreamConfig(width: wantW, height: wantH, fps: effectiveFps)
-                    Task { [weak self] in
+            asyncStateLock.lock()
+            let canCheckResize = !resizeCheckBusy
+            if canCheckResize { resizeCheckBusy = true }
+            asyncStateLock.unlock()
+            if canCheckResize {
+                lastResizeCheckMs = capturedEpochMs
+                let winId = activeWindowId
+                let curW = currentOutW
+                let curH = currentOutH
+                let activeStream = stream
+                utilityQueue.async { [weak self] in
+                    guard let self else { return }
+                    defer {
+                        self.asyncStateLock.lock()
+                        self.resizeCheckBusy = false
+                        self.asyncStateLock.unlock()
+                    }
+                    guard !self.stopped else { return }
+                    guard let rect = Self.queryWindowBounds(winId) else { return }
+                    let displayScale = Self.displayScaleForRect(rect)
+                    let (wantW, wantH) = Self.computeOutputSize(
+                        pointWidth: Double(rect.width),
+                        pointHeight: Double(rect.height),
+                        scaleFactor: displayScale,
+                        maxWidth: self.maxOutWidth,
+                        maxHeight: self.maxOutHeight
+                    )
+                    let effectiveFps = min(self.targetFps, Self.displayMaxFpsForRect(rect))
+                    self.sampleQueue.async { [weak self] in
                         guard let self, !self.stopped else { return }
-                        do {
-                            let freshEnc = try AnnexBH264Encoder(width: wantW, height: wantH, fps: effectiveFps)
+                        self.currentPointWidth = Double(rect.width)
+                        guard !self.isReconfiguring, abs(wantW - curW) >= 8 || abs(wantH - curH) >= 8 else { return }
+                        self.isReconfiguring = true
+                        let newConfig = self.buildStreamConfig(width: wantW, height: wantH, fps: effectiveFps)
+                        Task { [weak self] in
+                            guard let self, !self.stopped else { return }
                             do {
-                                try await activeStream.updateConfiguration(newConfig)
-                            } catch {
-                                freshEnc.stop()
-                                throw error
-                            }
-                            self.sampleQueue.async {
-                                if self.stopped {
+                                let freshEnc = try AnnexBH264Encoder(width: wantW, height: wantH, fps: effectiveFps)
+                                do {
+                                    try await activeStream.updateConfiguration(newConfig)
+                                } catch {
                                     freshEnc.stop()
-                                    return
+                                    throw error
                                 }
-                                self.encoder?.stop()
-                                self.encoder = freshEnc
-                                self.currentOutW = wantW
-                                self.currentOutH = wantH
-                                self.isReconfiguring = false
-                            }
-                        } catch {
-                            self.sampleQueue.async {
-                                self.isReconfiguring = false
+                                self.sampleQueue.async {
+                                    if self.stopped {
+                                        freshEnc.stop()
+                                        return
+                                    }
+                                    self.encoder?.stop()
+                                    self.encoder = freshEnc
+                                    self.currentOutW = wantW
+                                    self.currentOutH = wantH
+                                    self.isReconfiguring = false
+                                }
+                            } catch {
+                                self.sampleQueue.async {
+                                    self.isReconfiguring = false
+                                }
                             }
                         }
                     }
@@ -935,23 +988,43 @@ final class WindowCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
         let pbH = Int32(CVPixelBufferGetHeight(pixelBuffer))
         guard pbW == currentOutW, pbH == currentOutH, let activeEnc = encoder else { return }
 
-        if detectContentRect,
-           let rect = contentDetector.inspect(
-               pixelBuffer: pixelBuffer,
-               nowMs: capturedEpochMs,
-               pointWidth: currentPointWidth
-           )
-        {
-            emitEvent([
-                "type": "content_rect",
-                "left": (rect.left * 10000.0).rounded() / 10000.0,
-                "top": (rect.top * 10000.0).rounded() / 10000.0,
-                "right": (rect.right * 10000.0).rounded() / 10000.0,
-                "bottom": (rect.bottom * 10000.0).rounded() / 10000.0,
-            ])
-        }
-
+        // Always submit to hardware VideoToolbox FIRST so GPU->CPU content_rect inspection never
+        // introduces 4 Hz capture-to-encode micro-stutter on sampleQueue.
         activeEnc.encode(pixelBuffer: pixelBuffer, pts: pts, capturedEpochMs: capturedEpochMs)
+
+        if detectContentRect && capturedEpochMs - lastContentDispatchMs >= 250 {
+            asyncStateLock.lock()
+            let canInspect = !contentDetectBusy
+            if canInspect { contentDetectBusy = true }
+            asyncStateLock.unlock()
+            if canInspect {
+                lastContentDispatchMs = capturedEpochMs
+                let pointW = currentPointWidth
+                let pb = pixelBuffer
+                contentDetectQueue.async { [weak self] in
+                    guard let self else { return }
+                    defer {
+                        self.asyncStateLock.lock()
+                        self.contentDetectBusy = false
+                        self.asyncStateLock.unlock()
+                    }
+                    guard !self.stopped else { return }
+                    if let rect = self.contentDetector.inspect(
+                        pixelBuffer: pb,
+                        nowMs: capturedEpochMs,
+                        pointWidth: pointW
+                    ) {
+                        emitEvent([
+                            "type": "content_rect",
+                            "left": (rect.left * 10000.0).rounded() / 10000.0,
+                            "top": (rect.top * 10000.0).rounded() / 10000.0,
+                            "right": (rect.right * 10000.0).rounded() / 10000.0,
+                            "bottom": (rect.bottom * 10000.0).rounded() / 10000.0,
+                        ])
+                    }
+                }
+            }
+        }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -1020,11 +1093,32 @@ private func listAppWindows(pid: pid_t) -> [[String: Any]] {
     return results
 }
 
-private func snapshotTrackedWindows(targetPid: pid_t, targetWindowId: CGWindowID?, ignorePid: pid_t) -> [[String: Any]] {
+private struct TrackedRect: Equatable, Encodable {
+    let x: Int
+    let y: Int
+    let width: Int
+    let height: Int
+}
+
+private struct TrackedWindow: Equatable, Encodable {
+    let windowId: Int
+    let x: Int
+    let y: Int
+    let width: Int
+    let height: Int
+    let occluders: [TrackedRect]
+}
+
+private struct TrackedEnvelope: Encodable {
+    let type: String
+    let windows: [TrackedWindow]
+}
+
+private func snapshotTrackedWindows(targetPid: pid_t, targetWindowId: CGWindowID?, ignorePid: pid_t) -> [TrackedWindow] {
     guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
         as? [[String: Any]] else { return [] }
     var frontRects: [CGRect] = []
-    var results: [[String: Any]] = []
+    var results: [TrackedWindow] = []
 
     for info in windows {
         guard (info[kCGWindowLayer as String] as? Int32) == 0,
@@ -1043,24 +1137,24 @@ private func snapshotTrackedWindows(targetPid: pid_t, targetWindowId: CGWindowID
                 continue
             }
             if rect.width >= 160 && rect.height >= 90 {
-                let occluders: [[String: Int]] = frontRects.compactMap { occ in
+                let occluders: [TrackedRect] = frontRects.compactMap { occ in
                     let inter = rect.intersection(occ)
                     guard !inter.isNull, inter.width >= 8, inter.height >= 8 else { return nil }
-                    return [
-                        "x": Int(inter.origin.x.rounded()),
-                        "y": Int(inter.origin.y.rounded()),
-                        "width": Int(inter.width.rounded()),
-                        "height": Int(inter.height.rounded()),
-                    ]
+                    return TrackedRect(
+                        x: Int(inter.origin.x.rounded()),
+                        y: Int(inter.origin.y.rounded()),
+                        width: Int(inter.width.rounded()),
+                        height: Int(inter.height.rounded())
+                    )
                 }
-                results.append([
-                    "windowId": Int(windowId),
-                    "x": Int(rect.origin.x.rounded()),
-                    "y": Int(rect.origin.y.rounded()),
-                    "width": Int(rect.width.rounded()),
-                    "height": Int(rect.height.rounded()),
-                    "occluders": occluders,
-                ])
+                results.append(TrackedWindow(
+                    windowId: Int(windowId),
+                    x: Int(rect.origin.x.rounded()),
+                    y: Int(rect.origin.y.rounded()),
+                    width: Int(rect.width.rounded()),
+                    height: Int(rect.height.rounded()),
+                    occluders: occluders
+                ))
             }
             frontRects.append(rect)
         } else if ownerPid != ignorePid {
@@ -1095,9 +1189,15 @@ private func runWindowTracker(targetPid: pid_t, targetWindowId: CGWindowID?, ign
         exitNow()
     }
 
-    var lastPayload = ""
+    let encoder = JSONEncoder()
+    var lastTracked: [TrackedWindow]? = nil
+    let activeIntervalMs = 16
+    let idleIntervalMs = max(50, min(500, intervalMs))
+    var currentIntervalMs = activeIntervalMs
+    var lastChangeNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+
     let timer = DispatchSource.makeTimerSource(queue: queue)
-    timer.schedule(deadline: .now(), repeating: .milliseconds(max(16, min(500, intervalMs))))
+    timer.schedule(deadline: .now(), repeating: .milliseconds(currentIntervalMs))
     timer.setEventHandler {
         autoreleasepool {
             let tracked = snapshotTrackedWindows(
@@ -1105,19 +1205,31 @@ private func runWindowTracker(targetPid: pid_t, targetWindowId: CGWindowID?, ign
                 targetWindowId: targetWindowId,
                 ignorePid: ignorePid
             )
-            let obj: [String: Any] = ["type": "tracked", "windows": tracked]
-            guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
-                  let line = String(data: data, encoding: .utf8)
-            else { return }
-            if line != lastPayload {
-                lastPayload = line
-                if let out = (line + "\n").data(using: .utf8) {
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if lastTracked != tracked {
+                lastTracked = tracked
+                lastChangeNs = nowNs
+                if currentIntervalMs != activeIntervalMs {
+                    currentIntervalMs = activeIntervalMs
+                    timer.schedule(
+                        deadline: .now() + .milliseconds(activeIntervalMs),
+                        repeating: .milliseconds(activeIntervalMs)
+                    )
+                }
+                if var data = try? encoder.encode(TrackedEnvelope(type: "tracked", windows: tracked)) {
+                    data.append(0x0A)
                     do {
-                        try FileHandle.standardOutput.write(contentsOf: out)
+                        try FileHandle.standardOutput.write(contentsOf: data)
                     } catch {
                         exitNow()
                     }
                 }
+            } else if currentIntervalMs != idleIntervalMs && (nowNs - lastChangeNs) >= 350_000_000 {
+                currentIntervalMs = idleIntervalMs
+                timer.schedule(
+                    deadline: .now() + .milliseconds(idleIntervalMs),
+                    repeating: .milliseconds(idleIntervalMs)
+                )
             }
         }
     }
@@ -1232,17 +1344,19 @@ struct WindowCaptureCLI {
         if let windowMonitor, let winId {
             windowMonitor.schedule(deadline: .now() + .milliseconds(750), repeating: .milliseconds(750))
             windowMonitor.setEventHandler {
-                let windows = CGWindowListCopyWindowInfo([.optionIncludingWindow], winId) as? [[String: Any]]
-                let stillPresent = windows?.contains(where: { info in
-                    guard (info[kCGWindowNumber as String] as? CGWindowID) == winId,
-                          (info[kCGWindowOwnerPID as String] as? Int32) == pid,
-                          let bounds = info[kCGWindowBounds as String] as? NSDictionary,
-                          let rect = CGRect(dictionaryRepresentation: bounds)
-                    else { return false }
-                    return rect.width >= 120 && rect.height >= 80
-                }) ?? false
-                if !stillPresent {
-                    cleanupAndExit()
+                autoreleasepool {
+                    let windows = CGWindowListCopyWindowInfo([.optionIncludingWindow], winId) as? [[String: Any]]
+                    let stillPresent = windows?.contains(where: { info in
+                        guard (info[kCGWindowNumber as String] as? CGWindowID) == winId,
+                              (info[kCGWindowOwnerPID as String] as? Int32) == pid,
+                              let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+                              let rect = CGRect(dictionaryRepresentation: bounds)
+                        else { return false }
+                        return rect.width >= 120 && rect.height >= 80
+                    }) ?? false
+                    if !stillPresent {
+                        cleanupAndExit()
+                    }
                 }
             }
             windowMonitor.resume()

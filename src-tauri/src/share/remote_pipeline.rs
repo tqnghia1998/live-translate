@@ -63,6 +63,7 @@ struct RemoteInner {
     reset_epoch: u64,
     lang_req_seq: u64,
     ws_tx: Option<mpsc::UnboundedSender<Message>>,
+    cancel_tx: Option<tokio::sync::watch::Sender<bool>>,
     pending_lang: Option<(u64, oneshot::Sender<Result<(), String>>)>,
     event_tx: mpsc::UnboundedSender<PipelineEvent>,
 }
@@ -123,6 +124,7 @@ impl RemoteTranslationPipeline {
                 reset_epoch: 0,
                 lang_req_seq: 0,
                 ws_tx: None,
+                cancel_tx: None,
                 pending_lang: None,
                 event_tx,
             })),
@@ -324,7 +326,7 @@ impl RemoteTranslationPipeline {
             (url, payload)
         };
 
-        let (ws_stream, response) = tokio::time::timeout(
+        let (mut ws_stream, response) = tokio::time::timeout(
             Duration::from_secs(SETUP_DEADLINE_SECS),
             tokio_tungstenite::connect_async(&ws_url),
         )
@@ -332,8 +334,15 @@ impl RemoteTranslationPipeline {
         .map_err(|_| "Timed out connecting to translation server.".to_string())?
         .map_err(|e| format!("Could not connect to translation server: {e}"))?;
 
+        let _ = match ws_stream.get_mut() {
+            tokio_tungstenite::MaybeTlsStream::Plain(tcp) => tcp.set_nodelay(true),
+            tokio_tungstenite::MaybeTlsStream::Rustls(tls) => tls.get_ref().0.set_nodelay(true),
+            _ => Ok(()),
+        };
+
         let (mut sink, mut stream) = ws_stream.split();
         let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<Message>();
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
 
         {
             let mut g = self.inner.lock();
@@ -345,6 +354,9 @@ impl RemoteTranslationPipeline {
             g.server_has_glossary = ws_tx.send(Message::Text(start_payload.to_string().into())).is_ok()
                 && start_payload.get("translationTerms").is_some();
             g.ws_tx = Some(ws_tx.clone());
+            if let Some(prev_cancel) = g.cancel_tx.replace(cancel_tx) {
+                let _ = prev_cancel.send(true);
+            }
         }
 
         let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
@@ -366,7 +378,14 @@ impl RemoteTranslationPipeline {
             let mut close_code: Option<u16> = None;
             let mut close_reason = String::new();
 
-            while let Some(msg_res) = stream.next().await {
+            loop {
+                let msg_res = tokio::select! {
+                    _ = cancel_rx.changed() => break,
+                    next = stream.next() => match next {
+                        Some(m) => m,
+                        None => break,
+                    }
+                };
                 match msg_res {
                     Ok(Message::Text(txt)) => {
                         let Ok(val) = serde_json::from_str::<serde_json::Value>(txt.as_str()) else {
@@ -580,6 +599,9 @@ impl RemoteTranslationPipeline {
 
     pub fn stop(&self) {
         let mut g = self.inner.lock();
+        if let Some(cancel) = g.cancel_tx.take() {
+            let _ = cancel.send(true);
+        }
         g.ws_tx = None;
         g.server_has_glossary = false;
         g.ready = false;

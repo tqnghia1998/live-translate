@@ -269,4 +269,32 @@ describe('BgAudioProcessor (Vis-Synced AI BGM Playback)', () => {
     proc.process([], [[outL, outR]]);
     expect(rms(outL)).toBeGreaterThan(0.5);
   });
+
+  it('does not slam playbackStep to 0.978x when config.delayMs nudges slightly mid-hop', () => {
+    const proc = new BgAudioProcessor({ processorOptions: { sampleRate: SR } });
+    proc.port.onmessage?.({
+      data: { type: 'config', delayMs: 2500, gain: 1.0 },
+    });
+
+    const hopFrames = Math.round(SR * 1.48);
+    const chunk = new Float32Array(hopFrames).fill(0.4);
+    const outL = new Float32Array(128);
+    const outR = new Float32Array(128);
+
+    // Push Hop #1 + align + Hop #2 so steady-state lag locks cleanly to Vis=2500ms (tailAge=550ms -> 1950ms)
+    proc.pushStereo(chunk, chunk, 550);
+    const alignBlocks = Math.ceil((SR * 0.6) / 128);
+    for (let b = 0; b < alignBlocks; b++) proc.process([], [[outL, outR]]);
+    proc.pushStereo(chunk, chunk, 550);
+
+    // Advance 1.0s into the 1.48s hop so lag naturally drains by 48,000 samples
+    const midHopBlocks = Math.floor(SR / 128);
+    for (let b = 0; b < midHopBlocks; b++) proc.process([], [[outL, outR]]);
+
+    // Small +20ms Vis slew mid-hop must stay at 1.000x (zero sawtooth -38c pitch drop!)
+    proc.port.onmessage?.({
+      data: { type: 'config', delayMs: 2520 },
+    });
+    expect(proc.playbackStep).toBe(1.0);
+  });
 });
