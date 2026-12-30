@@ -579,7 +579,7 @@ export const StickyOverlayWindow: React.FC = () => {
         fedFramesSinceReset > 0 &&
         decodedFramesSinceReset === 0 &&
         !flushingForFirstFrame &&
-        ((queue.length === 0 && stallElapsedMs >= 60) || stallElapsedMs >= 250)
+        ((queue.length === 0 && stallElapsedMs >= 120) || stallElapsedMs >= 650)
       ) {
         const activeDec = decoder;
         flushingForFirstFrame = true;

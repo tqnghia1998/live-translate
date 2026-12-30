@@ -382,6 +382,9 @@ function createHarness(options: {
       nowMs += ms;
     },
     startSession,
+    sendPortMessage(msg: unknown) {
+      portOnMessage?.(msg);
+    },
     triggerDisconnect() {
       portOnDisconnect?.();
     },
@@ -418,7 +421,17 @@ describe('YouTube Player extension background-tab track capture', () => {
     expect(f2.closed).toBe(true);
     expect(harness.wrappedFrames.every((f) => f.closed)).toBe(true);
     expect(harness.encodedFrames[0].keyFrame).toBe(true);
+    expect(harness.encodedFrames[1].keyFrame).toBe(false);
     expect(harness.encodedFrames[1].timestamp).toBeGreaterThan(harness.encodedFrames[0].timestamp);
+
+    // Pause -> Resume sends request-keyframe without tearing down background captureStream
+    harness.sendPortMessage({ type: 'request-keyframe' });
+    harness.advance(16);
+    const f3 = createSourceFrame(1920, 1080);
+    videoTrack.pushFrame(f3);
+    await vi.waitFor(() => expect(harness.encodedFrames).toHaveLength(3));
+    expect(harness.encodedFrames[2].keyFrame).toBe(true);
+    expect(videoTrack.stopped).toBe(false);
 
     harness.triggerDisconnect();
     expect(harness.isDisconnected()).toBe(true);

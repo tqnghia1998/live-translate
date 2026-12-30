@@ -357,6 +357,7 @@ export class MediaController {
   private readonly preferredBrowserTabByBundle = new Map<SupportedBrowserBundleId, number>();
   private readonly rememberedTabUrlByBundle = new Map<SupportedBrowserBundleId, string>();
   private pendingBrowserTarget: { browser: SupportedBrowserBundleId; tabId: number } | null = null;
+  private lastAutoSelectTabAttempt: { browser: SupportedBrowserBundleId; tabId: number; atMs: number } | null = null;
 
   private startStopPending: 'starting' | 'stopping' | null = null;
   private pausePending: 'pausing' | 'resuming' | null = null;
@@ -2272,7 +2273,15 @@ export class MediaController {
       const bState = this.getBrowserTabState(activeBundle);
       if (bState.extensionConnected && bState.selectedTabId === null) {
         const autoTabId = this.resolveAutoBrowserTabId(activeBundle, next);
-        if (autoTabId !== null) {
+        const nowMs = Date.now();
+        const recentlyTriedSame =
+          autoTabId !== null &&
+          this.lastAutoSelectTabAttempt !== null &&
+          this.lastAutoSelectTabAttempt.browser === activeBundle &&
+          this.lastAutoSelectTabAttempt.tabId === autoTabId &&
+          nowMs - this.lastAutoSelectTabAttempt.atMs < 1500;
+        if (autoTabId !== null && !recentlyTriedSame) {
+          this.lastAutoSelectTabAttempt = { browser: activeBundle, tabId: autoTabId, atMs: nowMs };
           void this.selectBrowserTabAndStream(activeBundle, autoTabId);
         } else if (!wasConnected && bState.tabs.length > 0) {
           const shortName = browserShortName(activeBundle);
@@ -2490,6 +2499,7 @@ export class MediaController {
     this.youtubeStatusReceivedForRun = null;
     this.youtubeRetry = false;
     this.pendingBrowserTarget = null;
+    this.lastAutoSelectTabAttempt = null;
     this.nativeVideoActive = false;
     this.nativeContentRect = null;
     this.clearLastRenderedFrame();
@@ -2757,7 +2767,7 @@ export class MediaController {
             this.videoDecoder.state === 'configured' &&
             this.fedFramesSinceDecoderReset > 0 &&
             this.decodedFramesSinceDecoderReset === 0 &&
-            ((this.delayQueue.length === 0 && stallElapsedMs >= 60) || stallElapsedMs >= 250);
+            ((this.delayQueue.length === 0 && stallElapsedMs >= 120) || stallElapsedMs >= 650);
           if (shouldFlushFirstFrame) {
             this.flushDecoderForFirstFrame(runId);
           }
@@ -2994,14 +3004,19 @@ export class MediaController {
     const shortName = browserShortName(bundle);
     const stopped = this.stopVideoCapture();
     const runId = this.captureRunId;
+    const preState = this.getBrowserTabState(bundle);
     const preResolvedTabId = this.resolveAutoBrowserTabId(bundle, this.browserTabsState);
-    const preConnected = this.getBrowserTabState(bundle).extensionConnected;
+    const preConnected = preState.extensionConnected;
+    const preAlreadySelected =
+      preConnected && preResolvedTabId !== null && preState.selectedTabId === preResolvedTabId;
     this.showVideoStatus(
-      preResolvedTabId !== null && preConnected
-        ? `Connecting to selected ${shortName} tab…`
-        : preConnected
-          ? `Select a ${shortName} tab from the Source menu, or click Live Translator in ${shortName}.`
-          : `Click Live Translator in ${shortName}, or select a tab from the Source menu once connected.`
+      preAlreadySelected
+        ? `Waiting for video frames from ${shortName}…`
+        : preResolvedTabId !== null && preConnected
+          ? `Connecting to selected ${shortName} tab…`
+          : preConnected
+            ? `Select a ${shortName} tab from the Source menu, or click Live Translator in ${shortName}.`
+            : `Click Live Translator in ${shortName}, or select a tab from the Source menu once connected.`
     );
     await stopped;
     if (runId !== this.captureRunId || !this.cinemaOpen || !this.state?.running || this.state?.paused) return;
@@ -3009,15 +3024,23 @@ export class MediaController {
     this.youtubeGateAudio = gateAudio;
     this.youtubeStatusReceivedForRun = null;
     try {
+      const bState = this.getBrowserTabState(bundle);
       const initialTabId = this.resolveAutoBrowserTabId(bundle, this.browserTabsState);
+      const alreadySelected =
+        bState.extensionConnected && initialTabId !== null && bState.selectedTabId === initialTabId;
       if (initialTabId !== null) {
-        this.pendingBrowserTarget = { browser: bundle, tabId: initialTabId };
-        if (this.getBrowserTabState(bundle).extensionConnected) {
+        if (!alreadySelected) {
+          this.pendingBrowserTarget = { browser: bundle, tabId: initialTabId };
+        }
+        if (bState.extensionConnected) {
           if (this.youtubeGateAudio) {
             this.audioEngine.setVideoBufferingGate(true);
           }
-          if (this.stageMessage !== `Connecting to selected ${shortName} tab…`) {
-            this.showVideoStatus(`Connecting to selected ${shortName} tab…`);
+          const targetMsg = alreadySelected
+            ? `Waiting for video frames from ${shortName}…`
+            : `Connecting to selected ${shortName} tab…`;
+          if (this.stageMessage !== targetMsg) {
+            this.showVideoStatus(targetMsg);
           }
         }
       }
@@ -3028,18 +3051,26 @@ export class MediaController {
         tabId: initialTabId ?? undefined,
       });
       if (this.youtubeRun !== runId) return;
-      if (initialTabId !== null && tabState.browsers?.[bundle]?.extensionConnected) {
+      const nextBState = tabState.browsers?.[bundle];
+      if (initialTabId !== null && nextBState?.extensionConnected) {
         if (this.youtubeGateAudio && !this.hasRenderedFirstFrame) {
           this.audioEngine.setVideoBufferingGate(true);
         }
+        if (nextBState.selectedTabId === initialTabId) {
+          this.pendingBrowserTarget = null;
+        }
         // Do not overwrite `Waiting for video frames…` or active buffering/live state if
         // `handleYoutubeStatus` or `handleYoutubeFrame` already fired while `startYoutubeVideo` was in flight.
+        const fallbackMsg =
+          nextBState.selectedTabId === initialTabId
+            ? `Waiting for video frames from ${shortName}…`
+            : `Connecting to selected ${shortName} tab…`;
         if (
           !this.nativeVideoActive &&
           this.youtubeStatusReceivedForRun !== runId &&
-          this.stageMessage !== `Connecting to selected ${shortName} tab…`
+          this.stageMessage !== fallbackMsg
         ) {
-          this.showVideoStatus(`Connecting to selected ${shortName} tab…`);
+          this.showVideoStatus(fallbackMsg);
         }
       } else {
         this.pendingBrowserTarget = null;

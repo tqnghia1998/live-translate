@@ -336,6 +336,17 @@ async function ensureSocket(force = false) {
             } else if (phase === 'ready') {
               if (message?.type === 'select-tab' && Number.isInteger(message.tabId)) {
                 void captureTab(message.tabId);
+              } else if (message?.type === 'request-keyframe') {
+                if (activePort && (!Number.isInteger(message.tabId) || activeTabId === message.tabId)) {
+                  waitingForKey = true;
+                  try {
+                    activePort.postMessage({ type: 'request-keyframe' });
+                  } catch {
+                    if (Number.isInteger(message.tabId)) void captureTab(message.tabId);
+                  }
+                } else if (Number.isInteger(message.tabId)) {
+                  void captureTab(message.tabId);
+                }
               } else if (message?.type === 'stop-tab') {
                 disconnectActivePort();
                 void pushTabs();
@@ -407,8 +418,20 @@ async function captureTab(tabId) {
     return { ok: false, message: 'Start Live Translator with Browser Tab selected.' };
   }
 
-  if (activePort && activeTabId !== tabId) {
-    disconnectActivePort();
+  if (activePort && activeTabId === tabId) {
+    waitingForKey = true;
+    try {
+      activePort.postMessage({ type: 'request-keyframe' });
+      indicate(tabId, 'ON', 'Connected to Live Translator');
+      sendJson({ type: 'tab-selected', tabId });
+      void pushTabs();
+      if (lastRawGeometry) void pushGeometry(lastRawGeometry);
+      return { ok: true };
+    } catch {
+      disconnectActivePort(false);
+    }
+  } else if (activePort) {
+    disconnectActivePort(false);
   }
 
   try {

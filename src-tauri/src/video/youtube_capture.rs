@@ -489,6 +489,20 @@ impl YoutubeCapture {
         if let Some(client) = g.clients.get_mut(&target) {
             client.last_timestamp = -1;
             client.needs_keyframe = true;
+            if client.selected_tab_id == Some(tab_id) {
+                // Tab is already attached (e.g. Pause -> Resume with keepBrowserTab=true).
+                // Request a fresh keyframe without tearing down captureStream on a background tab
+                // or triggering a spurious `tab-ended` reconnect loop in the extension.
+                let payload =
+                    serde_json::json!({ "type": "request-keyframe", "tabId": tab_id }).to_string();
+                let sent = client.tx.send(payload).is_ok();
+                if sent && g.accept_frames {
+                    if let Some(ev) = &g.event_tx {
+                        let _ = ev.send(YoutubeBridgeEvent::Status("connected".to_string()));
+                    }
+                }
+                return sent;
+            }
             let payload = serde_json::json!({ "type": "select-tab", "tabId": tab_id }).to_string();
             return client.tx.send(payload).is_ok();
         }

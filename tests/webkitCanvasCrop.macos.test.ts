@@ -4,11 +4,8 @@ import { drawCroppedVideoFrame } from '../src/ui/videoCrop';
 
 const isMac = process.platform === 'darwin';
 
-describe.skipIf(!isMac)('WebKit (WKWebView) VideoFrame canvas cropping regression', () => {
-  it('crops a real H.264 VideoDecoder VideoFrame accurately in macOS WKWebView', () => {
-    const drawHelperSource = drawCroppedVideoFrame.toString();
-
-    const swiftProgram = `
+function runWkWebViewScript<T>(scriptBody: string, timeoutMs = 15000): T {
+  const swiftProgram = `
 import AppKit
 import WebKit
 
@@ -28,6 +25,42 @@ let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 420, height: 240), configura
 
 let html = #"""
 <!doctype html><script>
+${scriptBody}
+</script>
+"""#
+
+wv.loadHTMLString(html, baseURL: nil)
+DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
+    print("RESULT:{\\"error\\":\\"timeout\\"}")
+    exit(1)
+}
+app.run()
+`;
+
+  const stdout = execFileSync('swift', ['-'], {
+    input: swiftProgram,
+    encoding: 'utf8',
+    timeout: timeoutMs,
+  });
+  const line = stdout.split('\n').find((entry) => entry.startsWith('RESULT:'));
+  expect(line).toBeDefined();
+  return JSON.parse(line!.slice('RESULT:'.length)) as T;
+}
+
+describe.skipIf(!isMac)('WebKit (WKWebView) VideoDecoder & canvas regressions', () => {
+  it('crops a real H.264 VideoDecoder VideoFrame accurately in macOS WKWebView', () => {
+    const drawHelperSource = drawCroppedVideoFrame.toString();
+
+    const parsed = runWkWebViewScript<{
+      error?: string;
+      width: number;
+      height: number;
+      tl: number[];
+      tr: number[];
+      bl: number[];
+      br: number[];
+      mid: number[];
+    }>(`
 ${drawHelperSource}
 
 (async () => {
@@ -97,36 +130,8 @@ ${drawHelperSource}
     webkit.messageHandlers.out.postMessage(JSON.stringify({ error: String(e) }));
   }
 })();
-</script>
-"""#
+`);
 
-wv.loadHTMLString(html, baseURL: nil)
-DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
-    print("RESULT:{\\"error\\":\\"timeout\\"}")
-    exit(1)
-}
-app.run()
-`;
-
-    const stdout = execFileSync('swift', ['-'], {
-      input: swiftProgram,
-      encoding: 'utf8',
-      timeout: 15000,
-    });
-    const line = stdout
-      .split('\n')
-      .find((entry) => entry.startsWith('RESULT:'));
-    expect(line).toBeDefined();
-    const parsed = JSON.parse(line!.slice('RESULT:'.length)) as {
-      error?: string;
-      width: number;
-      height: number;
-      tl: number[];
-      tr: number[];
-      bl: number[];
-      br: number[];
-      mid: number[];
-    };
     expect(parsed.error).toBeUndefined();
     expect(parsed.width).toBe(320);
     expect(parsed.height).toBe(110);
@@ -137,5 +142,117 @@ app.run()
       expect(g).toBeGreaterThan(220);
       expect(b).toBeLessThan(25);
     }
+  }, 20000);
+
+  it('decodes single-frame flush and resumes multi-frame Annex-B GOP on next keyframe in macOS WKWebView', () => {
+    const parsed = runWkWebViewScript<{
+      error?: string;
+      decodedAfterFlush: number;
+      stateAfterFlush: string;
+      deltaPostFlushRejected: boolean;
+      decodedAfterLiveGop: number;
+      stateAfterLiveGop: string;
+      decoderErrors: string[];
+    }>(`
+(async () => {
+  try {
+    const src = document.createElement("canvas");
+    src.width = 320;
+    src.height = 180;
+    const sctx = src.getContext("2d");
+
+    // Encode 12 frames: keyframe #0, delta #1, then fresh keyframe #2 + 9 deltas (#3..#11)
+    const chunks = [];
+    const enc = new VideoEncoder({
+      output: (c) => {
+        const buf = new Uint8Array(c.byteLength);
+        c.copyTo(buf);
+        chunks.push({ type: c.type, ts: c.timestamp, data: buf });
+      },
+      error: (e) => webkit.messageHandlers.out.postMessage(JSON.stringify({ error: "enc:" + e.message }))
+    });
+    enc.configure({
+      codec: "avc1.42E01E",
+      width: 320,
+      height: 180,
+      bitrate: 1_500_000,
+      framerate: 30,
+      latencyMode: "realtime",
+      avc: { format: "annexb" }
+    });
+
+    for (let i = 0; i < 12; i++) {
+      sctx.fillStyle = "rgb(" + ((i * 20) % 255) + ",120," + (255 - ((i * 20) % 255)) + ")";
+      sctx.fillRect(0, 0, 320, 180);
+      const frame = new VideoFrame(src, { timestamp: i * 33_333 });
+      enc.encode(frame, { keyFrame: i === 0 || i === 2 });
+      frame.close();
+    }
+    await enc.flush();
+    enc.close();
+
+    const decoderErrors = [];
+    let decodedCount = 0;
+    const dec = new VideoDecoder({
+      output: (f) => {
+        decodedCount++;
+        f.close();
+      },
+      error: (e) => decoderErrors.push(String(e))
+    });
+    dec.configure({
+      codec: "avc1.42E01E",
+      optimizeForLatency: true,
+      hardwareAcceleration: "prefer-software",
+      avc: { format: "annexb" }
+    });
+
+    // 1) Static/low-frame startup: feed 1 keyframe + flush() must emit frame #1 cleanly
+    dec.decode(new EncodedVideoChunk({ type: chunks[0].type, timestamp: chunks[0].ts, data: chunks[0].data }));
+    await dec.flush();
+    const decodedAfterFlush = decodedCount;
+    const stateAfterFlush = dec.state;
+
+    // 2) Confirm WebCodecs rejects a delta right after flush() (proving decoderNeedsKeyFrame=true is required)
+    let deltaPostFlushRejected = false;
+    try {
+      dec.decode(new EncodedVideoChunk({ type: "delta", timestamp: chunks[1].ts, data: chunks[1].data }));
+    } catch {
+      deltaPostFlushRejected = true;
+    }
+
+    // 3) Live recovery after flush(): feed keyframe #2 + 9 deltas WITHOUT calling flush() again
+    decodedCount = 0;
+    for (let i = 2; i < chunks.length; i++) {
+      dec.decode(new EncodedVideoChunk({ type: chunks[i].type, timestamp: chunks[i].ts, data: chunks[i].data }));
+    }
+    // Wait briefly for asynchronous WebKit decode pipeline to emit continuous frames without flush()
+    await new Promise((r) => setTimeout(r, 150));
+    const decodedAfterLiveGop = decodedCount;
+    const stateAfterLiveGop = dec.state;
+    dec.close();
+
+    webkit.messageHandlers.out.postMessage(JSON.stringify({
+      decodedAfterFlush,
+      stateAfterFlush,
+      deltaPostFlushRejected,
+      decodedAfterLiveGop,
+      stateAfterLiveGop,
+      decoderErrors,
+    }));
+  } catch (e) {
+    webkit.messageHandlers.out.postMessage(JSON.stringify({ error: String(e) }));
+  }
+})();
+`);
+
+    expect(parsed.error).toBeUndefined();
+    expect(parsed.decoderErrors).toEqual([]);
+    expect(parsed.decodedAfterFlush).toBe(1);
+    expect(parsed.stateAfterFlush).toBe('configured');
+    expect(parsed.deltaPostFlushRejected).toBe(true);
+    // Feeding 10 continuous frames (1 keyframe + 9 deltas) after flush() must stream smoothly without needing another flush()
+    expect(parsed.decodedAfterLiveGop).toBeGreaterThanOrEqual(4);
+    expect(parsed.stateAfterLiveGop).toBe('configured');
   }, 20000);
 });

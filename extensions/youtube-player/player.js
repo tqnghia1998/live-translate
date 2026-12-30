@@ -605,6 +605,14 @@
         if (message.dropped) needsKey = true;
         return;
       }
+      if (message?.type === 'request-keyframe') {
+        needsKey = true;
+        pausedEncodedTime = null;
+        if (video?.paused && video.readyState >= 2) {
+          encodeElement(performance.now());
+        }
+        return;
+      }
       if (limits || message?.type !== 'limits') return;
       const config = message.limits;
       if (!config || typeof config !== 'object') {

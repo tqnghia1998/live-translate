@@ -485,21 +485,22 @@ it('flushes VideoDecoder when WKWebView holds <6 frames before frame #1 and neve
     expect(controller.delayQueue.length).toBe(0);
     expect(controller.bufferPct).toBeGreaterThanOrEqual(98);
 
-    // Next rAF 20ms later (before 60ms flush threshold): delayQueue is empty, bufferPct MUST NOT drop to 0%
+    // Next rAF 20ms later (before 120ms empty-queue flush threshold): delayQueue is empty, bufferPct MUST NOT drop to 0%
     fakeNow = 3680;
     rafQueue.shift()!();
     expect(controller.bufferPct).toBeGreaterThanOrEqual(98);
     expect(emittedBufferPcts.every((p) => p > 0)).toBe(true);
+    expect(flushMock).not.toHaveBeenCalled();
 
-    // 70ms after first decode with 0 decoded frames -> triggers flush()!
-    fakeNow = 3730;
+    // 130ms after first decode with empty delayQueue and 0 decoded frames -> triggers flush()!
+    fakeNow = 3790;
     rafQueue.shift()!();
     expect(flushMock).toHaveBeenCalledTimes(1);
     await Promise.resolve();
     await Promise.resolve();
 
     // Next rAF renders the flushed frame, switches to 'live', ungates audio, and marks decoderNeedsKeyFrame=true
-    fakeNow = 3750;
+    fakeNow = 3810;
     rafQueue.shift()!();
     expect(controller.hasRenderedFirstFrame).toBe(true);
     expect(controller.stageMode).toBe('live');
@@ -544,17 +545,17 @@ it('does not flash Connecting over Waiting or active video on Pause -> Resume in
     windowIds: [1],
     isProducingAudio: true,
   };
-  const tabState = {
+  const makeTabState = (selectedTabId: number | null) => ({
     activeBrowser: 'com.google.Chrome' as const,
     extensionConnected: true,
     tabs: [{ id: 99, title: 'YouTube', url: 'https://www.youtube.com/watch?v=abc', audible: true, active: true }],
-    selectedTabId: 99,
+    selectedTabId,
     browsers: {
       'com.google.Chrome': {
         browser: 'com.google.Chrome' as const,
         extensionConnected: true,
         tabs: [{ id: 99, title: 'YouTube', url: 'https://www.youtube.com/watch?v=abc', audible: true, active: true }],
-        selectedTabId: 99,
+        selectedTabId,
         rememberedTabId: 99,
       },
       'com.microsoft.edgemac': {
@@ -565,9 +566,12 @@ it('does not flash Connecting over Waiting or active video on Pause -> Resume in
         rememberedTabId: null,
       },
     },
-  };
+  });
 
-  let resolveStartYoutube!: (s: typeof tabState) => void;
+  // Case 1: Fresh start when tab 99 is preferred but not yet selected
+  const initialUnselected = makeTabState(null);
+  const selectedState = makeTabState(99);
+  let resolveStartYoutube!: (s: typeof selectedState) => void;
   const controller = Object.assign(Object.create(MediaController.prototype), {
     state: { platform: 'darwin', running: true, paused: false, playback: {} },
     selectedApp: chromeApp,
@@ -582,7 +586,8 @@ it('does not flash Connecting over Waiting or active video on Pause -> Resume in
     nativeVideoActive: false,
     hasRenderedFirstFrame: false,
     pendingBrowserTarget: null,
-    browserTabsState: tabState,
+    lastAutoSelectTabAttempt: null,
+    browserTabsState: initialUnselected,
     preferredBrowserTabByBundle: new Map([['com.google.Chrome', 99]]),
     rememberedTabUrlByBundle: new Map(),
     stageMode: 'status',
@@ -593,7 +598,7 @@ it('does not flash Connecting over Waiting or active video on Pause -> Resume in
     api: {
       startYoutubeVideo: vi.fn(
         () =>
-          new Promise<typeof tabState>((resolve) => {
+          new Promise<typeof selectedState>((resolve) => {
             resolveStartYoutube = resolve;
           })
       ),
@@ -612,9 +617,7 @@ it('does not flash Connecting over Waiting or active video on Pause -> Resume in
   };
 
   const startPromise = controller.startYoutubeCapture(chromeApp, true);
-  // Let stopVideoCapture microtask settle so startYoutubeVideo is in flight
-  await Promise.resolve();
-  await Promise.resolve();
+  await vi.waitFor(() => expect(controller.api.startYoutubeVideo).toHaveBeenCalledTimes(1));
 
   expect(statusHistory).toEqual(['Connecting to selected Chrome tab…']);
 
@@ -626,7 +629,7 @@ it('does not flash Connecting over Waiting or active video on Pause -> Resume in
   ]);
 
   // Now startYoutubeVideo resolves — must NOT overwrite back to "Connecting to selected Chrome tab…"
-  resolveStartYoutube(tabState);
+  resolveStartYoutube(selectedState);
   await startPromise;
   expect(statusHistory).toEqual([
     'Connecting to selected Chrome tab…',
@@ -639,10 +642,16 @@ it('does not flash Connecting over Waiting or active video on Pause -> Resume in
   controller.clearVideoFrames.mockClear();
   controller.handleYoutubeStatus({ runId: controller.captureRunId, status: 'connected' });
   expect(controller.clearVideoFrames).not.toHaveBeenCalled();
-  expect(statusHistory).toEqual([
-    'Connecting to selected Chrome tab…',
-    'Waiting for video frames from Chrome…',
-  ]);
+
+  // Case 2: Pause -> Resume while tab 99 is ALREADY selected (keepBrowserTab=true) goes straight to Waiting without flashing Connecting
+  statusHistory.length = 0;
+  controller.nativeVideoActive = false;
+  controller.browserTabsState = selectedState;
+  const resumePromise = controller.startYoutubeCapture(chromeApp, true);
+  await vi.waitFor(() => expect(controller.api.startYoutubeVideo).toHaveBeenCalledTimes(2));
+  resolveStartYoutube(selectedState);
+  await resumePromise;
+  expect(statusHistory).toEqual(['Waiting for video frames from Chrome…']);
   } finally {
     vi.unstubAllGlobals();
   }
