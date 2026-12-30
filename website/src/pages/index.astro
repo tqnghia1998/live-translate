@@ -3,6 +3,7 @@ import '@fontsource-variable/schibsted-grotesk';
 import '@fontsource-variable/jetbrains-mono';
 import '../styles/landing.css';
 import HeroMockup from '../components/HeroMockup.astro';
+import ZoomDemoVideo from '../components/ZoomDemoVideo.astro';
 import SyncExplainer from '../components/SyncExplainer.astro';
 import PillarVisuals from '../components/PillarVisuals.astro';
 
@@ -32,6 +33,7 @@ const releaseUrl = 'https://github.com/tqnghia1998/live-translate/releases/lates
           <span>Live Translator</span>
         </a>
         <nav class="nav-links" aria-label="Primary">
+          <a href="#zoom-demo">Zoom Demo</a>
           <a href="#how-sync-works">How It Works</a>
           <a href="#features">Features</a>
           <a class="nav-docs" href={url('/docs/')}>Docs</a>
@@ -86,6 +88,9 @@ const releaseUrl = 'https://github.com/tqnghia1998/live-translate/releases/lates
           <HeroMockup />
         </div>
       </section>
+
+      <!-- Zoom Meeting Lip-Sync Demo Video -->
+      <ZoomDemoVideo />
 
       <!-- Live Sync Explainer Animation -->
       <SyncExplainer />

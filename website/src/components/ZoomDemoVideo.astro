@@ -1,0 +1,176 @@
+---
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const url = (path: string) => `${base}${path}`;
+
+const chapters = [
+  { id: 'orig', time: 0, label: '0:00 · Original Zoom' },
+  { id: 'unsync', time: 11.8, label: '0:12 · Without Delay' },
+  { id: 'start', time: 30.5, label: '0:31 · One-Click Start' },
+  { id: 'synced', time: 38.8, label: '0:39 · Synced Slides' },
+  { id: 'sticky', time: 50.9, label: '0:51 · Stick to Video' },
+];
+---
+
+<section class="zoom-demo-section" id="zoom-demo">
+  <div class="wrap">
+    <div class="sync-header">
+      <div>
+        <h2 class="section-heading" style="margin-bottom:10px;">Watch it in a live Zoom meeting</h2>
+        <p class="sync-sub">
+          See the difference in a real 6-person Zoom slide presentation: first what happens without video delay (slides
+          and lips race ahead of the voice), then how Live Translator locks slides and lips together — and pins directly
+          over Zoom so Chat, Audio, and Reactions stay clickable.
+        </p>
+      </div>
+
+      <div class="zoom-demo-actions">
+        <button type="button" class="rx-btn rx-solid-teal zoom-sound-btn" id="zoom-demo-sound-btn" aria-pressed="false">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M11 5 6 9H2v6h4l5 4V5Z" />
+            <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+            <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+          </svg>
+          <span id="zoom-demo-sound-label">Play with sound</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="zoom-demo-card">
+      <div class="zoom-demo-frame">
+        <video
+          id="zoom-demo-video"
+          class="zoom-demo-video"
+          poster={url('/zoom-demo-poster.jpg')}
+          playsinline
+          muted
+          loop
+          controls
+          preload="metadata"
+        >
+          <source src={url('/zoom-demo.mp4')} type="video/mp4" />
+          <source src={url('/zoom-demo.webm')} type="video/webm" />
+        </video>
+
+        <button
+          type="button"
+          class="zoom-demo-unmute-pill"
+          id="zoom-demo-unmute-overlay"
+          aria-label="Unmute and restart Zoom meeting demo video"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M11 5 6 9H2v6h4l5 4V5Z" />
+            <line x1="22" x2="16" y1="9" y2="15" />
+            <line x1="16" x2="22" y1="9" y2="15" />
+          </svg>
+          <span>Muted preview — click to hear Mandarin, English &amp; lip-sync</span>
+        </button>
+      </div>
+
+      <div class="zoom-demo-chapters" role="tablist" aria-label="Jump to demo chapter">
+        {chapters.map((ch, idx) => (
+          <button
+            type="button"
+            class={`zoom-chapter-btn${idx === 0 ? ' is-active' : ''}`}
+            data-jump-sec={ch.time}
+            role="tab"
+            aria-selected={idx === 0 ? 'true' : 'false'}
+          >
+            {ch.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+  const video = document.getElementById('zoom-demo-video') as HTMLVideoElement | null;
+  const soundBtn = document.getElementById('zoom-demo-sound-btn');
+  const soundLabel = document.getElementById('zoom-demo-sound-label');
+  const unmuteOverlay = document.getElementById('zoom-demo-unmute-overlay');
+  const chapterBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-jump-sec]'));
+
+  function syncAudioUi() {
+    if (!video) return;
+    const isAudible = !video.muted && !video.paused;
+    if (soundLabel) {
+      soundLabel.textContent = isAudible ? 'Mute audio' : video.muted ? 'Play with sound' : 'Resume with sound';
+    }
+    soundBtn?.setAttribute('aria-pressed', String(isAudible));
+    if (unmuteOverlay) {
+      unmuteOverlay.style.display = video.muted ? 'inline-flex' : 'none';
+    }
+  }
+
+  function updateActiveChapter() {
+    if (!video) return;
+    const t = video.currentTime;
+    let activeIdx = 0;
+    for (let i = 0; i < chapterBtns.length; i++) {
+      const start = Number(chapterBtns[i].dataset.jumpSec || 0);
+      if (t + 0.15 >= start) activeIdx = i;
+    }
+    chapterBtns.forEach((btn, i) => {
+      const active = i === activeIdx;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', String(active));
+    });
+  }
+
+  function playWithSoundFrom(timeSec?: number) {
+    if (!video) return;
+    if (typeof timeSec === 'number') {
+      video.currentTime = timeSec;
+    }
+    video.muted = false;
+    video.volume = 1;
+    video.play().catch(() => {});
+    syncAudioUi();
+  }
+
+  soundBtn?.addEventListener('click', () => {
+    if (!video) return;
+    if (video.muted || video.paused) {
+      // Restart from 0 if muted and past intro so viewer hears Before -> After clearly
+      const restart = video.muted && video.currentTime > 3;
+      playWithSoundFrom(restart ? 0 : undefined);
+    } else {
+      video.muted = true;
+      syncAudioUi();
+    }
+  });
+
+  unmuteOverlay?.addEventListener('click', () => {
+    playWithSoundFrom(0);
+  });
+
+  chapterBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const sec = Number(btn.dataset.jumpSec || 0);
+      playWithSoundFrom(sec);
+      updateActiveChapter();
+    });
+  });
+
+  video?.addEventListener('timeupdate', updateActiveChapter);
+  video?.addEventListener('volumechange', syncAudioUi);
+  video?.addEventListener('play', syncAudioUi);
+  video?.addEventListener('pause', syncAudioUi);
+
+  // Auto-play muted when scrolled into viewport
+  if (video && 'IntersectionObserver' in window) {
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting && video.paused && video.muted) {
+            video.play().catch(() => {});
+          }
+        }
+      },
+      { threshold: 0.35 }
+    );
+    io.observe(video);
+  }
+
+  syncAudioUi();
+</script>

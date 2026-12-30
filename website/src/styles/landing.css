@@ -986,6 +986,116 @@ button {
   color: var(--text-faint);
 }
 
+/* ── Zoom Meeting Demo Video Section ────────────────────── */
+
+.zoom-demo-section {
+  padding: 84px 0;
+  border-top: 1px solid rgba(39, 43, 48, 0.7);
+  scroll-margin-top: 72px;
+}
+
+.zoom-demo-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.zoom-sound-btn {
+  height: 40px;
+  padding: 0 16px;
+  font-size: 0.9rem;
+  border-radius: 10px;
+  box-shadow: 0 8px 24px rgba(18, 165, 148, 0.22);
+}
+
+.zoom-demo-card {
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #14181c;
+  overflow: hidden;
+  box-shadow: 0 28px 72px rgba(0, 0, 0, 0.5);
+}
+
+.zoom-demo-frame {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  background: #0b0d10;
+  overflow: hidden;
+}
+
+.zoom-demo-video {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+  background: #0b0d10;
+}
+
+.zoom-demo-unmute-pill {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 12;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(45, 212, 191, 0.5);
+  background: rgba(11, 27, 27, 0.92);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: #99f6e4;
+  font-size: 0.8rem;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  transition: transform 0.15s ease, background 0.15s ease;
+}
+
+.zoom-demo-unmute-pill:hover {
+  background: rgba(18, 165, 148, 0.3);
+  transform: translateX(-50%) translateY(-1px);
+}
+
+.zoom-demo-chapters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 12px 14px;
+  background: #18191b;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.zoom-chapter-btn {
+  flex: 1 1 auto;
+  min-width: 148px;
+  height: 34px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-sub);
+  font-family: var(--mono);
+  font-size: 0.74rem;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.zoom-chapter-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+}
+
+.zoom-chapter-btn.is-active {
+  background: rgba(18, 165, 148, 0.18);
+  border-color: rgba(45, 212, 191, 0.36);
+  color: #5eead4;
+  font-weight: 600;
+}
+
 /* ── Sync Explainer Animation Section ───────────────────── */
 
 .sync-explainer {
