@@ -75,15 +75,20 @@ const tauriBuildCmd = isNativeArm64
   ? 'npx tauri build --bundles app'
   : 'npx tauri build --bundles app --target aarch64-apple-darwin';
 
+const tauriEnv = {
+  ...process.env,
+  NATIVE_ARCH: 'arm64',
+  MACOSX_DEPLOYMENT_TARGET: minMacOs,
+};
+if (!tauriEnv.APPLE_SIGNING_IDENTITY?.trim()) {
+  delete tauriEnv.APPLE_SIGNING_IDENTITY;
+}
+
 console.log(`[dist:mac] Building Tauri v2 Live Translator.app (arm64, macOS ${minMacOs}+)...`);
 execSync(tauriBuildCmd, {
   cwd: root,
   stdio: 'inherit',
-  env: {
-    ...process.env,
-    NATIVE_ARCH: 'arm64',
-    MACOSX_DEPLOYMENT_TARGET: minMacOs,
-  },
+  env: tauriEnv,
 });
 
 const appPath = isNativeArm64
