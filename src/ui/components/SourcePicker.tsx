@@ -173,10 +173,10 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({
   };
 
   const handleCopyExtensionsUrl = async (url: string) => {
-    try {
-      await navigator.clipboard.writeText(url);
+    const copied = await controller.copyText(url);
+    if (copied) {
       controller.showToast('info', `Copied ${url}`);
-    } catch {
+    } else {
       controller.showToast('warn', `Open ${url}`);
     }
   };

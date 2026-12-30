@@ -219,6 +219,7 @@ export interface TranslatorAPI {
     translationTerms?: TranslationTerm[];
   }): Promise<{ hasCredentials: boolean; providerLabel: string; warning?: string }>;
   togglePin(): Promise<{ pinned: boolean }>;
+  copyText?(text: string): Promise<void>;
   getUsageSnapshot(): Promise<UsageSnapshot | null>;
   resetUsage(): Promise<UsageSnapshot | null>;
   openBillingPage(): Promise<void>;

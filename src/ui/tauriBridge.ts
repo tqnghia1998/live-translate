@@ -316,6 +316,7 @@ export function createTauriTranslatorAPI(): TranslatorAPI {
     },
     setCredentials: (params) => invoke('set_credentials', { params }),
     togglePin: () => invoke('toggle_pin'),
+    copyText: (text) => invoke('copy_text', { text }),
     getUsageSnapshot: () => invoke<UsageSnapshot | null>('get_usage_snapshot'),
     resetUsage: () => invoke<UsageSnapshot | null>('reset_usage'),
     openBillingPage: () => invoke('open_billing_page'),

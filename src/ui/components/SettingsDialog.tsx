@@ -1209,7 +1209,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                                 Click Start in the top bar to share your selected app with listeners.
                               </Text>
                               {roomState.notice && (
-                                <Callout.Root size="1" color="amber" variant="soft" role="status">
+                                <Callout.Root size="1" color="amber" variant="soft" role="status" className="selectable-text">
                                   <Callout.Text>{roomState.notice}</Callout.Text>
                                 </Callout.Root>
                               )}
@@ -1264,7 +1264,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                 )}
 
                 {serverError && (
-                  <Callout.Root size="1" color="red" variant="soft">
+                  <Callout.Root size="1" color="red" variant="soft" className="selectable-text">
                     <Callout.Text>{serverError}</Callout.Text>
                   </Callout.Root>
                 )}
@@ -1456,7 +1456,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   )}
 
                   {glossaryError && (
-                    <Callout.Root size="1" color="red" variant="soft">
+                    <Callout.Root size="1" color="red" variant="soft" className="selectable-text">
                       <Callout.Text>{glossaryError}</Callout.Text>
                     </Callout.Root>
                   )}

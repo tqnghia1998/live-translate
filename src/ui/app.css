@@ -310,9 +310,39 @@ body.platform-win32 .app-topbar-right {
   position: absolute;
   bottom: 16px;
   right: 16px;
-  max-width: 360px;
+  max-width: min(440px, calc(100vw - 32px));
   z-index: 90;
   animation: toast-in 0.14s ease-out;
+}
+
+.toast-callout {
+  width: 100%;
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
+.toast-body {
+  width: 100%;
+  min-width: 0;
+}
+
+.toast-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-height: 160px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+}
+
+.selectable-text {
+  user-select: text;
+  -webkit-user-select: text;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  cursor: text;
 }
 
 @media (prefers-reduced-motion: reduce) {

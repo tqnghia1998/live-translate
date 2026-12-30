@@ -14,10 +14,59 @@ if (process.platform !== 'darwin') {
 }
 
 const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+const tauriConf = JSON.parse(
+  fs.readFileSync(path.join(root, 'src-tauri', 'tauri.conf.json'), 'utf8')
+);
+const minMacOs =
+  (typeof tauriConf?.bundle?.macOS?.minimumSystemVersion === 'string' &&
+    tauriConf.bundle.macOS.minimumSystemVersion.trim()) ||
+  '14.2';
 const version = pkg.version || '1.0.0';
 const releaseDir = path.join(root, 'release');
 const dmgName = `Live-Translator-${version}-mac-arm64.dmg`;
 const dmgPath = path.join(releaseDir, dmgName);
+
+function compareVersions(a, b) {
+  const pa = a.split('.').map((n) => Number.parseInt(n, 10) || 0);
+  const pb = b.split('.').map((n) => Number.parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] ?? 0;
+    const db = pb[i] ?? 0;
+    if (da !== db) return da - db;
+  }
+  return 0;
+}
+
+function verifyBundledMachOBinaries(bundlePath, maxMinOs) {
+  const binaries = [
+    path.join(bundlePath, 'Contents', 'MacOS', 'live-translator'),
+    path.join(bundlePath, 'Contents', 'Resources', 'native', 'bin', 'coreaudio_tap'),
+    path.join(bundlePath, 'Contents', 'Resources', 'native', 'bin', 'window_capture'),
+  ];
+  for (const binPath of binaries) {
+    if (!fs.existsSync(binPath)) {
+      throw new Error(`[dist:mac] Expected bundled binary not found: ${binPath}`);
+    }
+    const otoolOut = execFileSync('otool', ['-l', binPath], { encoding: 'utf8' });
+    const minosMatch = otoolOut.match(/cmd LC_BUILD_VERSION[\s\S]*?\bminos\s+([0-9.]+)/);
+    if (!minosMatch) {
+      throw new Error(`[dist:mac] Could not read LC_BUILD_VERSION minos for ${binPath}`);
+    }
+    const minos = minosMatch[1];
+    if (compareVersions(minos, maxMinOs) > 0) {
+      throw new Error(
+        `[dist:mac] Binary ${path.basename(binPath)} targets macOS ${minos}, which exceeds minimumSystemVersion ${maxMinOs}.`
+      );
+    }
+    if (otoolOut.includes('libswift_DarwinFoundation')) {
+      throw new Error(
+        `[dist:mac] Binary ${path.basename(binPath)} links against libswift_DarwinFoundation (breaks older macOS versions).`
+      );
+    }
+    console.log(`[dist:mac] Verified ${path.basename(binPath)} (minos ${minos} <= ${maxMinOs})`);
+  }
+}
 
 fs.mkdirSync(releaseDir, { recursive: true });
 
@@ -26,10 +75,15 @@ const tauriBuildCmd = isNativeArm64
   ? 'npx tauri build --bundles app'
   : 'npx tauri build --bundles app --target aarch64-apple-darwin';
 
-console.log('[dist:mac] Building Tauri v2 Live Translator.app (arm64)...');
+console.log(`[dist:mac] Building Tauri v2 Live Translator.app (arm64, macOS ${minMacOs}+)...`);
 execSync(tauriBuildCmd, {
   cwd: root,
   stdio: 'inherit',
+  env: {
+    ...process.env,
+    NATIVE_ARCH: 'arm64',
+    MACOSX_DEPLOYMENT_TARGET: minMacOs,
+  },
 });
 
 const appPath = isNativeArm64
@@ -62,6 +116,8 @@ const leakedKey = path.join(
 if (fs.existsSync(leakedKey)) {
   fs.rmSync(leakedKey, { force: true });
 }
+
+verifyBundledMachOBinaries(appPath, minMacOs);
 
 // Apple Silicon requires at least an ad-hoc signature when no Developer ID identity is provided.
 if (!process.env.APPLE_SIGNING_IDENTITY?.trim()) {

@@ -362,6 +362,15 @@ pub fn rooms_copy_link(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn copy_text(state: State<'_, AppState>, text: String) -> Result<(), String> {
+    state
+        .app
+        .clipboard()
+        .write_text(text)
+        .map_err(|e| format!("Failed to copy text: {e}"))
+}
+
+#[tauri::command]
 pub async fn rooms_end(state: State<'_, AppState>) -> Result<(), String> {
     let hosting_running = {
         let g = state.core.lock();

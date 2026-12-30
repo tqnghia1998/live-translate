@@ -77,4 +77,14 @@ describe('Live Translator Design System Contract', () => {
     expect(settingsSource).toContain('AlertDialog.Root');
     expect(settingsSource).toContain('confirmResetUsage');
   });
+
+  it('keeps toast error messages selectable, wrapped, and copyable', () => {
+    const appSource = fs.readFileSync(path.join(UI_DIR, 'App.tsx'), 'utf8');
+    const css = fs.readFileSync(path.join(UI_DIR, 'app.css'), 'utf8');
+    expect(appSource).toContain('className="toast-callout"');
+    expect(appSource).toContain('className="toast-text"');
+    expect(appSource).toContain('handleCopyToast');
+    expect(css).toMatch(/\.toast-text\s*\{[^}]*user-select:\s*text/);
+    expect(css).toMatch(/\.toast-text\s*\{[^}]*overflow-wrap:\s*anywhere/);
+  });
 });

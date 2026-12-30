@@ -126,6 +126,7 @@ pub fn run() {
             commands::rooms_get_state,
             commands::rooms_create,
             commands::rooms_copy_link,
+            commands::copy_text,
             commands::rooms_end,
             commands::resolve_window_for_app,
             commands::list_zoom_windows,
