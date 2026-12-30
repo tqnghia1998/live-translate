@@ -1,12 +1,20 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import type { TranslatorStateSnapshot } from '../src/preload';
+import type { RoomSnapshot } from '../src/share/desktopRooms';
 import { MediaController } from '../src/ui/mediaController';
+import { LiveLipSyncMath } from '../src/ui/lipSyncMath';
 
 afterEach(() => vi.unstubAllGlobals());
 
 function applySnapshot(
   snapshot: Partial<TranslatorStateSnapshot>,
-  { cinemaOpen = false, wasRunning = false, wasPaused = false } = {},
+  { cinemaOpen = false, wasRunning = false, wasPaused = false, lipSyncMath, roomState }: {
+    cinemaOpen?: boolean;
+    wasRunning?: boolean;
+    wasPaused?: boolean;
+    lipSyncMath?: LiveLipSyncMath;
+    roomState?: Pick<RoomSnapshot, 'hasOwnedRoom' | 'hosting'>;
+  } = {},
 ) {
   const calls: string[] = [];
   vi.stubGlobal('document', { body: { classList: { toggle: vi.fn() } } });
@@ -14,8 +22,9 @@ function applySnapshot(
     lastRunningState: wasRunning,
     lastPausedState: wasPaused,
     cinemaOpen,
+    roomState,
     selectedApp: cinemaOpen ? { pid: 1 } : null,
-    lipSyncMath: {
+    lipSyncMath: lipSyncMath ?? {
       resetForNewRun: () => calls.push('reset'),
     },
     audioEngine: {
@@ -40,6 +49,120 @@ it.each([
   ['live update', { wasRunning: true }, []],
 ] as const)('orders playback setup cleanly during %s', (_name, state, expected) => {
   expect(applySnapshot({}, state)).toEqual(expected);
+});
+
+it.each([
+  ['server', 'soniox', 'soniox:stt-v6+inworld-tts-2-flash', 2050],
+  ['server', 'inworld', 'soniox:stt-v6+tts-v2', 2450],
+  ['server', 'inworld', undefined, 2450],
+  ['room', 'inworld', 'soniox:stt-v6+inworld-tts-2-flash', 2450],
+  ['local', 'inworld', 'soniox:stt-v6+tts-v2', 2050],
+] as const)('uses the %s TTS prior with local preference %s and telemetry %s', (engineMode, ttsProvider, regionLabel, expected) => {
+  const math = new LiveLipSyncMath();
+  applySnapshot({
+    engineMode, ttsProvider,
+    telemetry: regionLabel ? {
+      provider: 'soniox', regionLabel, sttHandshakeMs: 0, ttsHandshakeMs: 0, handshakeMs: 0,
+      totalReadyMs: 0, tcpNoDelayApplied: true, perMessageDeflate: false,
+    } : null,
+  }, { lipSyncMath: math });
+  expect(math.getBreakdown().translationMs).toBe(expected);
+});
+
+const staleInworldServerState = {
+  engineMode: 'server',
+  telemetry: {
+    provider: 'soniox', regionLabel: 'soniox:stt-v6+inworld-tts-2-flash',
+    sttHandshakeMs: 0, ttsHandshakeMs: 0, handshakeMs: 0,
+    totalReadyMs: 0, tcpNoDelayApplied: true, perMessageDeflate: false,
+  },
+} satisfies Partial<TranslatorStateSnapshot>;
+
+it.each([
+  { hasOwnedRoom: true, hosting: false },
+  { hasOwnedRoom: false, hosting: true },
+])('uses the neutral room TTS prior despite stale Inworld telemetry (%o)', (roomState) => {
+  const lipSyncMath = new LiveLipSyncMath();
+  applySnapshot(staleInworldServerState, { cinemaOpen: true, lipSyncMath, roomState });
+  expect(lipSyncMath.getBreakdown().translationMs).toBe(2450);
+});
+
+it('updates the Cinema TTS prior and warns when room creation omits the glossary', async () => {
+  const notice = 'This server does not support translation glossaries.';
+  const lipSyncMath = new LiveLipSyncMath();
+  lipSyncMath.setExpectedTtsProvider('inworld');
+  const showToast = vi.fn();
+  const controller = Object.assign(Object.create(MediaController.prototype), {
+    state: staleInworldServerState,
+    lipSyncMath,
+    api: { rooms: { create: vi.fn().mockResolvedValue({ hasOwnedRoom: true, notice }) } },
+    showToast,
+    emitChange: vi.fn(),
+  });
+
+  await controller.createRoom('en');
+
+  expect(showToast).toHaveBeenCalledExactlyOnceWith('warn', notice);
+  expect(lipSyncMath.getBreakdown().translationMs).toBe(2450);
+});
+
+it('pads a 500ms Cinema phrase and its spoken subtitle to match video', () => {
+  const controller = Object.assign(Object.create(MediaController.prototype), {
+    state: { running: true },
+    cinemaOpen: true,
+    delayQueue: { getDelayMs: () => 800 },
+    lipSyncMath: new LiveLipSyncMath(),
+    scheduleSpokenSubtitleForAudio: vi.fn(),
+    updateSyncStatusTooltip: vi.fn(),
+    audioEngine: { playTranslatedPcm24k: vi.fn() },
+  });
+  const payload = { pcm24k: new Uint8Array(4), latencyMs: 500 };
+  controller.handleTranslatedAudio(payload);
+  expect(controller.audioEngine.playTranslatedPcm24k).toHaveBeenCalledWith(payload.pcm24k, 500, 205);
+  expect(controller.scheduleSpokenSubtitleForAudio).toHaveBeenCalledWith(payload, 205);
+});
+
+it('saves glossary terms without clearing the active backlog boost', async () => {
+  const setCredentials = vi.fn().mockResolvedValue({ providerLabel: 'Server' });
+  const controller = Object.assign(Object.create(MediaController.prototype), {
+    backlogBoostActive: true,
+    backlogHighSincePerf: 123,
+    api: { setCredentials },
+    showToast: vi.fn(),
+  });
+  const translationTerms = [{ source: 'term', target: 'translation' }];
+  expect(await controller.saveCredentials({ translationTerms, forServer: true })).toBe(true);
+  expect(setCredentials.mock.calls[0][0]).toMatchObject({ translationTerms });
+  expect(setCredentials.mock.calls[0][0]).not.toHaveProperty('ttsSpeed');
+  expect(controller.backlogBoostActive).toBe(true);
+  expect(controller.backlogHighSincePerf).toBe(123);
+
+  expect(await controller.saveCredentials({ ttsSpeed: NaN, forServer: true })).toBe(true);
+  expect(setCredentials.mock.calls[1][0]).not.toHaveProperty('ttsSpeed');
+  expect(controller.backlogBoostActive).toBe(true);
+
+  expect(await controller.saveCredentials({ ttsSpeed: 1.1, forServer: true })).toBe(true);
+  expect(setCredentials.mock.calls[2][0]).toHaveProperty('ttsSpeed', 1.1);
+  expect(controller.backlogBoostActive).toBe(false);
+  expect(controller.backlogHighSincePerf).toBe(0);
+});
+
+it.each([
+  ['This server does not support translation glossaries.', 'warn', 'This server does not support translation glossaries.'],
+  [undefined, 'info', 'Saved (Server)'],
+  ['', 'info', 'Saved (Server)'],
+])('shows the appropriate glossary save toast for warning %j', async (warning, level, text) => {
+  const showToast = vi.fn();
+  const controller = Object.assign(Object.create(MediaController.prototype), {
+    state: { running: true, useServer: true },
+    api: { setCredentials: vi.fn().mockResolvedValue({ hasCredentials: true, providerLabel: 'Server', warning }) },
+    showToast,
+  });
+
+  expect(await controller.saveCredentials({
+    translationTerms: [{ source: 'term', target: 'translation' }],
+  })).toBe(true);
+  expect(showToast).toHaveBeenCalledExactlyOnceWith(level, text);
 });
 
 it('enables Stick to Video on macOS for Chrome, Edge, and Zoom, and rejects other apps', async () => {

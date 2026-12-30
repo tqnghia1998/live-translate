@@ -2,6 +2,13 @@ export const AUDIO_SYNC_OFFSET_MIN_MS = -2000;
 export const AUDIO_SYNC_OFFSET_MAX_MS = 2000;
 export const AUDIO_SYNC_OFFSET_STEP_MS = 500;
 export const MAX_VIDEO_QUEUE_DELAY_MS = 6500;
+export const MIN_VALID_LATENCY_MS = 400;
+export const MAX_VALID_LATENCY_MS = 4500;
+
+export function isValidTranslationLatencyMs(value: number | undefined): value is number {
+  return typeof value === 'number' &&
+    value >= MIN_VALID_LATENCY_MS && value <= MAX_VALID_LATENCY_MS;
+}
 
 export type SyncPillSeverity = 'synced' | 'lag';
 
@@ -127,21 +134,26 @@ export class LiveLipSyncMath {
     this.expectedTtsProvider = provider;
     // Reset default startup prior when switching TTS engine (Inworld TTS-2 Flash is ~350-400ms faster than Soniox TTS)
     this.priorTranslationLatencyMs = provider === 'inworld' ? 2050 : 2450;
+    this.clearLatencySamples();
+  }
+
+  private clearLatencySamples(): void {
+    this.combinedAudioWindow = [];
+    this.latencyWindow = [];
+    this.smoothedAudioMsEma = null;
   }
 
   resetForNewRun(preserveLearnedPrior = true): void {
     // Carry over learned steady-state translation latency across runs
     if (preserveLearnedPrior && this.latencyWindow.length >= 4) {
       const learned = Math.round(this.medianOf(this.latencyWindow, this.priorTranslationLatencyMs));
-      if (learned >= 600 && learned <= 3600) {
+      if (isValidTranslationLatencyMs(learned)) {
         this.priorTranslationLatencyMs = learned;
       }
     }
     this.hasInitialLock = false;
     this.runStartedAtPerf = performance.now();
-    this.combinedAudioWindow = [];
-    this.latencyWindow = [];
-    this.smoothedAudioMsEma = null;
+    this.clearLatencySamples();
     this.liveQueueMs = 0;
     this.lastPlayoutWaitMs = 80;
     this.visualBiasMsEma = 0;
@@ -183,7 +195,7 @@ export class LiveLipSyncMath {
   }
 
   recordTranslationLatency(latencyMs: number): void {
-    if (!Number.isFinite(latencyMs) || latencyMs < 400 || latencyMs > 4500) return;
+    if (!isValidTranslationLatencyMs(latencyMs)) return;
     this.latencyWindow.push(latencyMs);
     if (this.latencyWindow.length > 11) this.latencyWindow.shift();
 
@@ -226,12 +238,7 @@ export class LiveLipSyncMath {
       // Bound wait contribution to <= 550ms so temporary monologue bursts never whipsaw video delay
       const clampedWait = Math.max(80, Math.min(550, Math.round(prePushWaitMs)));
       this.lastPlayoutWaitMs = clampedWait;
-      if (
-        typeof synthLatencyMs === 'number' &&
-        Number.isFinite(synthLatencyMs) &&
-        synthLatencyMs >= 400 &&
-        synthLatencyMs <= 4500
-      ) {
+      if (isValidTranslationLatencyMs(synthLatencyMs)) {
         const pairedTotal =
           this.audioTapOverheadMs + synthLatencyMs + clampedWait + Math.round(this.audioOutputHwMs);
         if (pairedTotal >= 500 && pairedTotal <= 5000) {

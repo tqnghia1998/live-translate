@@ -25,6 +25,7 @@ describe('RemoteTranslationPipeline watchdogs', () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
+    vi.mocked(sendStream).mockReset().mockReturnValue(true);
     socket = new FakeSocket();
     vi.mocked(openStream).mockReturnValue(socket as unknown as ReturnType<typeof openStream>);
     pipeline = new RemoteTranslationPipeline({ origin: 'http://localhost', token: 'test' }, 'en', {});
@@ -98,6 +99,40 @@ describe('RemoteTranslationPipeline watchdogs', () => {
     expect(failures).toHaveBeenCalledTimes(1);
   });
 
+  it('splits a 2048-byte glossary from a speed change and clears it at 2049 bytes', async () => {
+    const started = pipeline.start();
+    socket.emit('upgrade', { headers: {} });
+    socket.provider('ready');
+    await started;
+
+    const frame = {
+      type: 'configure',
+      translationTerms: [{ source: '熔断'.repeat(300), target: '' }],
+    };
+    frame.translationTerms[0].target = 'x'.repeat(2048 - Buffer.byteLength(JSON.stringify(frame)));
+    expect(Buffer.byteLength(JSON.stringify(frame))).toBe(2048);
+    const status = vi.fn();
+    pipeline.on('status', status);
+    await pipeline.updateConfig({ ttsSpeed: 1.2, translationTerms: frame.translationTerms });
+    expect(sendStream).toHaveBeenNthCalledWith(1, socket, { type: 'configure', ttsSpeed: 1.2 });
+    expect(sendStream).toHaveBeenNthCalledWith(2, socket, frame);
+    expect(status).toHaveBeenLastCalledWith(expect.objectContaining({
+      state: 'connected',
+      message: expect.stringContaining('did not confirm glossary support'),
+    }));
+
+    const translationTerms = [{ ...frame.translationTerms[0], target: `${frame.translationTerms[0].target}x` }];
+    const oversized = { ...frame, translationTerms };
+    expect(Buffer.byteLength(JSON.stringify(oversized))).toBe(2049);
+    expect(JSON.stringify(oversized).length).toBeLessThan(2048);
+    await pipeline.updateConfig({ ttsSpeed: 1.1, translationTerms });
+    expect(sendStream).toHaveBeenLastCalledWith(socket, { type: 'configure', ttsSpeed: 1.1, translationTerms: [] });
+    expect(status).toHaveBeenLastCalledWith(expect.objectContaining({
+      state: 'connected',
+      message: expect.stringContaining('did not advertise extended glossary support'),
+    }));
+  });
+
   it('forwards per-user glossary translationTerms on start and live configure, and validates them on server parse', async () => {
     vi.mocked(sendStream).mockClear();
     const terms = [{ source: '熔断', target: 'circuit breaking' }];
@@ -107,6 +142,7 @@ describe('RemoteTranslationPipeline watchdogs', () => {
       { translationTerms: terms },
     );
     const started = withGlossary.start();
+    socket.emit('upgrade', { headers: { 'x-translation-glossary': '1' } });
     const startFactory = vi.mocked(openStream).mock.calls.at(-1)?.[2] as () => Record<string, unknown>;
     expect(startFactory().translationTerms).toEqual(terms);
 

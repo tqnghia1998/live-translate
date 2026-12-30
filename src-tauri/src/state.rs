@@ -10,7 +10,8 @@ use crate::config::{
     canonical_tab_key, clamp_tts_speed, clean_tab_url, detect_hardware_tier,
     is_supported_browser_bundle_id, is_valid_inworld_api_key, is_valid_soniox_api_key,
     load_persisted_settings, normalize_inworld_model, normalize_translation_terms,
-    save_persisted_settings, usage_stats_path, CapturePreferences, PersistedSettings,
+    sanitize_persisted_translation_terms, save_persisted_settings, usage_stats_path,
+    CapturePreferences, PersistedSettings,
     RememberedApp, SupportedLanguage, TranslationTerm, TtsProvider, BROWSER_CHROME_BUNDLE_ID,
     BROWSER_EDGE_BUNDLE_ID, DEFAULT_TTS_SPEED, INWORLD_TTS_WS_URL, MAX_TRANSLATION_TERMS,
     STT_MODEL, STT_WS_URL, TTS_MODEL, TTS_WS_URL,
@@ -253,6 +254,7 @@ pub struct CoreState {
     pub last_video_visible_at_ms: i64,
     pub last_auto_follow_tab_at_ms: i64,
     pub pipeline: Option<ActivePipeline>,
+    pipeline_generation: u64,
     pub raw_pass_batch: RawPassBatch,
 }
 
@@ -370,10 +372,7 @@ impl CoreState {
             provider_label: self.provider_label(),
             tts_speed: clamp_tts_speed(self.settings.tts_speed),
             multi_speaker_voices: self.settings.multi_speaker_voices,
-            translation_terms: normalize_translation_terms(
-                &self.settings.translation_terms,
-                MAX_TRANSLATION_TERMS,
-            ),
+            translation_terms: sanitize_persisted_translation_terms(&self.settings.translation_terms),
             has_api_key: self.has_valid_soniox_key(),
             tts_provider: self.settings.tts_provider,
             has_inworld_api_key: self.has_valid_inworld_key(),
@@ -508,6 +507,7 @@ impl AppState {
             last_video_visible_at_ms: 0,
             last_auto_follow_tab_at_ms: 0,
             pipeline: None,
+            pipeline_generation: 0,
             raw_pass_batch: RawPassBatch {
                 chunks: Vec::new(),
                 last_flush_ms: 0,
@@ -896,7 +896,7 @@ impl AppState {
         }
 
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<PipelineEvent>();
-        let (next, is_remote) = {
+        let (next, is_remote, generation) = {
             let mut g = self.core.lock();
             g.cinema_original_voice = g.playback.should_play_cinema_original_voice(g.sync_mode_enabled);
             let is_remote = g.use_server && g.server_credentials.is_some();
@@ -929,19 +929,47 @@ impl AppState {
                 ActivePipeline::Local(lp)
             };
             g.pipeline = Some(p.clone());
-            (p, is_remote)
+            g.pipeline_generation += 1;
+            (p, is_remote, g.pipeline_generation)
         };
 
         let st = self.clone();
         tauri::async_runtime::spawn(async move {
+            let mut last_status_notice = None;
             while let Some(ev) = event_rx.recv().await {
                 match ev {
                     PipelineEvent::Status(status) => {
-                        st.core.lock().connection_state = status.state;
+                        let notice = if is_remote && status.state != "disconnected" {
+                            status.message.filter(|msg| !msg.trim().is_empty())
+                        } else {
+                            None
+                        };
+                        {
+                            let mut g = st.core.lock();
+                            if g.pipeline_generation != generation {
+                                continue;
+                            }
+                            g.connection_state = status.state;
+                        }
+                        if notice != last_status_notice {
+                            if let Some(msg) = &notice {
+                                st.emit_toast("warn", msg);
+                            }
+                            last_status_notice = notice;
+                        }
                         st.broadcast_state();
                     }
                     PipelineEvent::Telemetry(telem) => {
-                        st.core.lock().latest_telemetry = Some(telem.clone());
+                        {
+                            let mut g = st.core.lock();
+                            if g.pipeline_generation != generation
+                                || g.is_room_run()
+                                || g.use_server != is_remote
+                            {
+                                continue;
+                            }
+                            g.latest_telemetry = Some(telem.clone());
+                        }
                         let _ = st.app.emit("translator:telemetry", &telem);
                         st.broadcast_state();
                     }
@@ -1534,6 +1562,8 @@ impl AppState {
             g.raw_pass_batch.last_flush_ms = 0;
             if close_sockets {
                 g.connection_state = "disconnected".to_string();
+                g.latest_telemetry = None;
+                g.pipeline_generation += 1;
                 g.pipeline.take()
             } else {
                 None

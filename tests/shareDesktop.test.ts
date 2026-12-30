@@ -1,6 +1,7 @@
 import { EventEmitter, once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { expect, it, vi } from 'vitest';
+import { WebSocketServer } from 'ws';
 import type { AppInfo } from '../src/audio/appDiscovery';
 import type { ProcessAudioTap } from '../src/audio/processTap';
 import { resolveSonioxEndpointEnv } from '../src/config/constants';
@@ -22,6 +23,86 @@ async function host(translation: StartTranslation) {
   await once(server.server, 'listening');
   return { origin: `http://127.0.0.1:${(server.server.address() as AddressInfo).port}`, close: server.close };
 }
+
+const largeGlossary = Array.from({ length: 60 }, (_, i) => ({
+  source: `glossary source term ${i}`,
+  target: `glossary translated term ${i}`,
+}));
+
+it.each([false, true])('starts and configures a legacy 2048-byte server (oversized start: %s)', async (large) => {
+  const server = new WebSocketServer({ port: 0, host: '127.0.0.1', maxPayload: 2048 });
+  await once(server, 'listening');
+  const received = vi.fn();
+  let serverTerms: ReturnType<typeof parseTranslationControls>['translationTerms'];
+  server.on('connection', (ws) => {
+    ws.on('error', () => {}); // The old oversize request would close with 1009.
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString());
+      received(msg);
+      serverTerms = parseTranslationControls(msg).translationTerms ?? serverTerms;
+      if (msg.type === 'start') ws.send(JSON.stringify({ type: 'provider', status: 'ready' }));
+    });
+  });
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const small = [{ source: '熔断', target: 'circuit breaking' }];
+  const client = new RemoteTranslationPipeline({ origin, token }, 'vi', {
+    translationTerms: large ? largeGlossary : small,
+  });
+  const status = vi.fn();
+  const failure = vi.fn();
+  client.on('status', status);
+  client.on('error', failure);
+  try {
+    expect(Buffer.byteLength(JSON.stringify({ translationTerms: largeGlossary }))).toBeGreaterThan(2048);
+    await client.start();
+    const warning = expect.stringContaining('did not advertise extended glossary support');
+    const unverified = expect.stringContaining('did not confirm glossary support');
+    expect(status.mock.lastCall?.[0]).toMatchObject({ state: 'connected' });
+    expect(status.mock.lastCall?.[0].message).toEqual(large ? warning : unverified);
+    expect(serverTerms).toEqual(large ? undefined : small);
+    const updated = largeGlossary.map((term) => ({ ...term, target: `${term.target} updated` }));
+    await client.updateConfig({ translationTerms: updated });
+    expect(status.mock.lastCall?.[0].message).toEqual(warning);
+    await client.updateConfig({ translationTerms: largeGlossary, ttsSpeed: 1.2 });
+    await vi.waitFor(() => expect(received).toHaveBeenLastCalledWith({ type: 'configure', ttsSpeed: 1.2 }));
+    expect(serverTerms).toEqual(large ? undefined : []);
+    const corrected = [{ source: '限流', target: 'rate limiting' }];
+    await client.updateConfig({ translationTerms: corrected });
+    expect(status.mock.lastCall?.[0].message).toEqual(unverified);
+    await vi.waitFor(() => expect(received.mock.calls).toEqual([
+      [{ type: 'start', token, language: 'vi', epoch: 0, ...(large ? {} : { translationTerms: small }) }],
+      ...(large ? [] : [[{ type: 'configure', translationTerms: [] }]]),
+      [{ type: 'configure', ttsSpeed: 1.2 }],
+      [{ type: 'configure', translationTerms: corrected }],
+    ]));
+    expect(client.isWarmed()).toBe(true);
+    expect(failure).not.toHaveBeenCalled();
+  } finally {
+    client.stop();
+    for (const ws of server.clients) ws.terminate();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+it('applies a glossary larger than 2048 bytes on an updated server', async () => {
+  const configure = vi.fn();
+  const start = vi.fn<StartTranslation>((_language, _audio, status) => {
+    status('ready');
+    return { send: vi.fn(), stop: vi.fn(), configure };
+  });
+  const server = await host(start);
+  const client = new RemoteTranslationPipeline({ origin: server.origin, token }, 'vi', { translationTerms: largeGlossary });
+  try {
+    await client.start();
+    expect(start.mock.calls[0][3]?.translationTerms).toEqual(largeGlossary);
+    const updated = largeGlossary.slice(1);
+    await client.updateConfig({ translationTerms: updated });
+    await vi.waitFor(() => expect(configure).toHaveBeenCalledExactlyOnceWith({ translationTerms: updated }));
+  } finally {
+    client.stop();
+    await server.close();
+  }
+});
 
 class TestTap extends EventEmitter implements ProcessAudioTap {
   running = false;

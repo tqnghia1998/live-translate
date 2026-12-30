@@ -152,6 +152,30 @@ describe('LiveLipSyncMath (Shared Production & E2E Lip-Sync Controller)', () => 
     expect(math.getAudioSyncOffsetMs()).toBe(-800);
   });
 
+  it('carries 500ms samples into the next run', () => {
+    const math = new LiveLipSyncMath();
+    for (let i = 0; i < 4; i++) math.recordTranslationLatency(500);
+    math.resetForNewRun();
+    expect(math.getBreakdown()).toMatchObject({ translationMs: 500, samples: 0 });
+  });
+
+  it('discards old TTS samples only when the provider changes', () => {
+    const math = new LiveLipSyncMath();
+    for (let i = 0; i < 4; i++) {
+      math.recordTranslationLatency(3100);
+      math.recordAudioPlayoutQueue(90, 20, 80, 3100);
+    }
+    math.setExpectedTtsProvider('soniox');
+    expect(math.getBreakdown()).toMatchObject({ translationMs: 3100, samples: 4 });
+
+    math.setExpectedTtsProvider('inworld');
+    expect(math.getBreakdown()).toMatchObject({
+      translationMs: 2050, totalAudioMs: 2175, liveQueueMs: 90, samples: 0,
+    });
+    math.resetForNewRun();
+    expect(math.getBreakdown().translationMs).toBe(2050);
+  });
+
   it('accepts fast Inworld TTS latency samples (>=400ms) and adapts startup prior when provider changes', () => {
     const math = new LiveLipSyncMath();
     expect(math.getBreakdown().translationMs).toBe(2450);

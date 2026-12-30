@@ -1,4 +1,5 @@
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
+import { createServer } from 'node:http';
 import { describe, expect, it } from 'vitest';
 import type { ClientOptions } from 'ws';
 import { SonioxTranslationPipeline } from '../src/soniox/pipeline';
@@ -85,6 +86,25 @@ function wrapInWavHeader(pcm: Buffer): Buffer {
 }
 
 describe('Pluggable TTS + Inworld Realtime TTS-2', () => {
+  it('rejects a stalled WebSocket handshake without an uncaught socket error', async () => {
+    const server = createServer();
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected a TCP address');
+    const client = new InworldTtsClient({
+      apiKey: 'test-key',
+      initialLanguage: 'en',
+      wsUrl: `ws://127.0.0.1:${address.port}`,
+    });
+    try {
+      await expect(client.connect(100)).rejects.toThrow('Timed out connecting to Inworld TTS');
+    } finally {
+      client.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it('connects with Basic auth + TCP_NODELAY, pipelines create/send_text/close_context, and maps BCP-47 languages & speed bounds', async () => {
     let ws!: FakeWebSocket;
     const client = new InworldTtsClient({

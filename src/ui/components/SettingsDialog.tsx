@@ -30,9 +30,10 @@ import {
   INWORLD_CONFIG,
   isSupportedLanguage,
   MAX_TRANSLATION_TERMS,
-  normalizeTranslationTerms,
   parseTranslationTermsText,
   SUPPORTED_LANGUAGES,
+  validateGlossaryTerms,
+  validateTranslationTermsText,
   type InworldTtsModel,
   type SupportedLanguage,
   type TranslationTerm,
@@ -111,6 +112,24 @@ function formatDurationShort(sec: number): string {
   return `${h}h ${m % 60}m`;
 }
 
+export function engineGlossarySaveFields(
+  savedTerms: readonly TranslationTerm[],
+  listTerms: readonly TranslationTerm[],
+  bulkText?: string,
+): { translationTerms?: TranslationTerm[] } {
+  if (bulkText !== undefined) {
+    if (bulkText === formatTranslationTermsText(savedTerms)) return {};
+    validateTranslationTermsText(bulkText);
+    return { translationTerms: parseTranslationTermsText(bulkText) };
+  }
+
+  const glossaryChanged = listTerms.length !== savedTerms.length ||
+    listTerms.some(({ source, target }, index) =>
+      source !== savedTerms[index].source || target !== savedTerms[index].target
+    );
+  return glossaryChanged ? { translationTerms: validateGlossaryTerms(listTerms) } : {};
+}
+
 export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   controller,
   snapshot,
@@ -136,6 +155,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [inworldApiKey, setInworldApiKey] = useState('');
   const [inworldModel, setInworldModel] = useState<InworldTtsModel>(INWORLD_CONFIG.DEFAULT_TTS_MODEL);
   const [ttsSpeed, setTtsSpeed] = useState('1.15');
+  const [listTerms, setListTerms] = useState<TranslationTerm[]>([]);
   const [translationTermsText, setTranslationTermsText] = useState('');
   const [glossaryMode, setGlossaryMode] = useState<'list' | 'bulk'>('list');
   const [newTermSource, setNewTermSource] = useState('');
@@ -186,7 +206,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         ? INWORLD_CONFIG.TTS_MODEL_STANDARD
         : INWORLD_CONFIG.DEFAULT_TTS_MODEL
     );
-    setTranslationTermsText(formatTranslationTermsText(state.translationTerms));
+    setListTerms(state.translationTerms ?? []);
+    setTranslationTermsText('');
     setGlossaryMode('list');
     setNewTermSource('');
     setNewTermTarget('');
@@ -233,25 +254,71 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     (state.connectionState === 'connected' || state.connectionState === 'reconnecting')
   );
   const canEditGlossary = engineSource === 'local' || engineSource === 'server';
-  const glossaryTerms: TranslationTerm[] = parseTranslationTermsText(translationTermsText);
+  const persistedMode: EngineMode = state?.engineMode ?? (state?.useServer ? 'server' : 'local');
+  const engineHasEdits = Boolean(
+    engineSource !== persistedMode ||
+    serverOrigin.trim() !== (state?.serverOrigin ?? '') ||
+    serverToken.trim() || roomInvite.trim() || apiKey.trim() || inworldApiKey.trim() ||
+    ttsProvider !== (state?.ttsProvider ?? 'soniox') ||
+    inworldModel !== (state?.inworldModel ?? INWORLD_CONFIG.DEFAULT_TTS_MODEL) ||
+    Number(ttsSpeed) !== (state?.ttsSpeed ?? 1.15)
+  );
+  const engineHasEditsRef = useRef(engineHasEdits);
+  useEffect(() => {
+    engineHasEditsRef.current = engineHasEdits;
+  }, [engineHasEdits]);
+  const glossaryTerms = glossaryMode === 'list' ? listTerms : parseTranslationTermsText(translationTermsText);
   const hostingConflict = Boolean(roomState?.hasOwnedRoom && engineSource !== 'server');
   const speedPresets = ['1', '1.15', '1.3'];
 
+  const handleGlossaryModeChange = (value: string) => {
+    if (value === glossaryMode) return;
+    try {
+      if (value === 'bulk') {
+        setTranslationTermsText(formatTranslationTermsText(listTerms));
+        setGlossaryMode('bulk');
+      } else {
+        // An unchanged Bulk view can return to List even with legacy over-limit terms.
+        if (translationTermsText !== formatTranslationTermsText(listTerms)) {
+          validateTranslationTermsText(translationTermsText);
+          setListTerms(glossaryTerms);
+        }
+        setGlossaryMode('list');
+      }
+      setNewTermSource('');
+      setNewTermTarget('');
+      setGlossaryError('');
+    } catch (err) {
+      setGlossaryError((err as Error).message);
+    }
+  };
+
+  const pendingSource = newTermSource.trim();
+  const pendingTarget = newTermTarget.trim();
+  const listHasPendingTerm = glossaryMode === 'list' && Boolean(pendingSource && pendingTarget);
+  const glossarySaveFields = () => {
+    if (glossaryMode === 'bulk') {
+      validateTranslationTermsText(translationTermsText);
+      return { translationTerms: parseTranslationTermsText(translationTermsText) };
+    }
+    return {
+      translationTerms: validateGlossaryTerms(listHasPendingTerm
+        ? [...listTerms, { source: pendingSource, target: pendingTarget }]
+        : listTerms),
+    };
+  };
+
   const handleAddGlossaryTerm = () => {
-    const source = newTermSource.trim();
-    const target = newTermTarget.trim();
-    if (!source || !target) {
+    if (!listHasPendingTerm) {
       setGlossaryError('Enter both source term and target translation.');
       return;
     }
-    const existing = parseTranslationTermsText(translationTermsText);
-    const hasSource = existing.some((t) => t.source === source);
-    if (!hasSource && existing.length >= MAX_TRANSLATION_TERMS) {
-      setGlossaryError(`Maximum ${MAX_TRANSLATION_TERMS} glossary terms reached.`);
+    try {
+      setListTerms(glossarySaveFields().translationTerms);
+    } catch (err) {
+      setGlossaryError((err as Error).message);
       return;
     }
-    const next = normalizeTranslationTerms([...existing, { source, target }]);
-    setTranslationTermsText(formatTranslationTermsText(next));
     setNewTermSource('');
     setNewTermTarget('');
     setGlossaryError('');
@@ -259,10 +326,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   };
 
   const handleRemoveGlossaryTerm = (sourceToRemove: string) => {
-    const next = parseTranslationTermsText(translationTermsText).filter(
-      (t) => t.source !== sourceToRemove
-    );
-    setTranslationTermsText(formatTranslationTermsText(next));
+    setListTerms(listTerms.filter((t) => t.source !== sourceToRemove));
     setGlossaryError('');
   };
 
@@ -270,7 +334,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     e.preventDefault();
     if (saving) return;
     setServerError('');
-    const prevMode: EngineMode = state?.engineMode ?? (state?.useServer ? 'server' : 'local');
+    const prevMode = persistedMode;
     const prevUseServer = prevMode === 'server';
     const switchingSource = engineSource !== prevMode;
 
@@ -313,6 +377,11 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         return;
       }
 
+      const glossary = engineGlossarySaveFields(
+        state?.translationTerms ?? [],
+        listTerms,
+        glossaryMode === 'bulk' ? translationTermsText : undefined,
+      );
       if (engineSource === 'server') {
         const trimmedOrigin = serverOrigin.trim();
         const normalizedOrigin = trimmedOrigin.replace(/\/+$/, '');
@@ -343,10 +412,11 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 
         const ok = await controller.saveCredentials({
           ttsSpeed: Number(ttsSpeed) || 1.15,
-          translationTerms: parseTranslationTermsText(translationTermsText),
+          ...glossary,
           forServer: true,
         });
         if (!ok) return;
+        if (glossaryMode === 'bulk' && glossary.translationTerms) setListTerms(glossary.translationTerms);
         onOpenChange(false);
         return;
       }
@@ -379,11 +449,12 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         inworldApiKey,
         inworldModel,
         ttsSpeed: Number(ttsSpeed) || 1.15,
-        translationTerms: parseTranslationTermsText(translationTermsText),
+        ...glossary,
         forServer: false,
       });
       if (!ok) return;
 
+      if (glossaryMode === 'bulk' && glossary.translationTerms) setListTerms(glossary.translationTerms);
       setApiKey('');
       setInworldApiKey('');
       onOpenChange(false);
@@ -398,37 +469,30 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     e.preventDefault();
     if (savingGlossary || !canEditGlossary) return;
     setGlossaryError('');
-    const isServer = engineSource === 'server';
-    if (!isServer && !apiKey.trim() && !state?.hasApiKey) {
-      setGlossaryError('Add your Soniox API key in Engine & Keys first.');
+    const isServer = persistedMode === 'server';
+    if (
+      persistedMode === 'room' ||
+      (isServer ? !state?.serverOrigin : !state?.hasApiKey ||
+        (state.ttsProvider === 'inworld' && !state.hasInworldApiKey))
+    ) {
+      setGlossaryError('Save your connection in Engine & Keys before saving the glossary.');
       return;
-    }
-    if (isServer && !state?.serverOrigin && !serverOrigin.trim()) {
-      setGlossaryError('Configure your Translation Server in Engine & Keys first.');
-      return;
-    }
-    // Include any pending typed row if both inputs are filled
-    let nextTerms = parseTranslationTermsText(translationTermsText);
-    const pendingSource = newTermSource.trim();
-    const pendingTarget = newTermTarget.trim();
-    if (pendingSource && pendingTarget) {
-      nextTerms = normalizeTranslationTerms([
-        ...nextTerms,
-        { source: pendingSource, target: pendingTarget },
-      ]);
-      setTranslationTermsText(formatTranslationTermsText(nextTerms));
-      setNewTermSource('');
-      setNewTermTarget('');
     }
     setSavingGlossary(true);
     try {
+      const { translationTerms } = glossarySaveFields();
+      if (listHasPendingTerm) {
+        setListTerms(translationTerms);
+        setNewTermSource('');
+        setNewTermTarget('');
+      }
       const ok = await controller.saveCredentials({
-        ttsSpeed: Number(ttsSpeed) || 1.15,
-        translationTerms: nextTerms,
+        translationTerms,
         forServer: isServer,
       });
       if (!ok) return;
-      onOpenChange(false);
+      if (glossaryMode === 'bulk') setListTerms(translationTerms);
+      if (!engineHasEditsRef.current) onOpenChange(false);
     } catch (err) {
       setGlossaryError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1144,6 +1208,11 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                               <Text size="1" color="gray">
                                 Click Start in the top bar to share your selected app with listeners.
                               </Text>
+                              {roomState.notice && (
+                                <Callout.Root size="1" color="amber" variant="soft" role="status">
+                                  <Callout.Text>{roomState.notice}</Callout.Text>
+                                </Callout.Root>
+                              )}
                             </Flex>
                           ) : (
                             <Flex direction="column" gap="2">
@@ -1242,7 +1311,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                       size="1"
                       aria-label="Glossary editor mode"
                       value={glossaryMode}
-                      onValueChange={(val) => setGlossaryMode(val === 'bulk' ? 'bulk' : 'list')}
+                      onValueChange={handleGlossaryModeChange}
                     >
                       <SegmentedControl.Item value="list" style={{ cursor: 'pointer' }}>
                         List
@@ -1403,6 +1472,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                           variant="ghost"
                           color="gray"
                           onClick={() => {
+                            setListTerms([]);
                             setTranslationTermsText('');
                             setGlossaryError('');
                           }}

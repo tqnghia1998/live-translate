@@ -1,4 +1,5 @@
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
+import { createServer } from 'node:http';
 import { describe, expect, it, vi } from 'vitest';
 import type { ClientOptions } from 'ws';
 import type { WebSocketLike } from '../src/soniox/sttClient';
@@ -49,6 +50,25 @@ class FakeTtsWebSocket extends EventEmitter implements WebSocketLike {
 }
 
 describe('SonioxTtsClient (pipelined tts-rt-v2 WebSocket)', () => {
+  it('rejects a stalled WebSocket handshake without an uncaught socket error', async () => {
+    const server = createServer();
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected a TCP address');
+    const client = new SonioxTtsClient({
+      apiKey: 'test-key',
+      initialLanguage: 'en',
+      wsUrl: `ws://127.0.0.1:${address.port}`,
+    });
+    try {
+      await expect(client.connect(100)).rejects.toThrow('Timed out connecting to Soniox TTS');
+    } finally {
+      client.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it('connects with Bearer auth + TCP_NODELAY, sends per-clause stream_id + text_end:true, and enforces voice & speed bounds', async () => {
     let ws!: FakeTtsWebSocket;
     const client = new SonioxTtsClient({

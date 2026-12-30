@@ -11,6 +11,11 @@ import { parseMessage, PERSONAL_PATH, type ServerCredentials } from './protocol'
 import { openStream, sendStream } from './socket';
 
 const SETUP_DEADLINE_MS = 15_000;
+const LEGACY_MAX_PAYLOAD_BYTES = 2048;
+const LEGACY_GLOSSARY_NOTICE =
+  'This translation server did not advertise extended glossary support; your saved glossary was skipped. Upgrade the server to use large glossaries.';
+const UNVERIFIED_GLOSSARY_NOTICE =
+  'This translation server did not confirm glossary support; saved terms were sent but may be ignored unless the server is upgraded.';
 const HEARTBEAT_DEADLINE_MS = 4_500;
 // Allow two 15 s provider handshakes plus reconnect backoff.
 const PROVIDER_RECOVERY_DEADLINE_MS = 45_000;
@@ -19,6 +24,9 @@ export class RemoteTranslationPipeline extends EventEmitter implements Translati
   private ws?: WebSocket;
   private pending?: Promise<void>;
   private ready = false;
+  private supportsGlossary = false;
+  private glossarySkipped = false;
+  private serverHasGlossary = false;
   private resetEpoch = 0;
   private langReqSeq = 0;
   private pendingLangSwitch?: {
@@ -51,13 +59,27 @@ export class RemoteTranslationPipeline extends EventEmitter implements Translati
     if (this.ready) return Promise.resolve();
     if (this.pending) return this.pending;
     if (this.ws) return Promise.reject(new Error('Translation server is reconnecting.'));
-    const ws = openStream(this.credentials.origin, PERSONAL_PATH, () => ({
-      type: 'start',
-      token: this.credentials.token,
-      language: this.language,
-      epoch: this.resetEpoch,
-      ...this.controls,
-    }));
+    this.supportsGlossary = false;
+    this.glossarySkipped = false;
+    this.serverHasGlossary = false;
+    const ws = openStream(this.credentials.origin, PERSONAL_PATH, () => {
+      const { translationTerms, ...controls } = this.controls;
+      const frame = {
+        type: 'start',
+        token: this.credentials.token,
+        language: this.language,
+        epoch: this.resetEpoch,
+        ...controls,
+        ...(translationTerms?.length ? { translationTerms } : {}),
+      };
+      this.glossarySkipped = this.omitOversizedGlossary(frame);
+      this.serverHasGlossary = !!frame.translationTerms?.length;
+      return frame;
+    });
+    // ws emits upgrade before openStream's 'open' handler sends start.
+    ws.once('upgrade', (response) => {
+      if (this.ws === ws) this.supportsGlossary = response.headers['x-translation-glossary'] === '1';
+    });
     this.ws = ws;
     this.status('connecting');
     let authenticated = false;
@@ -152,6 +174,7 @@ export class RemoteTranslationPipeline extends EventEmitter implements Translati
       if (this.ws !== ws) return;
       this.ws = undefined;
       this.ready = false;
+      this.serverHasGlossary = false;
       this.pending = undefined;
       this.status('disconnected');
       if (authenticated) this.emit('error', err);
@@ -163,6 +186,7 @@ export class RemoteTranslationPipeline extends EventEmitter implements Translati
     const ws = this.ws;
     this.ws = undefined;
     this.ready = false;
+    this.serverHasGlossary = false;
     this.pending = undefined;
     this.rejectPendingLanguage(new Error('Translation stopped.'));
     if (ws && ws.readyState !== WebSocket.CLOSED) ws.terminate();
@@ -219,7 +243,7 @@ export class RemoteTranslationPipeline extends EventEmitter implements Translati
     }
     if (
       translationTerms !== undefined &&
-      JSON.stringify(translationTerms) !== JSON.stringify(this.controls.translationTerms ?? [])
+      (this.glossarySkipped || JSON.stringify(translationTerms) !== JSON.stringify(this.controls.translationTerms ?? []))
     ) {
       patch.translationTerms = translationTerms;
     }
@@ -232,8 +256,40 @@ export class RemoteTranslationPipeline extends EventEmitter implements Translati
       this.controls.speedOverride = null;
     }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      sendStream(this.ws, { type: 'configure', ...patch });
+      const previousNotice = this.glossaryNotice();
+      const frame = { type: 'configure', ...patch };
+      let standalone: typeof frame | undefined;
+      if (patch.translationTerms !== undefined) {
+        this.glossarySkipped = this.omitOversizedGlossary(frame);
+        if (this.glossarySkipped && Object.keys(frame).length > 1) {
+          const termsFrame = { type: 'configure', translationTerms: patch.translationTerms };
+          if (!this.omitOversizedGlossary(termsFrame)) {
+            standalone = termsFrame;
+            this.glossarySkipped = false;
+          }
+        }
+        if (this.glossarySkipped && this.serverHasGlossary) frame.translationTerms = [];
+      }
+      for (const message of standalone ? [frame, standalone] : [frame]) {
+        if (Object.keys(message).length > 1 && sendStream(this.ws, message) && message.translationTerms !== undefined) {
+          this.serverHasGlossary = message.translationTerms.length > 0;
+        }
+      }
+      if (this.ready && previousNotice !== this.glossaryNotice()) this.status('connected');
     }
+  }
+
+  private glossaryNotice() {
+    if (this.supportsGlossary) return undefined;
+    if (this.glossarySkipped) return LEGACY_GLOSSARY_NOTICE;
+    if (this.serverHasGlossary) return UNVERIFIED_GLOSSARY_NOTICE;
+  }
+
+  private omitOversizedGlossary(frame: { translationTerms?: TranslationRuntimeControls['translationTerms'] }) {
+    if (this.supportsGlossary || !frame.translationTerms?.length ||
+        Buffer.byteLength(JSON.stringify(frame)) <= LEGACY_MAX_PAYLOAD_BYTES) return false;
+    delete frame.translationTerms;
+    return true;
   }
 
   private rejectPendingLanguage(err: Error) {
@@ -245,6 +301,10 @@ export class RemoteTranslationPipeline extends EventEmitter implements Translati
   }
 
   private status(state: PoolStatusEvent['state']) {
-    this.emit('status', { state, targetLanguage: this.language, sttConnected: this.ready, ttsConnected: this.ready });
+    const message = this.ready ? this.glossaryNotice() : undefined;
+    this.emit('status', {
+      state, targetLanguage: this.language, sttConnected: this.ready, ttsConnected: this.ready,
+      ...(message ? { message } : {}),
+    });
   }
 }

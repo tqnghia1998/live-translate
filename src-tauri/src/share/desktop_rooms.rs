@@ -7,6 +7,9 @@ use crate::share::protocol::{
     room_id_re, socket_url, token_re, RoomAccess, RoomInvite, ServerCredentials, HEARTBEAT_MS,
     STREAM_PATH,
 };
+use crate::share::remote_pipeline::{
+    omit_oversized_glossary, supports_glossary, LEGACY_GLOSSARY_NOTICE, UNVERIFIED_GLOSSARY_NOTICE,
+};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
@@ -16,6 +19,114 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::share::remote_pipeline::tests::{accept, large_glossary, read_json};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn remote_glossary_compatibility_create() {
+        for (modern, large) in [(false, false), (false, true), (true, true)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let mut terms = large_glossary();
+            if !large {
+                terms.truncate(1);
+            }
+            let (event_tx, _) = mpsc::unbounded_channel();
+            let rooms = DesktopRooms::new(event_tx, Arc::new(|| false));
+            let server = tokio::spawn(async move {
+                let mut ws = accept(listener, modern).await;
+                let create = read_json(&mut ws).await;
+                ws.send(Message::Text(serde_json::json!({
+                    "type": "created",
+                    "room": "room_1234567890123456",
+                    "ownerToken": "owner_12345678901234567890",
+                    "listenerToken": "listener_12345678901234567890",
+                    "languages": ["vi"],
+                }).to_string().into())).await.unwrap();
+                create
+            });
+
+            let access = rooms.create(
+                ServerCredentials { origin, token: "test".into() },
+                vec![SupportedLanguage::Vi],
+                terms.clone(),
+            ).await.unwrap();
+            assert_eq!(access.languages, vec![SupportedLanguage::Vi]);
+            let skipped = !modern && large;
+            assert_eq!(
+                rooms.inner.lock().snapshot().notice.as_deref(),
+                if skipped {
+                    Some(LEGACY_GLOSSARY_NOTICE)
+                } else {
+                    (!modern).then_some(UNVERIFIED_GLOSSARY_NOTICE)
+                }
+            );
+            let create = server.await.unwrap();
+            assert_eq!(create["type"], "create");
+            if !skipped {
+                assert_eq!(create["translationTerms"], serde_json::json!(terms));
+            } else {
+                assert!(create.get("translationTerms").is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn owned_glossary_notice_survives_room_state_updates_until_ended() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let (event_tx, mut events) = mpsc::unbounded_channel();
+        let rooms = DesktopRooms::new(event_tx, Arc::new(|| false));
+        let server = tokio::spawn(async move {
+            let mut ws = accept(listener, false).await;
+            assert_eq!(read_json(&mut ws).await["type"], "join");
+            for state in ["waiting", "live", "ended"] {
+                ws.send(Message::Text(
+                    serde_json::json!({ "type": "state", "state": state }).to_string().into(),
+                )).await.unwrap();
+            }
+        });
+        {
+            let mut g = rooms.inner.lock();
+            g.owned = Some(RoomAccess {
+                origin: origin.clone(),
+                room: "room_1234567890123456".into(),
+                languages: vec![SupportedLanguage::Vi],
+                owner_token: "owner_12345678901234567890".into(),
+                listener_token: "listener_12345678901234567890".into(),
+                publisher_token: "publisher_12345678901234567890".into(),
+            });
+            g.owned_glossary_notice = Some(LEGACY_GLOSSARY_NOTICE);
+        }
+        rooms.join(RoomInvite {
+            origin,
+            room: "room_1234567890123456".into(),
+            language: SupportedLanguage::Vi,
+            token: "listener_12345678901234567890".into(),
+            role: "listen".into(),
+        });
+
+        for state in ["disconnected", "connecting", "waiting", "live", "ended"] {
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+                    .await.unwrap().unwrap();
+                if let RoomEvent::State(snapshot) = event {
+                    assert_eq!(snapshot.state, state);
+                    assert_eq!(
+                        snapshot.notice.as_deref(),
+                        (state != "ended").then_some(LEGACY_GLOSSARY_NOTICE)
+                    );
+                    break;
+                }
+            }
+        }
+        server.await.unwrap();
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,16 +163,26 @@ pub enum RoomEvent {
 
 async fn request_stream(
     origin: &str,
-    first: serde_json::Value,
+    mut first: serde_json::Value,
     expect_type: &str,
     second: Option<serde_json::Value>,
-) -> Result<serde_json::Value, String> {
+    translation_terms: &[TranslationTerm],
+) -> Result<(serde_json::Value, Option<&'static str>), String> {
     let url = socket_url(origin, STREAM_PATH)?;
-    let (ws, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(&url))
+    let (ws, response) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(&url))
         .await
         .map_err(|_| "Timed out connecting to room server.".to_string())?
         .map_err(|e| format!("Could not connect to room server: {e}"))?;
 
+    if !translation_terms.is_empty() {
+        first["translationTerms"] = serde_json::json!(translation_terms);
+    }
+    let supported = supports_glossary(&response);
+    let glossary_notice = if omit_oversized_glossary(&mut first, supported) {
+        Some(LEGACY_GLOSSARY_NOTICE)
+    } else {
+        (!supported && !translation_terms.is_empty()).then_some(UNVERIFIED_GLOSSARY_NOTICE)
+    };
     let (mut sink, mut stream) = ws.split();
     sink.send(Message::Text(first.to_string().into()))
         .await
@@ -80,7 +201,7 @@ async fn request_stream(
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(txt.as_str()) {
                     if val.get("type").and_then(|v| v.as_str()) == Some(expect_type) {
                         let _ = sink.close().await;
-                        return Ok(val);
+                        return Ok((val, glossary_notice));
                     }
                     if val.get("type").and_then(|v| v.as_str()) == Some("error") {
                         let msg = val
@@ -110,6 +231,7 @@ async fn request_stream(
 
 struct RoomsInner {
     owned: Option<RoomAccess>,
+    owned_glossary_notice: Option<&'static str>,
     invite: Option<RoomInvite>,
     languages: Vec<SupportedLanguage>,
     ws_tx: Option<mpsc::UnboundedSender<Message>>,
@@ -151,7 +273,15 @@ impl RoomsInner {
             state: self.state.clone(),
             provider: self.provider.clone(),
             source: self.source.clone(),
-            notice: self.notice.clone(),
+            notice: self.notice.clone().or_else(|| self.owned_glossary_notice.map(str::to_string)),
+        }
+    }
+
+    fn clear_ended_room_glossary_notice(&mut self) {
+        if let (Some(owned), Some(invite)) = (&self.owned, &self.invite) {
+            if owned.room == invite.room && owned.origin == invite.origin {
+                self.owned_glossary_notice = None;
+            }
         }
     }
 
@@ -201,6 +331,7 @@ impl DesktopRooms {
         Self {
             inner: Arc::new(Mutex::new(RoomsInner {
                 owned: None,
+                owned_glossary_notice: None,
                 invite: None,
                 languages: Vec::new(),
                 ws_tx: None,
@@ -270,19 +401,17 @@ impl DesktopRooms {
     ) -> Result<RoomAccess, String> {
         let revision = self.inner.lock().phase;
         let lang_strs: Vec<&str> = languages.iter().map(|l| l.as_str()).collect();
-        let mut req_payload = serde_json::json!({
+        let req_payload = serde_json::json!({
             "type": "create",
             "token": credentials.token,
             "languages": lang_strs,
         });
-        if !translation_terms.is_empty() {
-            req_payload["translationTerms"] = serde_json::json!(translation_terms);
-        }
-        let data = request_stream(
+        let (data, glossary_notice) = request_stream(
             &credentials.origin,
             req_payload,
             "created",
             None,
+            &translation_terms,
         )
         .await?;
 
@@ -324,6 +453,7 @@ impl DesktopRooms {
             publisher_token: publisher_token.to_string(),
         };
         g.owned = Some(access.clone());
+        g.owned_glossary_notice = glossary_notice;
         g.languages = accepted;
         g.notice = None;
         g.emit_changed();
@@ -465,6 +595,7 @@ impl DesktopRooms {
         let owned = {
             let mut g = self.inner.lock();
             let o = g.owned.take();
+            g.owned_glossary_notice = None;
             g.languages.clear();
             o
         };
@@ -482,6 +613,7 @@ impl DesktopRooms {
                     }),
                     "ack",
                     Some(serde_json::json!({ "type": "end" })),
+                    &[],
                 )
                 .await;
             }
@@ -725,6 +857,7 @@ impl DesktopRooms {
                                     g.provider = "connecting".to_string();
                                     g.reset_playback();
                                     if st == "ended" {
+                                        g.clear_ended_room_glossary_notice();
                                         g.release_tap();
                                         g.disconnect();
                                     } else {
@@ -856,6 +989,7 @@ impl DesktopRooms {
             g.reset_playback();
             if code == Some(1008) || g.state == "ended" {
                 g.state = "ended".to_string();
+                g.clear_ended_room_glossary_notice();
                 if code == Some(1008) {
                     g.notice = Some("Invitation rejected or room ended.".to_string());
                 }
@@ -885,6 +1019,7 @@ impl DesktopRooms {
                     if this.start_hosting(pid, Some(lang)).await.is_err() {
                         let mut g = this.inner.lock();
                         g.state = "ended".to_string();
+                        g.clear_ended_room_glossary_notice();
                         g.notice = Some("Could not resume audio capture.".to_string());
                         g.emit_changed();
                     }

@@ -24,6 +24,8 @@ pub const RECONNECT_BASE_MS: u64 = 1_000;
 pub const RECONNECT_MAX_MS: u64 = 15_000;
 pub const CONTEXT_MAX_CHARS: usize = 2_000;
 pub const MAX_TRANSLATION_TERMS: usize = 100;
+pub const MAX_TRANSLATION_TERM_CHARS: usize = 200;
+pub const MAX_TRANSLATION_TERMS_BYTES: usize = 128 * 1024;
 
 pub const INPUT_SAMPLE_RATE: u32 = 16_000;
 pub const INPUT_CHANNELS: u32 = 1;
@@ -185,6 +187,36 @@ pub struct TranslationTerm {
     pub target: String,
 }
 
+pub fn sanitize_persisted_translation_terms(terms: &[TranslationTerm]) -> Vec<TranslationTerm> {
+    terms
+        .iter()
+        .filter_map(|term| {
+            let source = term.source.trim();
+            let target = term.target.trim();
+            (!source.is_empty() && !target.is_empty()).then(|| TranslationTerm {
+                source: source.to_string(),
+                target: target.to_string(),
+            })
+        })
+        .collect()
+}
+
+fn normalize_translation_term(value: &str) -> String {
+    let trimmed = value.trim();
+    let end = trimmed
+        .char_indices()
+        .nth(MAX_TRANSLATION_TERM_CHARS)
+        .map_or(trimmed.len(), |(index, _)| index);
+    trimmed[..end].trim_end().to_string()
+}
+
+/// Byte size of the compact UTF-8 JSON glossary, including array and object syntax.
+pub fn translation_terms_json_bytes(terms: &[TranslationTerm]) -> usize {
+    serde_json::to_vec(terms)
+        .expect("translation glossary contains only strings")
+        .len()
+}
+
 pub fn normalize_translation_terms(
     terms: &[TranslationTerm],
     max_terms: usize,
@@ -195,8 +227,8 @@ pub fn normalize_translation_terms(
     let mut order: Vec<String> = Vec::new();
     let mut by_source: HashMap<String, TranslationTerm> = HashMap::new();
     for term in terms {
-        let source = term.source.trim().to_string();
-        let target = term.target.trim().to_string();
+        let source = normalize_translation_term(&term.source);
+        let target = normalize_translation_term(&term.target);
         if source.is_empty() || target.is_empty() {
             continue;
         }
@@ -205,10 +237,18 @@ pub fn normalize_translation_terms(
         }
         by_source.insert(source.clone(), TranslationTerm { source, target });
     }
+    let mut bytes = 2; // []
+    let mut has_term = false;
     order
         .into_iter()
         .filter_map(|k| by_source.remove(&k))
         .take(max_terms)
+        .take_while(|term| {
+            bytes += translation_terms_json_bytes(std::slice::from_ref(term)) - 2
+                + usize::from(has_term);
+            has_term = true;
+            bytes <= MAX_TRANSLATION_TERMS_BYTES
+        })
         .collect()
 }
 
@@ -416,8 +456,7 @@ pub fn load_persisted_settings() -> PersistedSettings {
     settings.tts_speed = clamp_tts_speed(settings.tts_speed);
     settings.bgm_volume = settings.bgm_volume.clamp(0.1, 1.0);
     settings.inworld_model = normalize_inworld_model(&settings.inworld_model);
-    settings.translation_terms =
-        normalize_translation_terms(&settings.translation_terms, MAX_TRANSLATION_TERMS);
+    settings.translation_terms = sanitize_persisted_translation_terms(&settings.translation_terms);
 
     // .env SONIOX_API_KEY takes precedence when non-empty
     if let Ok(env_key) = std::env::var("SONIOX_API_KEY") {
@@ -498,6 +537,47 @@ mod tests {
         let norm = normalize_translation_terms(&terms, 100);
         assert_eq!(norm.len(), 1);
         assert_eq!(norm[0].target, "Soniox AI");
+    }
+
+    #[test]
+    fn persisted_glossary_preserves_long_distinct_entries() {
+        let prefix = "a".repeat(200);
+        let source = format!("{prefix}{}", "b".repeat(16));
+        let other_source = format!("{prefix}c");
+        let terms = [
+            TranslationTerm { source: format!(" {source} "), target: format!(" {source} ") },
+            TranslationTerm { source: other_source.clone(), target: "other".into() },
+            TranslationTerm { source: " ".into(), target: "ignored".into() },
+        ];
+
+        assert_eq!(
+            sanitize_persisted_translation_terms(&terms),
+            [
+                TranslationTerm { source: source.clone(), target: source },
+                TranslationTerm { source: other_source, target: "other".into() },
+            ]
+        );
+        assert_eq!(
+            normalize_translation_terms(&terms, MAX_TRANSLATION_TERMS),
+            [TranslationTerm { source: prefix, target: "other".into() }]
+        );
+    }
+
+    #[test]
+    fn glossary_caps_unicode_characters_and_compact_json_bytes() {
+        let terms: Vec<_> = (0..100)
+            .map(|i| TranslationTerm {
+                source: format!("{i:02}{}", "\0".repeat(200)),
+                target: "\u{1f600}".repeat(201),
+            })
+            .collect();
+        assert_eq!(sanitize_persisted_translation_terms(&terms), terms);
+        let normalized = normalize_translation_terms(&terms, MAX_TRANSLATION_TERMS);
+        assert_eq!(normalized.len(), 65);
+        assert_eq!(normalized[0].source, format!("00{}", "\0".repeat(198)));
+        assert_eq!(normalized[0].target, "\u{1f600}".repeat(200));
+        assert!(translation_terms_json_bytes(&normalized) <= MAX_TRANSLATION_TERMS_BYTES);
+        assert_eq!(normalize_translation_terms(&normalized, MAX_TRANSLATION_TERMS), normalized);
     }
 
     #[test]

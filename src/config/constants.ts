@@ -161,8 +161,25 @@ export interface TranslationTerm {
 }
 
 export const MAX_TRANSLATION_TERMS = 100;
+export const MAX_TRANSLATION_TERM_CHARS = 200;
+export const MAX_TRANSLATION_TERMS_BYTES = 128 * 1024;
 
-/** Trim, deduplicate (last wins), and cap Soniox `context.translation_terms`. */
+const glossaryEncoder = new TextEncoder();
+
+/** Byte size of the compact UTF-8 JSON glossary, including array and object syntax. */
+export function translationTermsJsonBytes(terms: readonly TranslationTerm[]): number {
+  return glossaryEncoder.encode(JSON.stringify(terms)).byteLength;
+}
+
+function normalizeTranslationTerm(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  // Count Unicode code points without splitting a surrogate pair.
+  const trimmed = value.trim();
+  if (trimmed.length <= MAX_TRANSLATION_TERM_CHARS) return trimmed;
+  return Array.from(trimmed).slice(0, MAX_TRANSLATION_TERM_CHARS).join('').trimEnd();
+}
+
+/** Trim, deduplicate (last wins), and keep the prefix that fits the glossary limits. */
 export function normalizeTranslationTerms(
   terms: readonly TranslationTerm[] | undefined,
   maxTerms = MAX_TRANSLATION_TERMS
@@ -170,42 +187,103 @@ export function normalizeTranslationTerms(
   if (!Array.isArray(terms) || terms.length === 0 || maxTerms <= 0) return [];
   const bySource = new Map<string, TranslationTerm>();
   for (const term of terms) {
-    const source = typeof term?.source === 'string' ? term.source.trim() : '';
-    const target = typeof term?.target === 'string' ? term.target.trim() : '';
+    const source = normalizeTranslationTerm(term?.source);
+    const target = normalizeTranslationTerm(term?.target);
     if (!source || !target) continue;
     bySource.set(source, { source, target });
   }
-  const list = Array.from(bySource.values());
-  return list.length > maxTerms ? list.slice(0, maxTerms) : list;
+  const list: TranslationTerm[] = [];
+  let bytes = 2; // []
+  for (const term of bySource.values()) {
+    if (list.length >= maxTerms) break;
+    bytes += translationTermsJsonBytes([term]) - 2 + (list.length ? 1 : 0);
+    if (bytes > MAX_TRANSLATION_TERMS_BYTES) break;
+    list.push(term);
+  }
+  return list;
+}
+
+const glossaryArrow = /\s*(?:->|=>|→)\s*/;
+const glossaryJsonPrefix = '@json ';
+
+function readTranslationTermsText(raw: string, strict = false): TranslationTerm[] {
+  const parsed: TranslationTerm[] = [];
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const isEscapedJsonArray = /^@json\s*\[\s*"/.test(line);
+    const isJsonMapping = isEscapedJsonArray || line.startsWith(`${glossaryJsonPrefix}[`);
+    if (isJsonMapping) {
+      try {
+        const pair: unknown = JSON.parse(line.slice(line.indexOf('[')));
+        if (Array.isArray(pair) && pair.length === 2 && pair.every((part) => typeof part === 'string' && part.trim())) {
+          parsed.push({ source: pair[0].trim(), target: pair[1].trim() });
+          continue;
+        }
+      } catch {
+        // The prefix can also be part of a plain source term.
+      }
+    }
+    const match = isEscapedJsonArray ? null : glossaryArrow.exec(line) ?? /\s*=\s*/.exec(line);
+    if (match) {
+      const source = line.slice(0, match.index).trim();
+      const target = line.slice(match.index + match[0].length).trim();
+      if (source && target) {
+        parsed.push({ source, target });
+        continue;
+      }
+    }
+    if (strict && isJsonMapping) {
+      throw new Error('Invalid @json glossary mapping. Use @json ["source", "target"].');
+    }
+  }
+  return parsed;
 }
 
 /**
- * Parse one glossary mapping per line (`source -> target`, `=>`, `→`, or `=`).
- * Blank lines and `#` comments are ignored.
+ * Parse one mapping per line (`source -> target`, `=>`, `→`, `=`, or
+ * `@json ["source", "target"]`). Blank lines and `#` comments are ignored.
  */
 export function parseTranslationTermsText(
   raw: string | undefined,
   maxTerms = MAX_TRANSLATION_TERMS
 ): TranslationTerm[] {
   if (!raw || maxTerms <= 0) return [];
-  const parsed: TranslationTerm[] = [];
-  for (const rawLine of raw.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
-    const match =
-      /\s*(?:->|=>|→)\s*/.exec(line) ?? /\s*=\s*/.exec(line);
-    if (!match || match.index === 0) continue;
-    const source = line.slice(0, match.index).trim();
-    const target = line.slice(match.index + match[0].length).trim();
-    if (!source || !target) continue;
-    parsed.push({ source, target });
-  }
-  return normalizeTranslationTerms(parsed, maxTerms);
+  return normalizeTranslationTerms(readTranslationTermsText(raw), maxTerms);
 }
 
+/** Validate editor input before any normalization can truncate or drop terms. */
+export function validateGlossaryTerms(terms: readonly TranslationTerm[]): TranslationTerm[] {
+  const bySource = new Map<string, TranslationTerm>();
+  for (const term of terms) {
+    if ([...term.source].length > MAX_TRANSLATION_TERM_CHARS || [...term.target].length > MAX_TRANSLATION_TERM_CHARS) {
+      throw new Error(`Each glossary term and translation must be at most ${MAX_TRANSLATION_TERM_CHARS} characters.`);
+    }
+    bySource.set(term.source, term);
+  }
+  const unique = [...bySource.values()];
+  if (unique.length > MAX_TRANSLATION_TERMS) {
+    throw new Error(`Maximum ${MAX_TRANSLATION_TERMS} glossary terms reached.`);
+  }
+  if (translationTermsJsonBytes(unique) > MAX_TRANSLATION_TERMS_BYTES) {
+    throw new Error(`The glossary exceeds the ${MAX_TRANSLATION_TERMS_BYTES / 1024} KiB size limit.`);
+  }
+  return unique;
+}
+
+export function validateTranslationTermsText(raw: string): void {
+  validateGlossaryTerms(readTranslationTermsText(raw, true));
+}
+
+/** Format editor terms without truncating legacy entries before they can be edited. */
 export function formatTranslationTermsText(terms: readonly TranslationTerm[] | undefined): string {
-  return normalizeTranslationTerms(terms)
-    .map((t) => `${t.source} -> ${t.target}`)
+  return (terms ?? [])
+    .map(({ source, target }) =>
+      source.startsWith('#') || source.startsWith(`${glossaryJsonPrefix}[`) ||
+      glossaryArrow.test(source) || /[\r\n]/.test(source + target)
+        ? glossaryJsonPrefix + JSON.stringify([source, target])
+        : `${source} -> ${target}`
+    )
     .join('\n');
 }
 

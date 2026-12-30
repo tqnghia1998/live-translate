@@ -27,6 +27,7 @@ import type {
 } from '../preload';
 import {
   formatAudioSyncOffset,
+  isValidTranslationLatencyMs,
   LiveLipSyncMath,
   MAX_VIDEO_QUEUE_DELAY_MS,
   SyncSeverityDwellTracker,
@@ -719,6 +720,7 @@ export class MediaController {
     if (seq !== this.initSeq) return;
     this.roomState = await this.api.rooms.getState();
     if (seq !== this.initSeq) return;
+    this.syncExpectedTtsProvider();
     this.emitChange();
 
     await this.refreshApps();
@@ -1337,7 +1339,7 @@ export class MediaController {
     ttsProvider?: 'soniox' | 'inworld';
     inworldApiKey?: string;
     inworldModel?: 'inworld-tts-2-flash' | 'inworld-tts-2';
-    ttsSpeed: number;
+    ttsSpeed?: number;
     translationTerms?: TranslationTerm[];
     forServer?: boolean;
   }): Promise<boolean> {
@@ -1345,6 +1347,8 @@ export class MediaController {
     const inworldKey = params.inworldApiKey?.trim() || '';
     const isServerMode = params.forServer ?? Boolean(this.state?.useServer);
     const nextTtsProvider = params.ttsProvider ?? this.state?.ttsProvider ?? 'soniox';
+    const ttsSpeed = params.ttsSpeed !== undefined && Number.isFinite(params.ttsSpeed)
+      ? params.ttsSpeed : undefined;
 
     if (!isServerMode && !key && !this.state?.hasApiKey) {
       this.showToast('warn', 'Enter your Soniox API key first.');
@@ -1361,14 +1365,20 @@ export class MediaController {
         ...(params.ttsProvider !== undefined ? { ttsProvider: params.ttsProvider } : {}),
         ...(inworldKey ? { inworldApiKey: inworldKey } : {}),
         ...(params.inworldModel !== undefined ? { inworldModel: params.inworldModel } : {}),
-        ttsSpeed: params.ttsSpeed,
+        ...(ttsSpeed !== undefined ? { ttsSpeed } : {}),
         ...(params.translationTerms !== undefined
           ? { translationTerms: params.translationTerms }
           : {}),
       });
-      this.backlogBoostActive = false;
-      this.backlogHighSincePerf = 0;
-      this.showToast('info', `Saved (${res.providerLabel})`);
+      if (ttsSpeed !== undefined) {
+        this.backlogBoostActive = false;
+        this.backlogHighSincePerf = 0;
+      }
+      if (res.warning) {
+        this.showToast('warn', res.warning);
+      } else {
+        this.showToast('info', `Saved (${res.providerLabel})`);
+      }
       return true;
     } catch (err) {
       this.showToast('error', this.formatUiError(err));
@@ -1421,6 +1431,10 @@ export class MediaController {
 
   async createRoom(language: SupportedLanguage): Promise<void> {
     this.roomState = await this.api.rooms.create(language);
+    this.syncExpectedTtsProvider();
+    if (this.roomState?.notice) {
+      this.showToast('warn', this.roomState.notice);
+    }
     this.emitChange();
   }
 
@@ -1590,15 +1604,28 @@ export class MediaController {
         : []),
       this.api.rooms.onState((snap) => {
         this.roomState = snap;
+        this.syncExpectedTtsProvider();
         this.emitChange();
       })
     );
+  }
+
+  private syncExpectedTtsProvider(): void {
+    const snapshot = this.state;
+    const mode = snapshot?.engineMode ?? (snapshot?.useServer ? 'server' : 'local');
+    const ownsOrHostsRoom = this.roomState?.hasOwnedRoom || this.roomState?.hosting;
+    // Only personal server sessions report their TTS provider in telemetry.
+    const usesInworld = mode === 'local'
+      ? snapshot?.ttsProvider === 'inworld'
+      : mode === 'server' && !ownsOrHostsRoom && snapshot?.telemetry?.regionLabel.includes('+inworld-tts-');
+    this.lipSyncMath?.setExpectedTtsProvider?.(usesInworld ? 'inworld' : 'soniox');
   }
 
   private applyStateSnapshot(snapshot: TranslatorStateSnapshot): void {
     const prevPlayVoice = this.state?.playback.playTranslatedVoice;
     const prevBgm = this.state?.playback.removeVoiceOnly;
     this.state = snapshot;
+    this.syncExpectedTtsProvider();
 
     if (snapshot.viewMode && snapshot.viewMode !== this.viewMode) {
       const prevMode = this.viewMode;
@@ -1688,10 +1715,6 @@ export class MediaController {
       this.audioEngine.flushBgmOnly();
     }
     this.audioEngine.setBackgroundGain(bgGain);
-
-    this.lipSyncMath?.setExpectedTtsProvider?.(
-      snapshot.ttsProvider === 'inworld' ? 'inworld' : 'soniox'
-    );
 
     const wasRunning = this.lastRunningState;
     const wasPaused = this.lastPausedState;
@@ -2070,7 +2093,7 @@ export class MediaController {
     if (payload.latencyMs !== undefined) {
       this.lipSyncMath.recordTranslationLatency(payload.latencyMs);
       const b = this.lipSyncMath.getBreakdown(this.delayQueue.getDelayMs());
-      if (this.cinemaOpen && payload.latencyMs >= 600 && b.liveQueueMs < 120) {
+      if (this.cinemaOpen && isValidTranslationLatencyMs(payload.latencyMs) && b.liveQueueMs < 120) {
         const targetVisMs =
           (this.hasRenderedFirstFrame
             ? b.liveVisualDelayMs

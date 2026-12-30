@@ -217,7 +217,7 @@ export interface TranslatorAPI {
     inworldModel?: InworldTtsModel;
     ttsSpeed?: number;
     translationTerms?: TranslationTerm[];
-  }): Promise<{ hasCredentials: boolean; providerLabel: string }>;
+  }): Promise<{ hasCredentials: boolean; providerLabel: string; warning?: string }>;
   togglePin(): Promise<{ pinned: boolean }>;
   getUsageSnapshot(): Promise<UsageSnapshot | null>;
   resetUsage(): Promise<UsageSnapshot | null>;

@@ -432,6 +432,8 @@ export class SonioxTtsClient extends EventEmitter implements TtsClientLike {
       try {
         if (detachListeners) {
           ws.removeAllListeners();
+          // ws emits an async error when close() aborts a pending handshake.
+          if (ws.readyState === 0) ws.on('error', () => {});
         }
         if (ws.readyState === 0 || ws.readyState === WS_OPEN) {
           ws.close();

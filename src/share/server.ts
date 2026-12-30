@@ -7,6 +7,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import {
   AUDIO_CONFIG,
   isSupportedLanguage,
+  MAX_TRANSLATION_TERMS_BYTES,
   type SupportedLanguage,
   type TranslationTerm,
 } from '../config/constants';
@@ -74,7 +75,14 @@ export function createShareServer(options: ShareOptions) {
       'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
     }).end(asset.body);
   });
-  const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 32 * 1024 });
+  const wss = new WebSocketServer({
+    noServer: true,
+    perMessageDeflate: false,
+    // The glossary budget includes JSON escaping; leave room for the wire envelope.
+    maxPayload: MAX_TRANSLATION_TERMS_BYTES + 32 * 1024,
+  });
+  // Negotiate on the same connection that will receive the glossary.
+  wss.on('headers', (headers) => headers.push('X-Translation-Glossary: 1'));
   function createRoom(
     ownerToken: string,
     publisherToken: string,

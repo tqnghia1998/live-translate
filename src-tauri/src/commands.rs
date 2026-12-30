@@ -18,6 +18,8 @@ use tauri::{Emitter, Manager, State, Window};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_opener::OpenerExt;
 
+static PIPELINE_SETTINGS_UPDATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppsListResult {
@@ -30,6 +32,8 @@ pub struct AppsListResult {
 pub struct CredentialsResult {
     pub has_credentials: bool,
     pub provider_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -230,6 +234,7 @@ pub async fn set_translation_server(
     let prewarm_target = {
         let mut g = state.core.lock();
         g.server_credentials = next;
+        g.latest_telemetry = None;
         g.use_server = params.enabled;
         g.engine_mode = if params.enabled {
             "server".to_string()
@@ -283,6 +288,7 @@ pub async fn set_room_invite(
         state.stop_pipeline(true).await;
         {
             let mut g = state.core.lock();
+            g.latest_telemetry = None;
             g.engine_mode = "room".to_string();
             g.use_server = false;
             g.save_settings_now();
@@ -292,6 +298,7 @@ pub async fn set_room_invite(
         let changed = {
             let mut g = state.core.lock();
             if g.engine_mode == "room" {
+                g.latest_telemetry = None;
                 g.engine_mode = if g.server_credentials.is_some() && g.use_server {
                     "server".to_string()
                 } else {
@@ -335,6 +342,7 @@ pub async fn rooms_create(
     {
         let mut g = state.core.lock();
         g.target_language = language;
+        g.latest_telemetry = None;
         g.use_server = true;
         g.engine_mode = "server".to_string();
         g.save_settings_now();
@@ -751,6 +759,7 @@ pub async fn set_multi_speaker_voices(
     state: State<'_, AppState>,
     enabled: bool,
 ) -> Result<bool, String> {
+    let _update = PIPELINE_SETTINGS_UPDATE.lock().await;
     let (pipe_opt, cfg) = {
         let mut g = state.core.lock();
         g.settings.multi_speaker_voices = enabled;
@@ -765,7 +774,7 @@ pub async fn set_multi_speaker_voices(
                 }
             }
             ActivePipeline::Remote(rp) => {
-                rp.update_config(None, Some(enabled), None);
+                let _ = rp.update_config(None, Some(enabled), None);
             }
         }
     }
@@ -778,51 +787,71 @@ pub async fn set_credentials(
     state: State<'_, AppState>,
     params: SetCredentialsParams,
 ) -> Result<CredentialsResult, String> {
-    let (pipe_opt, cfg, speed_explicit, prewarm_target, res, usage_engine) = {
+    let _update = PIPELINE_SETTINGS_UPDATE.lock().await;
+    let (pipe_opt, mut cfg) = {
+        let g = state.core.lock();
+        (g.pipeline.clone(), g.soniox_endpoint_config())
+    };
+    let api_key = params.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
+    let inworld_key = params.inworld_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
+    let inworld_model = params.inworld_model.as_deref().filter(|m| !m.trim().is_empty());
+    let tts_speed = params.tts_speed.filter(|sp| sp.is_finite()).map(clamp_tts_speed);
+    let translation_terms = params.translation_terms
+        .map(|terms| normalize_translation_terms(&terms, MAX_TRANSLATION_TERMS));
+    if let Some(key) = api_key {
+        cfg.api_key = key.to_string();
+    }
+    if let Some(provider) = params.tts_provider {
+        cfg.tts_provider = provider;
+    }
+    if let Some(key) = inworld_key {
+        cfg.inworld_api_key = key.to_string();
+    }
+    if let Some(model) = inworld_model {
+        cfg.inworld_model = normalize_inworld_model(model);
+    }
+    if let Some(speed) = tts_speed {
+        cfg.tts_speed = speed;
+    }
+    if let Some(terms) = &translation_terms {
+        cfg.translation_terms = terms.clone();
+    }
+
+    // Persist the requested settings only after the live pipeline accepts them.
+    let warning = match &pipe_opt {
+        Some(ActivePipeline::Local(lp)) => {
+            lp.update_config(cfg.clone(), tts_speed.is_some())
+                .await
+                .map_err(|e| format!("Failed to apply settings: {e}"))?;
+            None
+        }
+        Some(ActivePipeline::Remote(rp)) => rp.update_config(
+            tts_speed,
+            Some(cfg.multi_speaker_voices),
+            translation_terms.clone(),
+        ),
+        None => None,
+    };
+
+    let (prewarm_target, res, usage_engine) = {
         let mut g = state.core.lock();
-        let prev_key = g.settings.api_key.trim().to_string();
-        let prev_terms = g.settings.translation_terms.clone();
-        let prev_provider = g.settings.tts_provider;
-        let prev_inworld_key = g.settings.inworld_api_key.trim().to_string();
-        let prev_inworld_model = normalize_inworld_model(&g.settings.inworld_model);
-        let mut speed_explicit = false;
-
-        if let Some(k) = params.api_key {
-            let trimmed = k.trim();
-            if !trimmed.is_empty() {
-                g.settings.api_key = trimmed.to_string();
-            }
+        let key_changed = g.settings.api_key.trim() != cfg.api_key.trim()
+            || translation_terms
+                .as_ref()
+                .is_some_and(|terms| *terms != g.settings.translation_terms)
+            || g.settings.tts_provider != cfg.tts_provider
+            || g.settings.inworld_api_key.trim() != cfg.inworld_api_key.trim()
+            || normalize_inworld_model(&g.settings.inworld_model) != cfg.inworld_model;
+        g.settings.api_key = cfg.api_key;
+        if let Some(terms) = translation_terms {
+            g.settings.translation_terms = terms;
         }
-        if let Some(provider) = params.tts_provider {
-            g.settings.tts_provider = provider;
+        g.settings.tts_provider = cfg.tts_provider;
+        g.settings.inworld_api_key = cfg.inworld_api_key;
+        g.settings.inworld_model = cfg.inworld_model;
+        if let Some(speed) = tts_speed {
+            g.settings.tts_speed = speed;
         }
-        if let Some(k) = params.inworld_api_key {
-            let trimmed = k.trim();
-            if !trimmed.is_empty() {
-                g.settings.inworld_api_key = trimmed.to_string();
-            }
-        }
-        if let Some(model) = params.inworld_model {
-            if !model.trim().is_empty() {
-                g.settings.inworld_model = normalize_inworld_model(&model);
-            }
-        }
-        if let Some(sp) = params.tts_speed {
-            if sp.is_finite() {
-                g.settings.tts_speed = clamp_tts_speed(sp);
-                speed_explicit = true;
-            }
-        }
-        if let Some(terms) = params.translation_terms {
-            g.settings.translation_terms =
-                normalize_translation_terms(&terms, MAX_TRANSLATION_TERMS);
-        }
-
-        let key_changed = g.settings.api_key.trim() != prev_key
-            || g.settings.translation_terms != prev_terms
-            || g.settings.tts_provider != prev_provider
-            || g.settings.inworld_api_key.trim() != prev_inworld_key
-            || normalize_inworld_model(&g.settings.inworld_model) != prev_inworld_model;
         g.save_settings_now();
 
         let prewarm_target = if g.pipeline.is_none()
@@ -839,16 +868,10 @@ pub async fn set_credentials(
         let res = CredentialsResult {
             has_credentials: g.has_personal_credentials(),
             provider_label: g.provider_label(),
+            warning,
         };
         let usage_engine = (g.settings.tts_provider, g.settings.inworld_model.clone());
-        (
-            g.pipeline.clone(),
-            g.soniox_endpoint_config(),
-            speed_explicit,
-            prewarm_target,
-            res,
-            usage_engine,
-        )
+        (prewarm_target, res, usage_engine)
     };
 
     state
@@ -856,22 +879,7 @@ pub async fn set_credentials(
         .lock()
         .set_tts_engine(usage_engine.0, &usage_engine.1);
 
-    if let Some(p) = pipe_opt {
-        match p {
-            ActivePipeline::Local(lp) => {
-                if let Err(e) = lp.update_config(cfg, speed_explicit).await {
-                    state.emit_toast("error", &format!("Failed to apply settings: {e}"));
-                }
-            }
-            ActivePipeline::Remote(rp) => {
-                rp.update_config(
-                    if speed_explicit { Some(cfg.tts_speed) } else { None },
-                    Some(cfg.multi_speaker_voices),
-                    Some(cfg.translation_terms),
-                );
-            }
-        }
-    } else if let Some((pid, name)) = prewarm_target {
+    if let Some((pid, name)) = prewarm_target {
         let st = state.inner().clone();
         tauri::async_runtime::spawn(async move {
             st.prewarm_for_app(pid, name).await;

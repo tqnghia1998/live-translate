@@ -1,7 +1,5 @@
-import { MAX_TRANSLATION_TERMS, normalizeTranslationTerms, type TranslationTerm } from '../config/constants';
+import { normalizeTranslationTerms } from '../config/constants';
 import type { TranslationPipelineLike, TranslationRuntimeControls } from './types';
-
-const MAX_TERM_LENGTH = 200;
 
 /**
  * Validates untrusted wire control patches (e.g. WebSocket messages) into a safe
@@ -21,15 +19,7 @@ export function parseTranslationControls(msg: Record<string, unknown>): Translat
   }
   if (msg.speedOverride === null) result.speedOverride = null;
   if (Array.isArray(msg.translationTerms)) {
-    const bounded: TranslationTerm[] = [];
-    for (const item of msg.translationTerms) {
-      if (!item || typeof item !== 'object') continue;
-      const rec = item as Record<string, unknown>;
-      const source = typeof rec.source === 'string' ? rec.source.trim().slice(0, MAX_TERM_LENGTH) : '';
-      const target = typeof rec.target === 'string' ? rec.target.trim().slice(0, MAX_TERM_LENGTH) : '';
-      if (source && target) bounded.push({ source, target });
-    }
-    result.translationTerms = normalizeTranslationTerms(bounded, MAX_TRANSLATION_TERMS);
+    result.translationTerms = normalizeTranslationTerms(msg.translationTerms);
   }
   return result;
 }

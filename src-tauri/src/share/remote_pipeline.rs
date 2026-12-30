@@ -9,9 +9,38 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
+use tokio_tungstenite::tungstenite::handshake::client::Response;
 use tokio_tungstenite::tungstenite::Message;
 
 const SETUP_DEADLINE_SECS: u64 = 15;
+const LEGACY_MAX_PAYLOAD_BYTES: usize = 2048;
+pub(super) const LEGACY_GLOSSARY_NOTICE: &str =
+    "This translation server did not advertise extended glossary support; your saved glossary was skipped. Upgrade the server to use large glossaries.";
+pub(super) const UNVERIFIED_GLOSSARY_NOTICE: &str =
+    "This translation server did not confirm glossary support; saved terms were sent but may be ignored unless the server is upgraded.";
+const SKIPPED_GLOSSARY_SAVE_WARNING: &str =
+    "Saved locally, but this translation server did not advertise extended glossary support so the large glossary was skipped for this session. Upgrade the server to apply it.";
+
+pub(super) fn supports_glossary(response: &Response) -> bool {
+    response
+        .headers()
+        .get("x-translation-glossary")
+        .is_some_and(|value| value == "1")
+}
+
+pub(super) fn omit_oversized_glossary(frame: &mut serde_json::Value, supports_glossary: bool) -> bool {
+    if !supports_glossary
+        && frame
+            .get("translationTerms")
+            .and_then(|terms| terms.as_array())
+            .is_some_and(|terms| !terms.is_empty())
+        && frame.to_string().len() > LEGACY_MAX_PAYLOAD_BYTES
+    {
+        frame.as_object_mut().unwrap().remove("translationTerms");
+        return true;
+    }
+    false
+}
 
 #[derive(Debug, Clone)]
 pub struct RemoteRuntimeControls {
@@ -28,6 +57,9 @@ struct RemoteInner {
     language: SupportedLanguage,
     controls: RemoteRuntimeControls,
     ready: bool,
+    supports_glossary: bool,
+    glossary_skipped: bool,
+    server_has_glossary: bool,
     reset_epoch: u64,
     lang_req_seq: u64,
     ws_tx: Option<mpsc::UnboundedSender<Message>>,
@@ -44,8 +76,18 @@ impl RemoteInner {
             tts_connected: self.ready,
             region_label: Some("server".to_string()),
             handshake_ms: None,
-            message: None,
+            message: if self.ready { self.glossary_notice().map(str::to_string) } else { None },
         }));
+    }
+
+    fn glossary_notice(&self) -> Option<&'static str> {
+        if self.supports_glossary {
+            None
+        } else if self.glossary_skipped {
+            Some(LEGACY_GLOSSARY_NOTICE)
+        } else {
+            self.server_has_glossary.then_some(UNVERIFIED_GLOSSARY_NOTICE)
+        }
     }
 
     fn send_json(&self, val: serde_json::Value) -> bool {
@@ -75,6 +117,9 @@ impl RemoteTranslationPipeline {
                 language,
                 controls,
                 ready: false,
+                supports_glossary: false,
+                glossary_skipped: false,
+                server_has_glossary: false,
                 reset_epoch: 0,
                 lang_req_seq: 0,
                 ws_tx: None,
@@ -130,37 +175,71 @@ impl RemoteTranslationPipeline {
         tts_speed: Option<f64>,
         multi_speaker_voices: Option<bool>,
         translation_terms: Option<Vec<TranslationTerm>>,
-    ) {
+    ) -> Option<String> {
         let mut g = self.inner.lock();
         let mut patch = serde_json::Map::new();
         patch.insert("type".to_string(), serde_json::Value::String("configure".to_string()));
-        let mut any = false;
         if let Some(s) = tts_speed {
             let clamped = clamp_tts_speed(s);
             if (clamped - g.controls.tts_speed).abs() > 1e-6 || g.controls.speed_override.is_some() {
                 g.controls.tts_speed = clamped;
                 g.controls.speed_override = None;
                 patch.insert("ttsSpeed".to_string(), serde_json::json!(clamped));
-                any = true;
             }
         }
         if let Some(m) = multi_speaker_voices {
             if m != g.controls.multi_speaker_voices {
                 g.controls.multi_speaker_voices = m;
                 patch.insert("multiSpeakerVoices".to_string(), serde_json::json!(m));
-                any = true;
             }
         }
+        let mut warn_on_save = false;
+        let mut standalone = None;
         if let Some(terms) = translation_terms {
-            if terms != g.controls.translation_terms {
-                g.controls.translation_terms = terms.clone();
-                patch.insert("translationTerms".to_string(), serde_json::json!(terms));
-                any = true;
+            warn_on_save = !terms.is_empty();
+            if terms != g.controls.translation_terms || g.glossary_skipped {
+                g.controls.translation_terms = terms;
+                if g.ws_tx.is_some() {
+                    patch.insert("translationTerms".to_string(), serde_json::json!(g.controls.translation_terms));
+                }
             }
         }
-        if any {
-            g.send_json(serde_json::Value::Object(patch));
+        let mut frame = serde_json::Value::Object(patch);
+        if frame.get("translationTerms").is_some() {
+            g.glossary_skipped = omit_oversized_glossary(&mut frame, g.supports_glossary);
+            if g.glossary_skipped {
+                if frame.as_object().unwrap().len() > 1 {
+                    let terms_frame = serde_json::json!({
+                        "type": "configure", "translationTerms": g.controls.translation_terms,
+                    });
+                    if terms_frame.to_string().len() <= LEGACY_MAX_PAYLOAD_BYTES {
+                        standalone = Some(terms_frame);
+                        g.glossary_skipped = false;
+                    }
+                }
+                if g.glossary_skipped && g.server_has_glossary {
+                    frame["translationTerms"] = serde_json::json!([]);
+                }
+            }
         }
+        for frame in std::iter::once(frame).chain(standalone) {
+            let has_terms = frame.get("translationTerms").and_then(|terms| terms.as_array())
+                .map(|terms| !terms.is_empty());
+            if frame.as_object().unwrap().len() > 1 && g.send_json(frame) {
+                if let Some(has_terms) = has_terms {
+                    g.server_has_glossary = has_terms;
+                }
+            }
+        }
+        if g.ready && warn_on_save && !g.supports_glossary {
+            if g.glossary_skipped {
+                return Some(SKIPPED_GLOSSARY_SAVE_WARNING.to_string());
+            }
+            if g.server_has_glossary {
+                return Some(UNVERIFIED_GLOSSARY_NOTICE.to_string());
+            }
+        }
+        None
     }
 
     pub fn send_audio_frame(&self, frame: Vec<u8>) {
@@ -222,7 +301,7 @@ impl RemoteTranslationPipeline {
     }
 
     pub async fn start(&self) -> Result<(), String> {
-        let (ws_url, start_payload) = {
+        let (ws_url, mut start_payload) = {
             let g = self.inner.lock();
             if g.ready {
                 return Ok(());
@@ -241,14 +320,11 @@ impl RemoteTranslationPipeline {
             if let Some(ov) = g.controls.speed_override {
                 payload["speedOverride"] = serde_json::json!(ov);
             }
-            if !g.controls.translation_terms.is_empty() {
-                payload["translationTerms"] = serde_json::json!(g.controls.translation_terms);
-            }
             g.emit_status("connecting");
             (url, payload)
         };
 
-        let (ws_stream, _) = tokio::time::timeout(
+        let (ws_stream, response) = tokio::time::timeout(
             Duration::from_secs(SETUP_DEADLINE_SECS),
             tokio_tungstenite::connect_async(&ws_url),
         )
@@ -258,10 +334,16 @@ impl RemoteTranslationPipeline {
 
         let (mut sink, mut stream) = ws_stream.split();
         let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<Message>();
-        let _ = ws_tx.send(Message::Text(start_payload.to_string().into()));
 
         {
             let mut g = self.inner.lock();
+            g.supports_glossary = supports_glossary(&response);
+            if !g.controls.translation_terms.is_empty() {
+                start_payload["translationTerms"] = serde_json::json!(g.controls.translation_terms);
+            }
+            g.glossary_skipped = omit_oversized_glossary(&mut start_payload, g.supports_glossary);
+            g.server_has_glossary = ws_tx.send(Message::Text(start_payload.to_string().into())).is_ok()
+                && start_payload.get("translationTerms").is_some();
             g.ws_tx = Some(ws_tx.clone());
         }
 
@@ -471,6 +553,7 @@ impl RemoteTranslationPipeline {
             }
             let still_active = g.ws_tx.is_some();
             g.ws_tx = None;
+            g.server_has_glossary = false;
             g.ready = false;
             g.emit_status("disconnected");
             if still_active && authenticated {
@@ -498,10 +581,182 @@ impl RemoteTranslationPipeline {
     pub fn stop(&self) {
         let mut g = self.inner.lock();
         g.ws_tx = None;
+        g.server_has_glossary = false;
         g.ready = false;
         if let Some((_, tx)) = g.pending_lang.take() {
             let _ = tx.send(Err("Translation stopped.".to_string()));
         }
         g.emit_status("disconnected");
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_tungstenite::tungstenite::{
+        handshake::server::{Request, Response},
+        protocol::WebSocketConfig,
+    };
+    use tokio_tungstenite::{accept_hdr_async_with_config, WebSocketStream};
+
+    pub(in crate::share) fn large_glossary() -> Vec<TranslationTerm> {
+        let terms: Vec<_> = (0..60)
+            .map(|i| TranslationTerm {
+                source: format!("glossary source term {i}"),
+                target: format!("glossary translated term {i}"),
+            })
+            .collect();
+        assert!(serde_json::to_vec(&terms).unwrap().len() > 2048);
+        terms
+    }
+
+    pub(in crate::share) async fn accept(listener: TcpListener, modern: bool) -> WebSocketStream<TcpStream> {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let config = WebSocketConfig::default().max_message_size(Some(if modern { 8192 } else { 2048 }));
+        accept_hdr_async_with_config(
+            tcp,
+            move |_: &Request, mut response: Response| {
+                if modern {
+                    response.headers_mut().insert("X-Translation-Glossary", "1".parse().unwrap());
+                }
+                Ok(response)
+            },
+            Some(config),
+        )
+        .await
+        .unwrap()
+    }
+
+    pub(in crate::share) async fn read_json(ws: &mut WebSocketStream<TcpStream>) -> serde_json::Value {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await.unwrap().unwrap().unwrap();
+        serde_json::from_str(msg.to_text().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn remote_glossary_compatibility_start_and_configure() {
+        for (modern, large) in [(false, false), (false, true), (true, true)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let mut terms = large_glossary();
+            if !large {
+                terms.truncate(1);
+            }
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+            let pipeline = RemoteTranslationPipeline::new(
+                ServerCredentials { origin, token: "test".into() },
+                SupportedLanguage::Vi,
+                RemoteRuntimeControls {
+                    tts_enabled: true,
+                    raw_passthrough: false,
+                    tts_speed: 1.0,
+                    multi_speaker_voices: false,
+                    speed_override: None,
+                    translation_terms: terms.clone(),
+                },
+                event_tx,
+            );
+            let server = tokio::spawn(async move {
+                let mut ws = accept(listener, modern).await;
+                let start = read_json(&mut ws).await;
+                ws.send(Message::Text(r#"{"type":"provider","status":"ready"}"#.into()))
+                    .await.unwrap();
+                let configure = read_json(&mut ws).await;
+                (start, configure)
+            });
+
+            pipeline.start().await.unwrap();
+            let PipelineEvent::Status(status) = event_rx.try_recv().unwrap() else { panic!("expected connecting status") };
+            assert_eq!(status.state, "connecting");
+            let PipelineEvent::Status(status) = event_rx.try_recv().unwrap() else { panic!("expected connected status") };
+            assert_eq!(status.state, "connected");
+            let skipped = !modern && large;
+            assert_eq!(status.message.as_deref(), if skipped {
+                Some(LEGACY_GLOSSARY_NOTICE)
+            } else {
+                (!modern).then_some(UNVERIFIED_GLOSSARY_NOTICE)
+            });
+            let mut updated = terms.clone();
+            updated[0].target.push_str(" updated");
+            let warning = pipeline.update_config(Some(1.2), None, Some(updated.clone()));
+            assert_eq!(warning.as_deref(), if skipped {
+                Some(SKIPPED_GLOSSARY_SAVE_WARNING)
+            } else {
+                (!modern).then_some(UNVERIFIED_GLOSSARY_NOTICE)
+            });
+            let (start, configure) = server.await.unwrap();
+            assert_eq!(start["type"], "start");
+            assert_eq!(configure["type"], "configure");
+            assert_eq!(configure["ttsSpeed"], 1.2);
+            if !skipped {
+                assert_eq!(start["translationTerms"], serde_json::json!(terms));
+                assert_eq!(configure["translationTerms"], serde_json::json!(updated));
+            } else {
+                assert!(start.get("translationTerms").is_none());
+                assert!(configure.get("translationTerms").is_none());
+            }
+            pipeline.stop();
+        }
+    }
+
+    #[tokio::test]
+    async fn headerless_live_glossary_clears_stale_terms_and_splits_near_limit_updates() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let small = vec![large_glossary().remove(0)];
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let pipeline = RemoteTranslationPipeline::new(
+            ServerCredentials { origin, token: "test".into() },
+            SupportedLanguage::Vi,
+            RemoteRuntimeControls {
+                tts_enabled: true,
+                raw_passthrough: false,
+                tts_speed: 1.0,
+                multi_speaker_voices: false,
+                speed_override: None,
+                translation_terms: small.clone(),
+            },
+            event_tx,
+        );
+        let mut near_limit = small.clone();
+        let terms_frame = |terms: &[TranslationTerm]| serde_json::json!({
+            "type": "configure", "translationTerms": terms,
+        });
+        near_limit[0].target.push_str(&"x".repeat(2048 - terms_frame(&small).to_string().len()));
+        let near_limit_frame = terms_frame(&near_limit);
+        assert_eq!(near_limit_frame.to_string().len(), 2048);
+        let server = tokio::spawn(async move {
+            let mut ws = accept(listener, false).await;
+            assert_eq!(read_json(&mut ws).await["translationTerms"], serde_json::json!(small));
+            ws.send(Message::Text(r#"{"type":"provider","status":"ready"}"#.into()))
+                .await.unwrap();
+            assert_eq!(read_json(&mut ws).await, serde_json::json!({
+                "type": "configure", "translationTerms": [],
+            }));
+            assert_eq!(read_json(&mut ws).await, serde_json::json!({
+                "type": "configure", "ttsSpeed": 1.2,
+            }));
+            assert_eq!(read_json(&mut ws).await, near_limit_frame);
+        });
+
+        pipeline.start().await.unwrap();
+        event_rx.try_recv().unwrap();
+        event_rx.try_recv().unwrap();
+        let oversized = large_glossary();
+        for _ in 0..2 {
+            assert_eq!(
+                pipeline.update_config(None, None, Some(oversized.clone())).as_deref(),
+                Some(SKIPPED_GLOSSARY_SAVE_WARNING),
+            );
+        }
+        assert_eq!(pipeline.inner.lock().controls.translation_terms, oversized);
+        assert!(event_rx.try_recv().is_err(), "Save warning should not also emit a status event");
+        assert_eq!(
+            pipeline.update_config(Some(1.2), None, Some(near_limit.clone())).as_deref(),
+            Some(UNVERIFIED_GLOSSARY_NOTICE),
+        );
+        server.await.unwrap();
+        pipeline.stop();
     }
 }
