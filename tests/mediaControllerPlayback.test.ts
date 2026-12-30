@@ -362,3 +362,172 @@ it('attenuates default translated voice gain (~-5 dB) and clamps Voice Volume up
   expect(translatedVolumePctToGain(5)).toBeCloseTo(translatedVolumePctToGain(10), 5);
   expect(translatedVolumePctToGain(150)).toBeCloseTo(1.0, 5);
 });
+
+it('flushes VideoDecoder when WKWebView holds <6 frames before frame #1 and never drops bufferPct back to 0%', async () => {
+  let fakeNow = 1000;
+  const origPerfNow = performance.now.bind(performance);
+  vi.spyOn(performance, 'now').mockImplementation(() => fakeNow);
+
+  const rafQueue: Array<() => void> = [];
+  vi.stubGlobal('requestAnimationFrame', (cb: () => void) => {
+    rafQueue.push(cb);
+    return rafQueue.length;
+  });
+  vi.stubGlobal('cancelAnimationFrame', () => {});
+
+  const closeFrame = vi.fn();
+  const drawImage = vi.fn();
+  const setVideoBufferingGate = vi.fn();
+  const emittedBufferPcts: number[] = [];
+
+  // Mock WKWebView-like VideoDecoder: buffers <6 frames silently on decode(), emits only on flush()
+  let pendingChunks: Array<{ timestamp: number }> = [];
+  let decoderOutputCb: ((f: VideoFrame) => void) | null = null;
+  const flushMock = vi.fn(async () => {
+    for (const ch of pendingChunks) {
+      decoderOutputCb?.({
+        timestamp: ch.timestamp,
+        displayWidth: 1280,
+        displayHeight: 720,
+        close: closeFrame,
+      } as unknown as VideoFrame);
+    }
+    pendingChunks = [];
+  });
+  const decodeMock = vi.fn((chunk: { timestamp: number }) => {
+    pendingChunks.push(chunk);
+  });
+
+  const controller = Object.assign(Object.create(MediaController.prototype), {
+    state: { platform: 'darwin', running: true, paused: false, playback: {} },
+    viewMode: 'cinema',
+    cinemaOpen: true,
+    nativeVideoActive: true,
+    captureRunId: 7,
+    renderRafId: null,
+    hasRenderedFirstFrame: false,
+    decoderNeedsKeyFrame: true,
+    fedFramesSinceDecoderReset: 0,
+    firstFedAtPerf: 0,
+    decodedFramesSinceDecoderReset: 0,
+    flushingForFirstFrame: false,
+    stageMode: 'buffering',
+    stageMessage: 'Syncing 2.69s lip-sync delay…',
+    bufferPct: 0,
+    lastEmittedBufferPct: 0,
+    decodedFrameQueue: [],
+    decodeStartTimes: new Map<number, number>(),
+    frameCapturePerfTimes: new Map<number, { capPerf: number; poppedDelayMs: number }>(),
+    videoCanvas: { width: 0, height: 0 },
+    videoCtx: { drawImage, clearRect: vi.fn() },
+    overlayLayout: { crop: { left: 0, top: 0, right: 0, bottom: 0 } },
+    nativeContentRect: null,
+    lastRenderedFrame: null,
+    delayQueue: {
+      queue: [{ chunk: { timestamp: 42000 }, capturedAtMs: 1000, isKeyFrame: true }],
+      get length() {
+        return this.queue.length;
+      },
+      getDelayMs: () => 2690,
+      bufferedSpanMs(nowMs: number) {
+        return this.queue.length === 0 ? 0 : Math.max(0, Math.round(nowMs - this.queue[0].capturedAtMs));
+      },
+      popDue(nowMs: number) {
+        if (this.queue.length === 0 || nowMs - this.queue[0].capturedAtMs < 2690) return [];
+        return [this.queue.shift()!];
+      },
+    },
+    videoDecoder: {
+      state: 'configured',
+      decodeQueueSize: 0,
+      decode: decodeMock,
+      flush: flushMock,
+      close: vi.fn(),
+    },
+    lipSyncMath: {
+      stepAutoDelay: () => 2690,
+      recordDecodeMs: vi.fn(),
+      recordVisualDelayMs: vi.fn(),
+    },
+    audioEngine: { setVideoBufferingGate },
+    isTauriStickyActive: () => false,
+    updateDelayTarget: vi.fn(),
+    updateSyncStatusTooltip: vi.fn(),
+    emitChange() {
+      if (this.stageMode === 'buffering') emittedBufferPcts.push(this.bufferPct);
+    },
+  });
+
+  // Wire decoder output callback using the real MediaController output semantics
+  decoderOutputCb = (decodedFrame: VideoFrame) => {
+    controller.decodedFramesSinceDecoderReset++;
+    const capInfo = controller.frameCapturePerfTimes.get(decodedFrame.timestamp);
+    controller.decodedFrameQueue.push({
+      frame: decodedFrame,
+      capPerf: capInfo?.capPerf ?? fakeNow,
+      poppedDelayMs: capInfo?.poppedDelayMs ?? 2690,
+      presentAtPerf: (capInfo?.capPerf ?? fakeNow) + (capInfo?.poppedDelayMs ?? 2690),
+    });
+  };
+
+  try {
+    controller.startRenderLoop(7);
+
+    // Mid-buffer (50%)
+    fakeNow = 2345;
+    rafQueue.shift()!();
+    expect(controller.bufferPct).toBe(50);
+
+    // Reach 99% -> popDue pops the single keyframe into VideoDecoder, emptying delayQueue!
+    fakeNow = 3660;
+    rafQueue.shift()!();
+    expect(decodeMock).toHaveBeenCalledTimes(1);
+    expect(controller.delayQueue.length).toBe(0);
+    expect(controller.bufferPct).toBeGreaterThanOrEqual(98);
+
+    // Next rAF 20ms later (before 60ms flush threshold): delayQueue is empty, bufferPct MUST NOT drop to 0%
+    fakeNow = 3680;
+    rafQueue.shift()!();
+    expect(controller.bufferPct).toBeGreaterThanOrEqual(98);
+    expect(emittedBufferPcts.every((p) => p > 0)).toBe(true);
+
+    // 70ms after first decode with 0 decoded frames -> triggers flush()!
+    fakeNow = 3730;
+    rafQueue.shift()!();
+    expect(flushMock).toHaveBeenCalledTimes(1);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Next rAF renders the flushed frame, switches to 'live', ungates audio, and marks decoderNeedsKeyFrame=true
+    fakeNow = 3750;
+    rafQueue.shift()!();
+    expect(controller.hasRenderedFirstFrame).toBe(true);
+    expect(controller.stageMode).toBe('live');
+    expect(drawImage).toHaveBeenCalledTimes(1);
+    expect(setVideoBufferingGate).toHaveBeenCalledWith(false);
+    expect(controller.decoderNeedsKeyFrame).toBe(true);
+  } finally {
+    vi.spyOn(performance, 'now').mockImplementation(origPerfNow);
+    vi.restoreAllMocks();
+  }
+});
+
+it('exits buffering cleanly when an unlocked native window capture closes unexpectedly (windowId=0)', () => {
+  const clearVideoFrames = vi.fn();
+  const showVideoStatus = vi.fn();
+  const controller = Object.assign(Object.create(MediaController.prototype), {
+    state: { running: true, paused: false },
+    nativeVideoActive: true,
+    youtubeRun: null,
+    lockedNativeWindowId: null,
+    clearVideoFrames,
+    showVideoStatus,
+  });
+
+  controller.handleLockedWindowClosed(0);
+  expect(controller.nativeVideoActive).toBe(false);
+  expect(clearVideoFrames).toHaveBeenCalledTimes(1);
+  expect(showVideoStatus).toHaveBeenCalledWith(
+    'Captured window closed or became unavailable. Translation is still running.'
+  );
+});

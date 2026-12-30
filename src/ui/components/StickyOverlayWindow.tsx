@@ -205,6 +205,10 @@ export const StickyOverlayWindow: React.FC = () => {
     let lastCodec = 'avc1.64002A';
     let needsKey = true;
     let drawnOnce = false;
+    let fedFramesSinceReset = 0;
+    let firstFedAtPerf = 0;
+    let decodedFramesSinceReset = 0;
+    let flushingForFirstFrame = false;
     let lastRenderedFrame: VideoFrame | null = null;
     const queue: StickyQueuedPacket[] = [];
     const decodedQueue: StickyDecodedItem[] = [];
@@ -251,6 +255,10 @@ export const StickyOverlayWindow: React.FC = () => {
       decodeStartTimes.clear();
       frameCapturePerfTimes.clear();
       needsKey = true;
+      fedFramesSinceReset = 0;
+      firstFedAtPerf = 0;
+      decodedFramesSinceReset = 0;
+      flushingForFirstFrame = false;
       nativePtsOffsetMs = null;
       lastNativePtsMs = -1;
       lastSmoothCapPerf = 0;
@@ -282,6 +290,10 @@ export const StickyOverlayWindow: React.FC = () => {
     const reconfigureDecoder = (codec: string, forceRecreate = false) => {
       lastCodec = codec;
       needsKey = true;
+      fedFramesSinceReset = 0;
+      firstFedAtPerf = 0;
+      decodedFramesSinceReset = 0;
+      flushingForFirstFrame = false;
       decodeStartTimes.clear();
       frameCapturePerfTimes.clear();
       clearDecodedQueue();
@@ -294,6 +306,7 @@ export const StickyOverlayWindow: React.FC = () => {
         }
         decoder = new VideoDecoder({
           output: (decodedFrame) => {
+            decodedFramesSinceReset++;
             const nowPerf = performance.now();
             const decodeStart = decodeStartTimes.get(decodedFrame.timestamp);
             if (decodeStart !== undefined) {
@@ -513,7 +526,7 @@ export const StickyOverlayWindow: React.FC = () => {
         }
         return;
       }
-      if (decoder.state !== 'configured') return;
+      if (decoder.state !== 'configured' || flushingForFirstFrame) return;
 
       if (decoder.decodeQueueSize >= 12) {
         if (decoder.decodeQueueSize >= 24) {
@@ -548,10 +561,40 @@ export const StickyOverlayWindow: React.FC = () => {
           evictOldest(decodeStartTimes, 480);
           evictOldest(frameCapturePerfTimes, 480);
           decoder.decode(item.chunk);
+          if (fedFramesSinceReset === 0) {
+            firstFedAtPerf = now;
+          }
+          fedFramesSinceReset++;
         } catch {
           reconfigureDecoder(lastCodec, true);
           break;
         }
+      }
+
+      const stallElapsedMs = fedFramesSinceReset > 0 ? now - firstFedAtPerf : 0;
+      if (
+        !drawnOnce &&
+        decoder &&
+        decoder.state === 'configured' &&
+        fedFramesSinceReset > 0 &&
+        decodedFramesSinceReset === 0 &&
+        !flushingForFirstFrame &&
+        ((queue.length === 0 && stallElapsedMs >= 60) || stallElapsedMs >= 250)
+      ) {
+        const activeDec = decoder;
+        flushingForFirstFrame = true;
+        void activeDec
+          .flush()
+          .catch(() => {
+            // Ignore flush abort if decoder was reset/closed concurrently
+          })
+          .finally(() => {
+            if (decoder !== activeDec) return;
+            flushingForFirstFrame = false;
+            needsKey = true;
+            fedFramesSinceReset = 0;
+            firstFedAtPerf = 0;
+          });
       }
     };
     rafId = requestAnimationFrame(tick);

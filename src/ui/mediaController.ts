@@ -141,6 +141,9 @@ class EncodedDelayQueue {
   private delayMs = 1550;
   private readonly maxBufferMs = 7000;
 
+  get length(): number {
+    return this.queue.length;
+  }
   getDelayMs(): number {
     return this.delayMs;
   }
@@ -412,6 +415,10 @@ export class MediaController {
   private youtubeRun: number | null = null;
   private youtubeGateAudio = false;
   private decoderNeedsKeyFrame = true;
+  private fedFramesSinceDecoderReset = 0;
+  private firstFedAtPerf = 0;
+  private decodedFramesSinceDecoderReset = 0;
+  private flushingForFirstFrame = false;
   private lastNativeCodec = 'avc1.64002A';
   private videoDecoder: VideoDecoder | null = null;
   private readonly decodedFrameQueue: DecodedVideoItem[] = [];
@@ -2326,6 +2333,10 @@ export class MediaController {
     this.lastNativePtsMs = -1;
     this.lastSmoothCapPerf = 0;
     this.decoderNeedsKeyFrame = true;
+    this.fedFramesSinceDecoderReset = 0;
+    this.firstFedAtPerf = 0;
+    this.decodedFramesSinceDecoderReset = 0;
+    this.flushingForFirstFrame = false;
     this.decodeStartTimes.clear();
     this.frameCapturePerfTimes.clear();
     while (this.decodedFrameQueue.length > 0) {
@@ -2504,6 +2515,10 @@ export class MediaController {
 
   private clearVideoFrames(): void {
     this.decoderNeedsKeyFrame = true;
+    this.fedFramesSinceDecoderReset = 0;
+    this.firstFedAtPerf = 0;
+    this.decodedFramesSinceDecoderReset = 0;
+    this.flushingForFirstFrame = false;
     this.audioEngine.setVideoBufferingGate(false);
     this.clearLastRenderedFrame();
     if (this.renderRafId !== null) {
@@ -2545,6 +2560,10 @@ export class MediaController {
 
   private reconfigureVideoDecoder(forceRecreate = false): void {
     this.decoderNeedsKeyFrame = true;
+    this.fedFramesSinceDecoderReset = 0;
+    this.firstFedAtPerf = 0;
+    this.decodedFramesSinceDecoderReset = 0;
+    this.flushingForFirstFrame = false;
     this.decodeStartTimes.clear();
     this.frameCapturePerfTimes.clear();
     while (this.decodedFrameQueue.length > 0) {
@@ -2659,8 +2678,18 @@ export class MediaController {
       if (!this.hasRenderedFirstFrame) {
         const span = this.delayQueue.bufferedSpanMs(now);
         const target = Math.max(1, this.delayQueue.getDelayMs());
-        const pct = Math.min(100, Math.round((span / target) * 100));
-        if (Math.abs(pct - this.lastEmittedBufferPct) >= 2 || pct === 100) {
+        const rawPct = Math.min(100, Math.round((span / target) * 100));
+        // Keep the buffering bar pinned at its high-water mark once due frames have been fed
+        // into VideoDecoder so emptying the delay queue on a static/low-fps source never snaps
+        // the progress bar from 100% back to 0%.
+        const pct =
+          this.fedFramesSinceDecoderReset > 0 || this.flushingForFirstFrame
+            ? Math.max(this.lastEmittedBufferPct, rawPct)
+            : rawPct;
+        if (
+          Math.abs(pct - this.lastEmittedBufferPct) >= 2 ||
+          (pct === 100 && this.lastEmittedBufferPct !== 100)
+        ) {
           this.lastEmittedBufferPct = pct;
           this.bufferPct = pct;
           this.stageMode = 'buffering';
@@ -2677,7 +2706,7 @@ export class MediaController {
         this.reconfigureVideoDecoder(true);
       }
 
-      if (this.videoDecoder && this.videoDecoder.state === 'configured') {
+      if (this.videoDecoder && this.videoDecoder.state === 'configured' && !this.flushingForFirstFrame) {
         if (this.videoDecoder.decodeQueueSize >= 12) {
           if (this.videoDecoder.decodeQueueSize >= 24) {
             this.reconfigureVideoDecoder(false);
@@ -2705,10 +2734,30 @@ export class MediaController {
               evictOldestMapEntries(this.decodeStartTimes, 480);
               evictOldestMapEntries(this.frameCapturePerfTimes, 480);
               this.videoDecoder.decode(item.chunk);
+              if (this.fedFramesSinceDecoderReset === 0) {
+                this.firstFedAtPerf = now;
+              }
+              this.fedFramesSinceDecoderReset++;
             } catch {
               this.reconfigureVideoDecoder(true);
               break;
             }
+          }
+
+          // macOS WKWebView's VideoDecoder holds up to 5 H.264 frames internally before emitting
+          // frame #1. When a static, paused, or occluded window delivers <6 frames, flush once so
+          // frame #1 renders immediately instead of stranding Cinema mode on the buffering screen.
+          const stallElapsedMs =
+            this.fedFramesSinceDecoderReset > 0 ? now - this.firstFedAtPerf : 0;
+          const shouldFlushFirstFrame =
+            !this.hasRenderedFirstFrame &&
+            this.videoDecoder &&
+            this.videoDecoder.state === 'configured' &&
+            this.fedFramesSinceDecoderReset > 0 &&
+            this.decodedFramesSinceDecoderReset === 0 &&
+            ((this.delayQueue.length === 0 && stallElapsedMs >= 60) || stallElapsedMs >= 250);
+          if (shouldFlushFirstFrame) {
+            this.flushDecoderForFirstFrame(runId);
           }
         }
       }
@@ -2729,9 +2778,29 @@ export class MediaController {
     this.renderRafId = requestAnimationFrame(tick);
   }
 
+  private flushDecoderForFirstFrame(runId: number): void {
+    const dec = this.videoDecoder;
+    if (!dec || dec.state !== 'configured' || this.flushingForFirstFrame) return;
+    this.flushingForFirstFrame = true;
+    void dec
+      .flush()
+      .catch(() => {
+        // Ignore flush abort if decoder was reset/closed concurrently
+      })
+      .finally(() => {
+        if (runId !== this.captureRunId || this.videoDecoder !== dec) return;
+        this.flushingForFirstFrame = false;
+        // WebCodecs requires a keyframe after flush() before accepting delta frames
+        this.decoderNeedsKeyFrame = true;
+        this.fedFramesSinceDecoderReset = 0;
+        this.firstFedAtPerf = 0;
+      });
+  }
+
   private createSharedVideoDecoder(): VideoDecoder {
     return new VideoDecoder({
       output: (decodedFrame: VideoFrame) => {
+        this.decodedFramesSinceDecoderReset++;
         const nowPerf = performance.now();
         const decodeStart = this.decodeStartTimes.get(decodedFrame.timestamp);
         if (decodeStart !== undefined) {
@@ -2884,6 +2953,16 @@ export class MediaController {
   }
 
   private handleLockedWindowClosed(windowId: number): void {
+    if (windowId === 0) {
+      if (!this.nativeVideoActive || this.youtubeRun !== null || !this.state?.running || this.state.paused) {
+        return;
+      }
+      this.nativeVideoActive = false;
+      this.lockedNativeWindowId = null;
+      this.clearVideoFrames();
+      this.showVideoStatus('Captured window closed or became unavailable. Translation is still running.');
+      return;
+    }
     if (
       this.lockedNativeWindowId !== windowId ||
       !this.selectedApp ||
@@ -3003,6 +3082,7 @@ export class MediaController {
       this.stageMode = 'buffering';
       this.bufferPct = 0;
       this.lastEmittedBufferPct = 0;
+      this.stageMessage = `Syncing ${(this.delayQueue.getDelayMs() / 1000).toFixed(2)}s lip-sync delay…`;
       this.emitChange();
       this.startRenderLoop(this.captureRunId);
     }

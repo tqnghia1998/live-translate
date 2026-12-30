@@ -101,6 +101,7 @@ final class AnnexBH264Encoder: @unchecked Sendable {
     }
 
     private var forceNextKeyFrame = false
+    private var lastEncodedEpochMs: Int64 = 0
 
     func requestKeyFrame() {
         pendingLock.lock()
@@ -119,7 +120,10 @@ final class AnnexBH264Encoder: @unchecked Sendable {
         if needForcedIdr { forceNextKeyFrame = false }
         pendingLock.unlock()
 
-        if needForcedIdr || idx % Int64(max(60, fps * 3)) == 0 {
+        let resumedAfterIdleGap = lastEncodedEpochMs > 0 && capturedEpochMs - lastEncodedEpochMs >= 800
+        lastEncodedEpochMs = capturedEpochMs
+
+        if needForcedIdr || resumedAfterIdleGap || idx % Int64(max(60, fps * 3)) == 0 {
             frameProps = [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary
         }
 

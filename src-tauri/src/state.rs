@@ -2816,7 +2816,7 @@ impl AppState {
                         }
                     }
                     NativeVideoEvent::Closed(_) => {
-                        let (same, notify_closed, sticky_running) = {
+                        let (same, notify_wid, sticky_running) = {
                             let mut g = st.core.lock();
                             let same = g.session_seq == seq && g.pause_seq == p_seq;
                             if same {
@@ -2824,9 +2824,18 @@ impl AppState {
                                 g.active_native_capture_window_id = None;
                                 g.latest_native_content_rect = None;
                             }
+                            let notify_wid = if same && g.running && !g.paused {
+                                if require_window && window_id.unwrap_or(0) > 0 {
+                                    window_id
+                                } else {
+                                    Some(0)
+                                }
+                            } else {
+                                None
+                            };
                             (
                                 same,
-                                same && g.running && !g.paused && require_window && window_id.unwrap_or(0) > 0,
+                                notify_wid,
                                 same && g.view_mode == "sticky" && g.running && !g.paused,
                             )
                         };
@@ -2835,10 +2844,8 @@ impl AppState {
                             if sticky_running {
                                 st.sync_sticky_overlay_tracking();
                             }
-                            if notify_closed {
-                                if let Some(wid) = window_id {
-                                    let _ = st.app.emit("video:windowClosed", wid);
-                                }
+                            if let Some(wid) = notify_wid {
+                                let _ = st.app.emit("video:windowClosed", wid);
                             }
                         }
                         break;
