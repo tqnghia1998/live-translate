@@ -11,7 +11,7 @@ description: Quick fixes for the most common setup, audio, and browser issues.
 
 ## Windows: Muting the app silences translation too
 
-Don't mute the app in Windows Volume Mixer — Windows stops sending audio to loopback capture when muted. Instead, route the app to a silent virtual audio device using `TRANSLATOR_NULL_ENDPOINT_ID` in `.env` (see [OS Permissions & Audio](/live-translate/docs/getting-started/os-permissions/)).
+Don't mute the app in Windows Volume Mixer — Windows stops sending audio to loopback capture when muted. Instead, route the app to a silent virtual audio device using `TRANSLATOR_NULL_ENDPOINT_ID` in `.env` (see [OS Permissions & Audio](/docs/getting-started/os-permissions/)).
 
 ## Chrome or Edge tabs aren't showing up
 

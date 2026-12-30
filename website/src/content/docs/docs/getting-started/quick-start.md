@@ -9,7 +9,7 @@ Prebuilt `.dmg` installers are available for **Apple Silicon Macs (M1–M4, macO
 
 1. Download the latest `Live-Translator-*-mac-arm64.dmg`.
 2. Open the `.dmg` and drag **Live Translator** into your **Applications** folder.
-3. Open **Live Translator** and paste your [Soniox API key](https://console.soniox.com) inside **Settings → Engine & Keys** (or paste a teammate's [Shared Room](/live-translate/docs/features/shared-rooms/) invite link — no key needed).
+3. Open **Live Translator** and paste your [Soniox API key](https://console.soniox.com) inside **Settings → Engine & Keys** (or paste a teammate's [Shared Room](/docs/features/shared-rooms/) invite link — no key needed).
 
 :::tip[First-time open on macOS]
 Because this open-source build is not notarized with a paid Apple Developer account yet, macOS may say it cannot verify the developer. Run this once in Terminal and reopen the app:

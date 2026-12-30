@@ -1,9 +1,46 @@
+import { readdir, readFile, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 
+// SITE_BASE hosts the site under a custom sub-path, e.g. SITE_BASE=/devtools/live-translate-app.
+// Unset, the site builds for GitHub Pages at /live-translate.
+const customBase = process.env.SITE_BASE?.trim();
+const base = (customBase ?? '/live-translate').replace(/\/+$/, '');
+
+// Astro prefixes its own assets and Starlight's links with `base`, but not
+// hand-written root-relative links in Markdown (`/docs/...`). Prefix those
+// in the built HTML so every page works under any configured sub-path.
+function prefixRootLinks() {
+  async function* htmlFiles(dir) {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory()) yield* htmlFiles(file);
+      else if (entry.name.endsWith('.html')) yield file;
+    }
+  }
+  return {
+    name: 'prefix-root-links',
+    hooks: {
+      'astro:build:done': async ({ dir }) => {
+        if (!base) return;
+        for await (const file of htmlFiles(fileURLToPath(dir))) {
+          const html = await readFile(file, 'utf8');
+          const next = html.replace(/(\s(?:href|src|poster)=")(\/(?!\/)[^"]*)"/g, (match, attr, url) =>
+            url === base || url.startsWith(`${base}/`) ? match : `${attr}${base}${url}"`,
+          );
+          if (next !== html) await writeFile(file, next);
+        }
+      },
+    },
+  };
+}
+
 export default defineConfig({
-  site: 'https://tqnghia1998.github.io',
-  base: '/live-translate',
+  ...(customBase ? {} : { site: 'https://tqnghia1998.github.io' }),
+  base: base || '/',
+  trailingSlash: 'always',
   integrations: [
     starlight({
       title: 'Live Translator',
@@ -62,5 +99,6 @@ export default defineConfig({
         },
       ],
     }),
+    prefixRootLinks(),
   ],
 });
