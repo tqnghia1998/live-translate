@@ -52,7 +52,7 @@ uniform sampler2D u_tex;
 in vec2 v_uv;
 out vec4 outColor;
 void main() {
-  outColor = texture(u_tex, v_uv);
+  outColor = vec4(texture(u_tex, v_uv).rgb, 1.0);
 }`;
 
 /**
@@ -93,8 +93,7 @@ export class VideoCanvasRenderer {
         antialias: false,
         depth: false,
         stencil: false,
-        preserveDrawingBuffer: false,
-        desynchronized: true,
+        preserveDrawingBuffer: true,
         powerPreference: 'high-performance',
       });
     } catch {

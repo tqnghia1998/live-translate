@@ -66,3 +66,29 @@ export function configureAnnexBDecoder(
   decoder.configure(buildAnnexBDecoderConfig(codec, false));
   return false;
 }
+
+/**
+ * Evicts expired packets older than `maxBufferMs` while preserving H.264 GOP integrity.
+ * Returns `true` when no newer keyframe exists in the buffer and the entire expired GOP had
+ * to be discarded, signaling the caller to set `needsKey = true` so orphan delta P-frames
+ * are never fed to WebCodecs.
+ */
+export function trimGopBufferOverflow<T extends { isKeyFrame: boolean }>(
+  queue: T[],
+  latestTimeMs: number,
+  maxBufferMs: number,
+  getTimeMs: (item: T) => number
+): boolean {
+  let droppedActiveGop = false;
+  while (queue.length > 2 && latestTimeMs - getTimeMs(queue[0]) > maxBufferMs) {
+    const nextKey = queue.findIndex((item, idx) => idx > 0 && item.isKeyFrame);
+    if (nextKey > 0) {
+      queue.splice(0, nextKey);
+    } else {
+      queue.length = 0;
+      droppedActiveGop = true;
+      break;
+    }
+  }
+  return droppedActiveGop;
+}

@@ -18,10 +18,9 @@ use crate::config::{
 };
 use crate::media_channel::MediaBroadcaster;
 use crate::overlay::{
-    apply_sticky_window_bounds, destroy_sticky_window, ensure_sticky_window,
+    apply_sticky_bounds_on_main_thread, destroy_sticky_window, ensure_sticky_window,
     get_all_display_metrics, get_cursor_screen_point, select_display_metrics,
-    set_latency_critical_activity, set_sticky_fullscreen_level, set_window_logical_bounds,
-    STICKY_WINDOW_LABEL,
+    set_latency_critical_activity, set_window_logical_bounds, STICKY_WINDOW_LABEL,
 };
 use crate::share::desktop_rooms::{DesktopRooms, RoomEvent};
 use crate::share::protocol::{validate_server_credentials, RoomInvite, ServerCredentials};
@@ -49,6 +48,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, LogicalSize, Manager};
@@ -248,6 +248,14 @@ pub struct CoreState {
     pub last_overlay_interactive: bool,
     pub last_overlay_fullscreen: bool,
     pub last_overlay_layout_json: String,
+    pub desired_overlay_visible: bool,
+    pub desired_overlay_bounds: Option<ScreenBox>,
+    pub desired_overlay_interactive: bool,
+    pub desired_overlay_fullscreen: bool,
+    pub desired_overlay_layout: Option<OverlayLayoutPayload>,
+    pub last_emitted_overlay_layout_json: String,
+    pub pending_hide_main_for_sticky: bool,
+    pub main_window_focused: bool,
     pub sticky_hover_peeking: bool,
     pub sticky_peek_outside_since_ms: i64,
     pub sticky_top_bar_hovered: bool,
@@ -261,7 +269,82 @@ pub struct CoreState {
     pub raw_pass_batch: RawPassBatch,
 }
 
+#[derive(Debug, Clone)]
+struct StickyOverlayReconcileDiff {
+    want_visible: bool,
+    bounds_to_apply: Option<ScreenBox>,
+    level_to_apply: Option<bool>,
+    interactive_to_apply: Option<bool>,
+    need_show: bool,
+    need_hide: bool,
+    hide_main: bool,
+    layout_to_emit: Option<OverlayLayoutPayload>,
+}
+
 impl CoreState {
+    fn take_sticky_reconcile_diff(&mut self, force_hide: bool) -> StickyOverlayReconcileDiff {
+        let want_vis = self.desired_overlay_visible && self.desired_overlay_bounds.is_some();
+        let mut bounds_to_apply = None;
+        let mut level_to_apply = None;
+        let mut interactive_to_apply = None;
+        let mut need_show = false;
+        let mut need_hide = false;
+        let mut hide_main = false;
+
+        if want_vis {
+            let b = self.desired_overlay_bounds.unwrap();
+            if self.last_overlay_interactive != self.desired_overlay_interactive {
+                self.last_overlay_interactive = self.desired_overlay_interactive;
+                interactive_to_apply = Some(self.desired_overlay_interactive);
+            }
+            if self.last_overlay_fullscreen != self.desired_overlay_fullscreen {
+                self.last_overlay_fullscreen = self.desired_overlay_fullscreen;
+                level_to_apply = Some(self.desired_overlay_fullscreen);
+            }
+            if self.last_overlay_bounds != Some(b) {
+                self.last_overlay_bounds = Some(b);
+                bounds_to_apply = Some(b);
+            }
+            if !self.last_overlay_visible {
+                self.last_overlay_visible = true;
+                need_show = true;
+            }
+            if self.pending_hide_main_for_sticky {
+                self.pending_hide_main_for_sticky = false;
+                self.main_window_focused = false;
+                hide_main = true;
+            }
+        } else {
+            let was_vis = self.last_overlay_visible;
+            self.last_overlay_visible = false;
+            self.last_overlay_interactive = false;
+            self.pending_hide_main_for_sticky = false;
+            if was_vis || force_hide {
+                need_hide = true;
+            }
+        }
+
+        let layout_to_emit = if !self.last_overlay_layout_json.is_empty()
+            && self.last_emitted_overlay_layout_json != self.last_overlay_layout_json
+        {
+            self.last_emitted_overlay_layout_json = self.last_overlay_layout_json.clone();
+            self.desired_overlay_layout.clone()
+        } else {
+            None
+        };
+
+        StickyOverlayReconcileDiff {
+            want_visible: want_vis,
+            bounds_to_apply,
+            level_to_apply,
+            interactive_to_apply,
+            need_show,
+            need_hide,
+            hide_main,
+            layout_to_emit,
+        }
+    }
+
     pub fn soniox_endpoint_config(&self) -> SonioxEndpointConfig {
         SonioxEndpointConfig {
             api_key: self.settings.api_key.clone(),
@@ -431,6 +514,7 @@ pub struct AppState {
     pub window_tracker: Arc<NativeWindowTracker>,
     pub youtube: YoutubeCapture,
     pub rooms: DesktopRooms,
+    pub sticky_apply_seq: Arc<AtomicU64>,
     pub is_dev: bool,
 }
 
@@ -505,6 +589,14 @@ impl AppState {
             last_overlay_interactive: false,
             last_overlay_fullscreen: false,
             last_overlay_layout_json: String::new(),
+            desired_overlay_visible: false,
+            desired_overlay_bounds: None,
+            desired_overlay_interactive: false,
+            desired_overlay_fullscreen: false,
+            desired_overlay_layout: None,
+            last_emitted_overlay_layout_json: String::new(),
+            pending_hide_main_for_sticky: false,
+            main_window_focused: false,
             sticky_hover_peeking: false,
             sticky_peek_outside_since_ms: 0,
             sticky_top_bar_hovered: false,
@@ -559,6 +651,7 @@ impl AppState {
             window_tracker: Arc::new(NativeWindowTracker::new()),
             youtube: YoutubeCapture::new(YOUTUBE_BRIDGE_PORT),
             rooms,
+            sticky_apply_seq: Arc::new(AtomicU64::new(0)),
             is_dev: cfg!(debug_assertions),
         };
 
@@ -2187,6 +2280,21 @@ impl AppState {
         }
     }
 
+    pub fn set_main_window_focused(&self, focused: bool) {
+        let should_update = {
+            let mut g = self.core.lock();
+            if g.main_window_focused == focused {
+                false
+            } else {
+                g.main_window_focused = focused;
+                g.view_mode == "sticky" && g.running && g.has_shown_overlay_this_run
+            }
+        };
+        if should_update {
+            self.update_sticky_overlay();
+        }
+    }
+
     pub fn update_sticky_overlay(&self) {
         let now = chrono::Utc::now().timestamp_millis();
         // Fetch monitor bounds BEFORE acquiring `self.core.lock()` — on macOS,
@@ -2203,14 +2311,9 @@ impl AppState {
         };
 
         let (
-            should_track,
-            native_sticky,
-            layout,
-            floating_fallback,
-            top_bar_visible,
-            interactive,
-            content_cropped,
-            should_hide_main,
+            want_visible,
+            need_keyframe_on_show,
+            apply_seq,
         ) = {
             let mut g = self.core.lock();
             let should_track = g.view_mode == "sticky" && g.running;
@@ -2218,6 +2321,11 @@ impl AppState {
 
             let layout = if !should_track {
                 crate::video::sticky_math::StickyOverlayLayout::hidden(false)
+            } else if g.has_shown_overlay_this_run && g.main_window_focused {
+                // User reopened/focused the main Live Translator window while staying in Sticky mode:
+                // temporarily yield the always-on-top overlay so it never floats over the main window
+                // or Settings dialog, without exiting Sticky mode.
+                crate::video::sticky_math::StickyOverlayLayout::hidden(true)
             } else if native_sticky {
                 let tracked_slice = g.latest_tracked_windows.as_deref();
                 let matched_win = tracked_slice.and_then(|list| {
@@ -2318,118 +2426,112 @@ impl AppState {
                     r.left > 0.01 || r.top > 0.05 || r.right < 0.99 || r.bottom < 0.99
                 });
 
-            let mut should_hide_main = false;
             if layout.visible && !g.has_shown_overlay_this_run {
                 g.has_shown_overlay_this_run = true;
-                should_hide_main = true;
+                g.pending_hide_main_for_sticky = true;
             }
 
-            (
-                should_track,
-                native_sticky,
-                layout,
-                floating_fallback,
+            let effective_visible = layout.visible || floating_bar_only;
+            let effective_bounds = if layout.visible {
+                layout.bounds
+            } else {
+                floating_fallback.map(|(b, _)| b)
+            };
+            let effective_fullscreen = if layout.visible {
+                layout.is_fullscreen
+            } else {
+                floating_fallback.is_some_and(|(_, fs)| fs)
+            };
+            let want_visible = should_track && effective_visible && effective_bounds.is_some();
+            let prev_desired_visible = g.desired_overlay_visible;
+            let need_keyframe_on_show = want_visible && !floating_bar_only && !prev_desired_visible;
+
+            let payload = OverlayLayoutPayload {
+                visible: effective_visible,
+                occluded: layout.occluded,
+                crop: layout.crop,
+                hover_peeking: layout.hover_peeking,
                 top_bar_visible,
-                interactive,
+                floating_bar_only,
+                is_fullscreen: effective_fullscreen,
+                window_attached: native_sticky && layout.visible && !layout.is_fullscreen,
                 content_cropped,
-                should_hide_main,
-            )
+            };
+            if let Ok(json) = serde_json::to_string(&payload) {
+                g.last_overlay_layout_json = json;
+            }
+            g.desired_overlay_visible = want_visible;
+            g.desired_overlay_bounds = if want_visible { effective_bounds } else { None };
+            g.desired_overlay_interactive = want_visible && interactive;
+            g.desired_overlay_fullscreen = want_visible && effective_fullscreen;
+            g.desired_overlay_layout = Some(payload);
+
+            // Bump generation token under `core.lock()` so concurrent callers
+            // (window-tracker, YouTube geometry, cursor poll, commands) can never
+            // apply a stale `show()` or stale `overlay:layout` after a newer occlusion `hide()`.
+            let seq = self.sticky_apply_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            (want_visible, need_keyframe_on_show, seq)
         };
 
-        let floating_bar_only = floating_fallback.is_some();
-        let effective_visible = layout.visible || floating_bar_only;
-        let effective_bounds = if layout.visible {
-            layout.bounds
-        } else {
-            floating_fallback.map(|(b, _)| b)
-        };
-        let effective_fullscreen = if layout.visible {
-            layout.is_fullscreen
-        } else {
-            floating_fallback.is_some_and(|(_, fs)| fs)
-        };
+        if need_keyframe_on_show {
+            // Re-entering visibility after occlusion/hide: gate media channel on an IDR keyframe
+            // and request one immediately so Sticky never decodes orphan delta frames.
+            self.media.require_video_keyframe();
+            self.native_video.request_keyframe();
+            self.youtube.request_keyframe();
+        }
 
-        if should_track && effective_visible {
-            if let Some(b) = effective_bounds {
-                if let Ok(overlay_win) = ensure_sticky_window(&self.app) {
-                    let (need_interactive, need_fs_level, moved, need_show) = {
-                        let mut g = self.core.lock();
-                        let ni = g.last_overlay_interactive != interactive;
-                        if ni {
-                            g.last_overlay_interactive = interactive;
-                        }
-                        let nf = g.last_overlay_fullscreen != effective_fullscreen;
-                        if nf {
-                            g.last_overlay_fullscreen = effective_fullscreen;
-                        }
-                        let mv = g.last_overlay_bounds != Some(b);
-                        if mv {
-                            g.last_overlay_bounds = Some(b);
-                        }
-                        let ns = !g.last_overlay_visible;
-                        g.last_overlay_visible = true;
-                        (ni, nf, mv, ns)
-                    };
-                    if need_interactive {
-                        let _ = overlay_win.set_ignore_cursor_events(!interactive);
+        // Create the overlay window outside `run_on_main_thread` (Tauri's `CreateWindow` blocks on
+        // the main thread) with `visible(false)`; the reconciler below decides whether to show it.
+        if want_visible && self.app.get_webview_window(STICKY_WINDOW_LABEL).is_none() {
+            let _ = ensure_sticky_window(&self.app);
+        }
+
+        self.schedule_sticky_overlay_reconcile(apply_seq, false);
+    }
+
+    /// Reconciles the native `sticky-overlay` window and `overlay:layout` IPC event on the
+    /// AppKit/UI main thread in strict generation order, dropping superseded bursts.
+    fn schedule_sticky_overlay_reconcile(&self, seq: u64, force_hide: bool) {
+        let st = self.clone();
+        let _ = self.app.run_on_main_thread(move || {
+            if st.sticky_apply_seq.load(Ordering::Acquire) != seq {
+                return;
+            }
+            let diff = st.core.lock().take_sticky_reconcile_diff(force_hide);
+
+            if let Some(overlay_win) = st.app.get_webview_window(STICKY_WINDOW_LABEL) {
+                if diff.want_visible {
+                    if let Some(inter) = diff.interactive_to_apply {
+                        let _ = overlay_win.set_ignore_cursor_events(!inter);
                     }
-                    if need_fs_level {
-                        set_sticky_fullscreen_level(&overlay_win, effective_fullscreen);
+                    if diff.bounds_to_apply.is_some() || diff.level_to_apply.is_some() {
+                        apply_sticky_bounds_on_main_thread(
+                            &overlay_win,
+                            diff.bounds_to_apply,
+                            diff.level_to_apply,
+                        );
                     }
-                    if moved {
-                        apply_sticky_window_bounds(&overlay_win, b);
-                    }
-                    if need_show {
+                    if diff.need_show {
                         let _ = overlay_win.show();
                     }
-                    if should_hide_main {
-                        if let Some(main_win) = self.app.get_webview_window("main") {
+                    if diff.hide_main {
+                        if let Some(main_win) = st.app.get_webview_window("main") {
                             let _ = main_win.hide();
                         }
                     }
-                }
-            }
-        } else {
-            let need_hide = {
-                let mut g = self.core.lock();
-                let was_vis = g.last_overlay_visible;
-                g.last_overlay_visible = false;
-                g.last_overlay_interactive = false;
-                was_vis
-            };
-            if let Some(overlay_win) = self.app.get_webview_window(STICKY_WINDOW_LABEL) {
-                if need_hide || overlay_win.is_visible().unwrap_or(true) {
+                } else if diff.need_hide {
                     let _ = overlay_win.set_ignore_cursor_events(true);
                     let _ = overlay_win.hide();
                 }
             }
-        }
 
-        let payload = OverlayLayoutPayload {
-            visible: effective_visible,
-            occluded: layout.occluded,
-            crop: layout.crop,
-            hover_peeking: layout.hover_peeking,
-            top_bar_visible,
-            floating_bar_only,
-            is_fullscreen: effective_fullscreen,
-            window_attached: native_sticky && layout.visible && !layout.is_fullscreen,
-            content_cropped,
-        };
-        if let Ok(json) = serde_json::to_string(&payload) {
-            let emit = {
-                let mut g = self.core.lock();
-                if g.last_overlay_layout_json != json {
-                    g.last_overlay_layout_json = json;
-                    true
-                } else {
-                    false
-                }
-            };
-            if emit {
-                let _ = self.app.emit_to(STICKY_WINDOW_LABEL, "overlay:layout", &payload);
+            if let Some(payload) = diff.layout_to_emit {
+                let _ = st
+                    .app
+                    .emit_to(STICKY_WINDOW_LABEL, "overlay:layout", &payload);
             }
-        }
+        });
     }
 
     pub fn sync_sticky_overlay_tracking(&self) {
@@ -2487,30 +2589,6 @@ impl AppState {
             self.youtube.request_keyframe();
         }
         self.window_tracker.stop();
-        {
-            let mut g = self.core.lock();
-            g.last_tracked_target_key.clear();
-            g.latest_tracked_windows = None;
-            g.last_full_visible_bounds = None;
-            g.last_overlay_bounds = None;
-            g.last_overlay_visible = false;
-            g.has_shown_overlay_this_run = false;
-            g.last_video_visible_at_ms = 0;
-            g.sticky_hover_peeking = false;
-            g.sticky_peek_outside_since_ms = 0;
-            g.sticky_top_bar_hovered = false;
-            g.sticky_top_bar_outside_since_ms = 0;
-            g.sticky_intro_until_ms = 0;
-            g.last_overlay_interactive = false;
-            g.last_overlay_fullscreen = false;
-        }
-        if destroy {
-            self.media.unregister(STICKY_WINDOW_LABEL);
-            destroy_sticky_window(&self.app);
-        } else if let Some(win) = self.app.get_webview_window(STICKY_WINDOW_LABEL) {
-            let _ = win.set_ignore_cursor_events(true);
-            let _ = win.hide();
-        }
         let payload = OverlayLayoutPayload {
             visible: false,
             occluded: false,
@@ -2522,13 +2600,42 @@ impl AppState {
             window_attached: false,
             content_cropped: false,
         };
-        if let Ok(json) = serde_json::to_string(&payload) {
+        let hidden_json = serde_json::to_string(&payload).unwrap_or_default();
+        let apply_seq = {
             let mut g = self.core.lock();
-            if g.last_overlay_layout_json != json {
-                g.last_overlay_layout_json = json;
-                drop(g);
-                let _ = self.app.emit_to(STICKY_WINDOW_LABEL, "overlay:layout", &payload);
+            g.last_tracked_target_key.clear();
+            g.latest_tracked_windows = None;
+            g.last_full_visible_bounds = None;
+            g.desired_overlay_visible = false;
+            g.desired_overlay_bounds = None;
+            g.desired_overlay_interactive = false;
+            g.desired_overlay_fullscreen = false;
+            g.desired_overlay_layout = Some(payload);
+            g.pending_hide_main_for_sticky = false;
+            g.has_shown_overlay_this_run = false;
+            g.last_video_visible_at_ms = 0;
+            g.sticky_hover_peeking = false;
+            g.sticky_peek_outside_since_ms = 0;
+            g.sticky_top_bar_hovered = false;
+            g.sticky_top_bar_outside_since_ms = 0;
+            g.sticky_intro_until_ms = 0;
+            if !hidden_json.is_empty() {
+                g.last_overlay_layout_json = hidden_json;
             }
+            if destroy {
+                g.last_overlay_bounds = None;
+                g.last_overlay_visible = false;
+                g.last_overlay_interactive = false;
+                g.last_overlay_fullscreen = false;
+                g.last_emitted_overlay_layout_json.clear();
+            }
+            self.sticky_apply_seq.fetch_add(1, Ordering::AcqRel) + 1
+        };
+        if destroy {
+            self.media.unregister(STICKY_WINDOW_LABEL);
+            destroy_sticky_window(&self.app);
+        } else {
+            self.schedule_sticky_overlay_reconcile(apply_seq, true);
         }
     }
 
@@ -3077,5 +3184,164 @@ impl AppState {
     pub fn get_default_tts_speed(&self) -> f64 {
         let s = self.core.lock().settings.tts_speed;
         if s.is_finite() { s } else { DEFAULT_TTS_SPEED }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_core_state() -> CoreState {
+        CoreState {
+            settings: PersistedSettings::default(),
+            target_language: SupportedLanguage::En,
+            server_credentials: None,
+            use_server: false,
+            engine_mode: "local".to_string(),
+            configured_room_invite: None,
+            configured_room_languages: Vec::new(),
+            active_run_mode: None,
+            starting_personal: false,
+            running: true,
+            paused: false,
+            pause_transitioning: false,
+            switching_app: false,
+            session_seq: 1,
+            pause_seq: 1,
+            switch_app_seq: 0,
+            lang_switch_seq: 0,
+            selected_pid: Some(1000),
+            selected_app_name: Some("Google Chrome".to_string()),
+            connection_state: "connected".to_string(),
+            current_tap_format: None,
+            latest_telemetry: None,
+            playback: PlaybackController::default(),
+            cinema_original_voice: false,
+            pinned: false,
+            view_mode: "sticky".to_string(),
+            sync_mode_enabled: true,
+            compact_bounds: (720.0, 300.0),
+            cinema_bounds: None,
+            hardware_tier: "high".to_string(),
+            resource_dir: None,
+            app_icon_cache: HashMap::new(),
+            youtube_run_id: Some(1),
+            youtube_pid: Some(1000),
+            active_native_capture_pid: None,
+            active_native_capture_window_id: None,
+            latest_native_content_rect: None,
+            latest_browser_geometry: None,
+            latest_tracked_windows: None,
+            last_tracked_target_key: String::new(),
+            last_overlay_bounds: None,
+            last_full_visible_bounds: None,
+            last_overlay_visible: false,
+            last_overlay_interactive: false,
+            last_overlay_fullscreen: false,
+            last_overlay_layout_json: String::new(),
+            desired_overlay_visible: false,
+            desired_overlay_bounds: None,
+            desired_overlay_interactive: false,
+            desired_overlay_fullscreen: false,
+            desired_overlay_layout: None,
+            last_emitted_overlay_layout_json: String::new(),
+            pending_hide_main_for_sticky: false,
+            main_window_focused: false,
+            sticky_hover_peeking: false,
+            sticky_peek_outside_since_ms: 0,
+            sticky_top_bar_hovered: false,
+            sticky_top_bar_outside_since_ms: 0,
+            sticky_intro_until_ms: 0,
+            has_shown_overlay_this_run: false,
+            last_video_visible_at_ms: 0,
+            last_auto_follow_tab_at_ms: 0,
+            pipeline: None,
+            pipeline_generation: 0,
+            raw_pass_batch: RawPassBatch {
+                chunks: Vec::new(),
+                last_flush_ms: 0,
+            },
+        }
+    }
+
+    fn make_layout(visible: bool, occluded: bool) -> OverlayLayoutPayload {
+        OverlayLayoutPayload {
+            visible,
+            occluded,
+            crop: FULL_CROP,
+            hover_peeking: false,
+            top_bar_visible: false,
+            floating_bar_only: false,
+            is_fullscreen: false,
+            window_attached: false,
+            content_cropped: false,
+        }
+    }
+
+    #[test]
+    fn sticky_reconciler_coalesces_bursts_and_never_resurrects_window_after_occlusion() {
+        let mut core = test_core_state();
+        let seq = AtomicU64::new(0);
+        let bounds = ScreenBox {
+            x: 160.0,
+            y: 120.0,
+            width: 1280.0,
+            height: 720.0,
+        };
+
+        // Step 1: Sticky becomes visible for the first time (marks main window hide pending)
+        let vis_payload = make_layout(true, false);
+        core.desired_overlay_visible = true;
+        core.desired_overlay_bounds = Some(bounds);
+        core.desired_overlay_layout = Some(vis_payload.clone());
+        core.last_overlay_layout_json = serde_json::to_string(&vis_payload).unwrap();
+        core.pending_hide_main_for_sticky = true;
+        let seq1 = seq.fetch_add(1, Ordering::AcqRel) + 1;
+
+        // Step 2: Before main thread runs seq1, bounds shift slightly (seq2) -> seq1 is skipped,
+        // yet pending_hide_main_for_sticky + need_show + new bounds are ALL preserved for seq2!
+        let bounds2 = ScreenBox { x: 164.0, ..bounds };
+        core.desired_overlay_bounds = Some(bounds2);
+        let seq2 = seq.fetch_add(1, Ordering::AcqRel) + 1;
+
+        assert_ne!(seq.load(Ordering::Acquire), seq1);
+        assert_eq!(seq.load(Ordering::Acquire), seq2);
+        let d2 = core.take_sticky_reconcile_diff(false);
+        assert!(d2.want_visible);
+        assert!(d2.need_show);
+        assert!(d2.hide_main);
+        assert_eq!(d2.bounds_to_apply, Some(bounds2));
+        assert_eq!(d2.layout_to_emit.as_ref().map(|p| (p.visible, p.occluded)), Some((true, false)));
+
+        // Step 3: Race! Chrome windows.onFocusChanged sends visible=true (seq3), then 1ms later
+        // window_tracker reports Space App Vibing occluding Chrome (seq4).
+        let seq3 = seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let occ_payload = make_layout(false, true);
+        core.desired_overlay_visible = false;
+        core.desired_overlay_bounds = None;
+        core.desired_overlay_layout = Some(occ_payload.clone());
+        core.last_overlay_layout_json = serde_json::to_string(&occ_payload).unwrap();
+        let seq4 = seq.fetch_add(1, Ordering::AcqRel) + 1;
+
+        // Superseded seq3 does NOT run; only seq4 runs and MUST hide the window + emit occluded=true
+        assert_ne!(seq.load(Ordering::Acquire), seq3);
+        assert_eq!(seq.load(Ordering::Acquire), seq4);
+        let d4 = core.take_sticky_reconcile_diff(false);
+        assert!(!d4.want_visible);
+        assert!(!d4.need_show);
+        assert!(d4.need_hide);
+        assert_eq!(d4.layout_to_emit.as_ref().map(|p| (p.visible, p.occluded)), Some((false, true)));
+        assert!(!core.last_overlay_visible);
+
+        // Step 4: Un-occlude -> cleanly transitions back to visible=true with need_show=true
+        core.desired_overlay_visible = true;
+        core.desired_overlay_bounds = Some(bounds2);
+        core.desired_overlay_layout = Some(vis_payload.clone());
+        core.last_overlay_layout_json = serde_json::to_string(&vis_payload).unwrap();
+        let d5 = core.take_sticky_reconcile_diff(false);
+        assert!(d5.want_visible);
+        assert!(d5.need_show);
+        assert!(!d5.need_hide);
+        assert_eq!(d5.layout_to_emit.as_ref().map(|p| (p.visible, p.occluded)), Some((true, false)));
     }
 }

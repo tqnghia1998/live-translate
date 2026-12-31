@@ -35,6 +35,7 @@ import {
   configureAnnexBDecoder,
   DECODE_LEAD_MS,
   MAX_DECODED_QUEUE,
+  trimGopBufferOverflow,
 } from '../videoDecoderConfig';
 import { OVERLAY_STYLES } from './StickyOverlay';
 
@@ -161,6 +162,7 @@ export const StickyOverlayWindow: React.FC = () => {
   const videoDelayMsRef = useRef<number>(DEFAULT_MIRROR.videoDelayMs);
   const redrawLastFrameRef = useRef<(() => void) | null>(null);
   const wakeRenderLoopRef = useRef<(() => void) | null>(null);
+  const onHiddenOrOccludedRef = useRef<(() => void) | null>(null);
   mirrorRef.current = mirror;
 
   useEffect(() => {
@@ -186,6 +188,8 @@ export const StickyOverlayWindow: React.FC = () => {
       }
       if (layout.visible && !layout.occluded && !layout.floatingBarOnly) {
         wakeRenderLoopRef.current?.();
+      } else {
+        onHiddenOrOccludedRef.current?.();
       }
       redrawLastFrameRef.current?.();
     });
@@ -297,8 +301,19 @@ export const StickyOverlayWindow: React.FC = () => {
       lastNativePtsMs = -1;
       lastSmoothCapPerf = 0;
       if (resetDrawn) {
-        drawnOnce = false;
+        if (drawnOnce) {
+          drawnOnce = false;
+          setHasDrawnFrame(false);
+        }
+        cachedRenderer?.clear();
+        if (cachedCtx && cachedCtxCanvas && cachedCtxCanvas.width > 0 && cachedCtxCanvas.height > 0) {
+          cachedCtx.clearRect(0, 0, cachedCtxCanvas.width, cachedCtxCanvas.height);
+        }
       }
+    };
+
+    onHiddenOrOccludedRef.current = () => {
+      resetPipelineBuffers(true);
     };
 
     const drawFrame = (frame: VideoFrame) => {
@@ -455,7 +470,12 @@ export const StickyOverlayWindow: React.FC = () => {
         resetPipelineBuffers(true);
         return;
       }
-      if (hasMirrorStateRef.current && m.overlayLayout.occluded) {
+      if (hasMirrorStateRef.current && (!m.overlayLayout.visible || m.overlayLayout.occluded)) {
+        // Purge queued pre-occlude packets immediately so post-occlude delta frames can
+        // never splice onto a stale GOP and cause H.264 macroblock corruption.
+        if (queue.length > 0 || decodedQueue.length > 0 || lastRenderedFrame !== null || drawnOnce || !needsKey) {
+          resetPipelineBuffers(true);
+        }
         return;
       }
       let packetCodec: string | undefined;
@@ -505,10 +525,8 @@ export const StickyOverlayWindow: React.FC = () => {
         data: pkt.data,
       });
       queue.push({ chunk, capturedAtPerf: smoothCapPerf, isKeyFrame: pkt.isKeyFrame, codec: packetCodec });
-      while (queue.length > 2 && smoothCapPerf - queue[0].capturedAtPerf > MAX_BUFFER_MS) {
-        const nextKey = queue.findIndex((item, idx) => idx > 0 && item.isKeyFrame);
-        if (nextKey > 0) queue.splice(0, nextKey);
-        else queue.shift();
+      if (trimGopBufferOverflow(queue, smoothCapPerf, MAX_BUFFER_MS, (item) => item.capturedAtPerf)) {
+        needsKey = true;
       }
       wakeRenderLoopRef.current?.();
     });
@@ -536,14 +554,9 @@ export const StickyOverlayWindow: React.FC = () => {
         return;
       }
       if (hiddenOrOccluded) {
-        if (!m.overlayLayout.visible && !m.overlayLayout.occluded) {
-          // Overlay exited Sticky mode or stopped — discard queued packets and sleep rAF until re-entry
-          resetPipelineBuffers(true);
-        } else {
-          clearDecodedQueue();
-          clearLastRenderedFrame();
-          needsKey = true;
-        }
+        // Always discard queued packets & hide canvas on hide OR occlusion so resuming
+        // stays transparent until a fresh IDR keyframe actually draws (zero black flash or datamosh).
+        resetPipelineBuffers(true);
         return;
       }
       rafId = requestAnimationFrame(tick);
@@ -685,6 +698,7 @@ export const StickyOverlayWindow: React.FC = () => {
       disposed = true;
       redrawLastFrameRef.current = null;
       wakeRenderLoopRef.current = null;
+      onHiddenOrOccludedRef.current = null;
       if (rafId !== 0) {
         cancelAnimationFrame(rafId);
         rafId = 0;
@@ -721,7 +735,11 @@ export const StickyOverlayWindow: React.FC = () => {
   } = mirror;
 
   const barOnly = Boolean(overlayLayout.floatingBarOnly);
-  const isLive = (stageMode === 'live' || hasDrawnFrame) && !paused && !barOnly;
+  const layoutVisible = !hasDirectLayoutRef.current || (overlayLayout.visible && !overlayLayout.occluded);
+  // Keep canvas transparent (opacity: 0) until Sticky has actually drawn its first decoded frame
+  // so the initial ~1.5-2s lip-sync buffer never paints a black rectangle over the video.
+  const canvasLive = hasDrawnFrame && !paused && !barOnly && layoutVisible;
+  const subtitlesLive = (stageMode === 'live' || hasDrawnFrame) && !paused && !barOnly && layoutVisible;
   const hasSubtitles = Boolean(sourceCaption || translatedCaption);
   const busy = startStopPending !== null || pausePending !== null;
 
@@ -744,7 +762,7 @@ export const StickyOverlayWindow: React.FC = () => {
     <div className={rootClasses.join(' ')}>
       <canvas
         ref={canvasRef}
-        className={`sticky-video-canvas${!isLive ? ' sticky-video-hidden' : ''}`}
+        className={`sticky-video-canvas${!canvasLive ? ' sticky-video-hidden' : ''}`}
       />
 
       <div
@@ -927,7 +945,7 @@ export const StickyOverlayWindow: React.FC = () => {
         </div>
       </div>
 
-      {isLive && captionsEnabled && hasSubtitles && (
+      {subtitlesLive && captionsEnabled && hasSubtitles && (
         <div
           className={`sticky-subtitles${overlayLayout.hoverPeeking ? ' sticky-subtitles-peeking' : ''}`}
           aria-live="polite"

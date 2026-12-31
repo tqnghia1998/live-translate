@@ -304,24 +304,6 @@ pub fn set_window_logical_bounds(win: &WebviewWindow, b: ScreenBox) {
     });
 }
 
-pub fn set_sticky_fullscreen_level(win: &WebviewWindow, fullscreen: bool) {
-    #[cfg(target_os = "macos")]
-    {
-        let win_clone = win.clone();
-        let _ = win.run_on_main_thread(move || {
-            if let Ok(ns_win) = win_clone.ns_window() {
-                unsafe {
-                    macos_cg::set_overlay_window_level(ns_win, fullscreen);
-                }
-            }
-        });
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (win, fullscreen);
-    }
-}
-
 pub fn ensure_sticky_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     if let Some(existing) = app.get_webview_window(STICKY_WINDOW_LABEL) {
         return Ok(existing);
@@ -370,8 +352,38 @@ pub fn ensure_sticky_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     Ok(win)
 }
 
-pub fn apply_sticky_window_bounds(win: &WebviewWindow, b: ScreenBox) {
-    set_window_logical_bounds(win, b);
+/// Applies macOS window level and logical frame directly on the UI/AppKit main thread.
+/// Caller must already be executing inside `run_on_main_thread` so level, frame, and show/hide
+/// execute in one ordered main-thread turn without async reordering races.
+pub fn apply_sticky_bounds_on_main_thread(
+    win: &WebviewWindow,
+    bounds: Option<ScreenBox>,
+    fullscreen_level: Option<bool>,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(ns_win) = win.ns_window() {
+            unsafe {
+                if let Some(fs) = fullscreen_level {
+                    macos_cg::set_overlay_window_level(ns_win, fs);
+                }
+                if let Some(b) = bounds {
+                    let w = b.width.max(60.0);
+                    let h = b.height.max(36.0);
+                    macos_cg::set_window_frame_atomic(ns_win, b.x, b.y, w, h);
+                }
+            }
+            return;
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = fullscreen_level;
+    if let Some(b) = bounds {
+        let w = b.width.max(60.0);
+        let h = b.height.max(36.0);
+        let _ = win.set_size(LogicalSize::new(w, h));
+        let _ = win.set_position(LogicalPosition::new(b.x, b.y));
+    }
 }
 
 pub fn destroy_sticky_window(app: &AppHandle) {

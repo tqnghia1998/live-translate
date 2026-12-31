@@ -26,4 +26,5 @@ Before finishing any code change, every applicable check below must be green:
 1. Run `npm run typecheck` (checks both `tsconfig.json` and `tsconfig.renderer.json`).
 2. Run `npm test` (Vitest suite in `tests/`) and `npm run test:rust` (`cargo test --manifest-path src-tauri/Cargo.toml`).
 3. Run `npm run build` whenever editing `src-tauri/`, `native/`, `src/ui/`, or build scripts so compiled `dist/`, `native/bin/*`, and Tauri binary stay in sync with source.
-4. When changing A/V lip-sync or live pipeline orchestration on macOS with `SONIOX_API_KEY` configured, run `npm run test:e2e` and confirm `Verdict: ✅ SYNCED` (`|offset| <= 150ms`).
+4. Run `npm run test:e2e:modes` on macOS (included in `npm run verify:release` and `.github/workflows/release.yml`) whenever changing Cinema mode, Sticky mode, Zoom/YouTube video pipelines, or before any release — verifies YouTube & Zoom across both Cinema and Sticky modes in real macOS WKWebViews plus live `window_capture` occlusion tracking.
+5. When changing A/V lip-sync or live pipeline orchestration on macOS with `SONIOX_API_KEY` configured, run `npm run test:e2e` and confirm `Verdict: ✅ SYNCED` (`|offset| <= 150ms`).

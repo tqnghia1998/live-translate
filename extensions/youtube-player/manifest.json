@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Live Translator: Video Player",
   "description": "List browser tabs and send only the main video player from your selected tab to your local Live Translator app.",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "minimum_chrome_version": "148",
   "permissions": ["activeTab", "tabs", "scripting", "alarms", "storage"],
   "host_permissions": ["https://*/*", "http://*/*"],

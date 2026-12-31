@@ -161,6 +161,7 @@ impl MediaBroadcaster {
                         b.video_ws_senders
                             .lock()
                             .insert(label.clone(), (conn_id, tx));
+                        b.video_needs_keyframe.store(true, Ordering::Release);
                     }
 
                     while let Some(payload) = rx.recv().await {
@@ -193,6 +194,7 @@ impl MediaBroadcaster {
 
     pub fn register_video(&self, window_label: String, channel: Channel<InvokeResponseBody>) {
         self.video_channels.lock().insert(window_label, channel);
+        self.video_needs_keyframe.store(true, Ordering::Release);
     }
 
     pub fn unregister(&self, window_label: &str) {
@@ -202,11 +204,22 @@ impl MediaBroadcaster {
         self.video_ws_senders.lock().remove(window_label);
         if window_label == STICKY_WINDOW_LABEL {
             self.sticky_video_active.store(false, Ordering::SeqCst);
+            self.video_needs_keyframe.store(true, Ordering::Release);
         }
     }
 
     pub fn set_video_route_sticky(&self, active: bool) {
-        self.sticky_video_active.store(active, Ordering::SeqCst);
+        let prev = self.sticky_video_active.swap(active, Ordering::SeqCst);
+        if prev != active {
+            self.video_needs_keyframe.store(true, Ordering::Release);
+        }
+    }
+
+    /// Forces the next forwarded video packet to be an IDR keyframe, dropping orphan delta
+    /// P-frames in the meantime so WebCodecs decoders never suffer macroblock corruption
+    /// across Sticky route switches or un-occlude transitions.
+    pub fn require_video_keyframe(&self) {
+        self.video_needs_keyframe.store(true, Ordering::Release);
     }
 
     fn send_audio_to(&self, window_label: &str, payload: Vec<u8>) {
@@ -411,37 +424,53 @@ mod tests {
         assert_eq!(main_video.load(Ordering::SeqCst), 1);
         assert_eq!(sticky_video.load(Ordering::SeqCst), 0);
 
-        // Enter Sticky mode before sticky window finishes registering: falls back to main
+        // Enter Sticky mode before sticky window finishes registering:
+        // route switch gates on keyframe so orphan mid-GOP deltas are dropped,
+        // and keyframe falls back to main until sticky registers.
         media.set_video_route_sticky(true);
         media.send_native_video_frame(2000, 2016, false, &[0, 0, 0, 1, 0x41]);
+        assert_eq!(main_video.load(Ordering::SeqCst), 1);
+        media.send_native_video_frame(2500, 2024, true, &[0, 0, 0, 1, 0x67]);
         assert_eq!(main_video.load(Ordering::SeqCst), 2);
 
         // Sticky window registers its video channel: video routes exclusively to sticky-overlay
+        // once a clean keyframe arrives.
         media.register_video(
             STICKY_WINDOW_LABEL.to_string(),
             counting_channel(sticky_video.clone()),
         );
+        media.send_native_video_frame(2800, 2028, false, &[0, 0, 0, 1, 0x41]);
+        assert_eq!(sticky_video.load(Ordering::SeqCst), 0);
         media.send_native_video_frame(3000, 2032, true, &[0, 0, 0, 1, 0x67]);
         media.send_youtube_video_frame(1, 4000, 2048, false, &[0, 0, 0, 1, 0x41]);
         assert_eq!(main_video.load(Ordering::SeqCst), 2);
         assert_eq!(sticky_video.load(Ordering::SeqCst), 2);
+
+        // Explicit un-occlude keyframe gate drops stale deltas until next IDR keyframe
+        media.require_video_keyframe();
+        media.send_native_video_frame(4500, 2056, false, &[0, 0, 0, 1, 0x41]);
+        assert_eq!(sticky_video.load(Ordering::SeqCst), 2);
+        media.send_native_video_frame(4800, 2060, true, &[0, 0, 0, 1, 0x67]);
+        assert_eq!(sticky_video.load(Ordering::SeqCst), 3);
 
         // Audio ALWAYS routes to main even while Sticky mode owns video
         media.send_translated_audio("en", Some("s1"), true, Some("hi"), Some(400.0), &[1, 2, 3, 4]);
         assert_eq!(main_audio.load(Ordering::SeqCst), 1);
 
         // Exit Sticky -> Cinema (sticky window is hidden, NOT destroyed, so its channel stays registered!):
-        // video MUST immediately return to main instead of black-screening Cinema.
+        // video MUST immediately return to main on the next keyframe instead of black-screening Cinema.
         media.set_video_route_sticky(false);
+        media.send_native_video_frame(4900, 2062, false, &[0, 0, 0, 1, 0x41]);
+        assert_eq!(main_video.load(Ordering::SeqCst), 2);
         media.send_native_video_frame(5000, 2064, true, &[0, 0, 0, 1, 0x67]);
         assert_eq!(main_video.load(Ordering::SeqCst), 3);
-        assert_eq!(sticky_video.load(Ordering::SeqCst), 2);
+        assert_eq!(sticky_video.load(Ordering::SeqCst), 3);
 
-        // Re-enter Sticky mode: immediately resumes routing to the reused sticky channel
+        // Re-enter Sticky mode: immediately resumes routing to the reused sticky channel on next IDR
         media.set_video_route_sticky(true);
         media.send_native_video_frame(6000, 2080, true, &[0, 0, 0, 1, 0x67]);
         assert_eq!(main_video.load(Ordering::SeqCst), 3);
-        assert_eq!(sticky_video.load(Ordering::SeqCst), 3);
+        assert_eq!(sticky_video.load(Ordering::SeqCst), 4);
     }
 
     #[tokio::test]
@@ -494,16 +523,18 @@ mod tests {
             other => panic!("expected binary frame, got {other:?}"),
         }
 
-        // Sticky mode: video routes to sticky_vid_ws while audio still routes to main_aud_ws
+        // Sticky mode: post-switch orphan deltas are dropped until an IDR keyframe arrives,
+        // while audio still routes to main_aud_ws
         media.set_video_route_sticky(true);
         media.send_native_video_frame(333, 444, false, &[0, 0, 0, 1, 0x41]);
+        media.send_native_video_frame(350, 460, true, &[0, 0, 0, 1, 0x67]);
         media.send_translated_audio("en", Some("s1"), true, Some("ok"), Some(320.0), &[9, 8]);
         let s_msg = tokio::time::timeout(std::time::Duration::from_secs(2), sticky_vid_ws.next())
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        assert!(matches!(s_msg, Message::Binary(ref b) if b[0] == TAG_NATIVE_VIDEO_FRAME));
+        assert!(matches!(s_msg, Message::Binary(ref b) if b[0] == TAG_NATIVE_VIDEO_FRAME && b[17] == 1));
         let a_msg = tokio::time::timeout(std::time::Duration::from_secs(2), main_aud_ws.next())
             .await
             .unwrap()

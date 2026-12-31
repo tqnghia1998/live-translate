@@ -53,6 +53,7 @@ export const OVERLAY_STYLES = `
     height: 100%;
     display: block;
     object-fit: fill;
+    background: rgb(0, 0, 0);
     pointer-events: none;
     transition: opacity 0.16s ease;
   }
@@ -606,7 +607,6 @@ export const StickyOverlay: React.FC<StickyOverlayProps> = React.memo(({
           controller.resetAudioSyncOffset();
           break;
         case 'open-settings':
-          void controller.setViewMode('cinema');
           onOpenSettingsRef.current();
           break;
         case 'set-cinema':

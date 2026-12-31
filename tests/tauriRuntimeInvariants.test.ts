@@ -123,4 +123,33 @@ describe('Tauri v2 & WKWebView runtime invariants', () => {
     );
     expect(capSwift).toContain('"KEYFRAME"');
   });
+
+  it('serializes Sticky window visibility/bounds updates with a generation token and gates un-occlude on IDR keyframes', () => {
+    const stateSrc = fs.readFileSync(path.join(ROOT, 'src-tauri/src/state.rs'), 'utf8');
+    expect(stateSrc).toContain('sticky_apply_seq');
+    expect(stateSrc).toContain('schedule_sticky_overlay_reconcile');
+    expect(stateSrc).toContain('apply_sticky_bounds_on_main_thread');
+    expect(stateSrc).toContain('require_video_keyframe');
+
+    const stickySrc = fs.readFileSync(
+      path.join(ROOT, 'src/ui/components/StickyOverlayWindow.tsx'),
+      'utf8'
+    );
+    expect(stickySrc).toContain('onHiddenOrOccludedRef');
+    expect(stickySrc).toContain('trimGopBufferOverflow');
+
+    const cropSrc = fs.readFileSync(path.join(ROOT, 'src/ui/videoCrop.ts'), 'utf8');
+    expect(cropSrc).toContain('vec4(texture(u_tex, v_uv).rgb, 1.0)');
+    expect(cropSrc).toContain('preserveDrawingBuffer: true');
+
+    // Never paint a black canvas before Frame #1 is drawn in Sticky mode
+    expect(stickySrc).toContain('const canvasLive = hasDrawnFrame && !paused && !barOnly && layoutVisible;');
+
+    // Opening/reopening the main window while in Sticky mode must NEVER auto-switch to Cinema
+    const libSrc = fs.readFileSync(path.join(ROOT, 'src-tauri/src/lib.rs'), 'utf8');
+    const reopenMatch = libSrc.match(/RunEvent::Reopen[\s\S]*?=>\s*\{[\s\S]*?\}/);
+    expect(reopenMatch).not.toBeNull();
+    expect(reopenMatch![0]).not.toContain('apply_view_mode("cinema")');
+    expect(libSrc).toContain('set_main_window_focused');
+  });
 });

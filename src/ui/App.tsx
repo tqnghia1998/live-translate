@@ -1,6 +1,19 @@
 import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { Button, Callout, Flex, IconButton, Spinner, Text, Theme } from '@radix-ui/themes';
-import { AlertCircle, AlertTriangle, Check, Copy, Info, Maximize2, Play, RefreshCw, ShieldAlert, X } from 'lucide-react';
+import { Button, Callout, Flex, IconButton, Text, Theme } from '@radix-ui/themes';
+import {
+  AlertCircle,
+  AlertTriangle,
+  Check,
+  Copy,
+  Info,
+  Maximize2,
+  Pause,
+  PictureInPicture2,
+  Play,
+  RefreshCw,
+  ShieldAlert,
+  X,
+} from 'lucide-react';
 import type { MediaController } from './mediaController';
 import { TopBar } from './components/TopBar';
 import { Stage } from './components/Stage';
@@ -142,25 +155,25 @@ export const App: React.FC<AppProps> = ({ controller }) => {
                 onOpenSettings={handleOpenControlsSettings}
               />
               <main className="stage-shell stage-idle-bg no-drag" style={{ padding: 24 }}>
-                <Flex direction="column" align="center" gap="3" style={{ maxWidth: 360, textAlign: 'center' }}>
-                  {!paused && <Spinner size="3" />}
-                  <Text size="3" weight="medium">
-                    {paused
-                      ? 'Paused'
-                      : controller.isZoomApp(snapshot.selectedApp)
-                        ? 'Waiting for Zoom…'
-                        : 'Waiting for video…'}
+                <Flex direction="column" align="center" gap="3" style={{ maxWidth: 400, textAlign: 'center' }}>
+                  <PictureInPicture2
+                    size={28}
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                    style={{ color: paused ? 'var(--gray-10)' : 'var(--accent-10)' }}
+                  />
+                  <Text size="4" weight="medium">
+                    {paused ? 'Sticky mode paused' : "You're in Sticky mode"}
                   </Text>
                   <Text size="2" color="gray">
                     {paused
-                      ? 'Original audio active.'
-                      : snapshot.stageMessage ||
-                        (controller.isZoomApp(snapshot.selectedApp)
-                          ? 'Show Zoom window to attach overlay.'
-                          : 'Show browser video tab to attach overlay.')}
+                      ? `Original audio is active. Resume to reattach the overlay on ${snapshot.selectedApp?.name || snapshot.state?.selectedAppName || 'your app'}.`
+                      : snapshot.screenRecordingBlocked || snapshot.showYoutubeRetry
+                        ? snapshot.stageMessage
+                        : `Live translation is floating over ${snapshot.selectedApp?.name || snapshot.state?.selectedAppName || 'your video'}. Switch back to it to view the overlay, or switch to Cinema view here.`}
                   </Text>
                   <Flex align="center" gap="2" mt="1">
-                    {paused && (
+                    {paused ? (
                       <Button
                         size="2"
                         variant="solid"
@@ -171,6 +184,18 @@ export const App: React.FC<AppProps> = ({ controller }) => {
                       >
                         <Play size={13} strokeWidth={2.2} fill="currentColor" aria-hidden="true" />
                         {snapshot.pausePending === 'resuming' ? 'Resuming…' : 'Resume'}
+                      </Button>
+                    ) : (
+                      <Button
+                        size="2"
+                        variant="soft"
+                        color="gray"
+                        disabled={snapshot.pausePending !== null || snapshot.startStopPending !== null}
+                        onClick={() => void controller.togglePause()}
+                        style={{ cursor: 'pointer' }}
+                      >
+                        <Pause size={13} strokeWidth={2} aria-hidden="true" />
+                        {snapshot.pausePending === 'pausing' ? 'Pausing…' : 'Pause'}
                       </Button>
                     )}
                     {!paused && snapshot.screenRecordingBlocked && (
@@ -212,12 +237,12 @@ export const App: React.FC<AppProps> = ({ controller }) => {
                     <Button
                       size="2"
                       variant="soft"
-                      color="gray"
+                      color="teal"
                       onClick={() => void controller.setViewMode('cinema')}
                       style={{ cursor: 'pointer' }}
                     >
                       <Maximize2 size={14} strokeWidth={1.75} aria-hidden="true" />
-                      Cinema
+                      Switch to Cinema
                     </Button>
                   </Flex>
                 </Flex>

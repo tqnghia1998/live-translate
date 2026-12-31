@@ -1,6 +1,6 @@
 {
   "name": "universal-live-translator",
-  "version": "1.1.4",
+  "version": "1.1.5",
   "description": "Universal Per-App Live Multilingual Audio & Video Translator powered by Soniox Real-Time STT Translation + Real-Time TTS",
   "license": "MIT",
   "author": "Nghia Trinh",
@@ -39,8 +39,10 @@
     "test": "vitest run",
     "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
     "test:e2e": "node scripts/e2e-youtube.mjs",
+    "test:e2e:modes": "node scripts/e2e-modes.mjs",
     "test:e2e:room": "node scripts/e2e-room.mjs",
     "test:e2e:multispeaker": "node scripts/e2e-youtube.mjs --url https://www.youtube.com/watch?v=On_OX2oZgZE --start 106 --duration 55 --provider soniox --min-speakers 3 --require-both-genders --verbose",
+    "verify:release": "npm run typecheck && npm test && npm run test:rust && npm run build:ui && node scripts/build-native.mjs && npm run test:e2e:modes",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
     "website:dev": "npm --prefix website run dev",
     "website:build": "npm --prefix website run build",

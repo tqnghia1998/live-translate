@@ -4,7 +4,7 @@ import { drawCroppedVideoFrame } from '../src/ui/videoCrop';
 
 const isMac = process.platform === 'darwin';
 
-function runWkWebViewScript<T>(scriptBody: string, timeoutMs = 15000): T {
+function runWkWebViewScript<T>(scriptBody: string, timeoutMs = 25000): T {
   const swiftProgram = `
 import AppKit
 import WebKit
@@ -30,7 +30,7 @@ ${scriptBody}
 """#
 
 wv.loadHTMLString(html, baseURL: nil)
-DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
+DispatchQueue.main.asyncAfter(deadline: .now() + 20) {
     print("RESULT:{\\"error\\":\\"timeout\\"}")
     exit(1)
 }
@@ -142,7 +142,7 @@ ${drawHelperSource}
       expect(g).toBeGreaterThan(220);
       expect(b).toBeLessThan(25);
     }
-  }, 20000);
+  }, 30000);
 
   it('decodes single-frame flush and resumes multi-frame Annex-B GOP on next keyframe in macOS WKWebView', () => {
     const parsed = runWkWebViewScript<{

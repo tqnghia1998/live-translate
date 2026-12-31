@@ -105,7 +105,8 @@
       const vw = Math.max(0, Math.round(win.innerWidth || 0));
       const vh = Math.max(0, Math.round(win.innerHeight || 0));
       let payload;
-      if (!video || !video.isConnected || doc.hidden || vw < 160 || vh < 90 ||
+      const inPip = Boolean(doc.pictureInPictureElement && doc.pictureInPictureElement === video);
+      if (!video || !video.isConnected || doc.hidden || inPip || vw < 160 || vh < 90 ||
           typeof video.getBoundingClientRect !== 'function') {
         payload = { type: 'geometry', visible: false };
       } else {
@@ -228,6 +229,8 @@
         document.removeEventListener('visibilitychange', scheduleGeometry);
         document.removeEventListener('fullscreenchange', scheduleGeometry);
       }
+      video?.removeEventListener?.('enterpictureinpicture', scheduleGeometry);
+      video?.removeEventListener?.('leavepictureinpicture', scheduleGeometry);
     }
 
     function startGeometryWatchers(current) {
@@ -240,6 +243,8 @@
         document.addEventListener('visibilitychange', scheduleGeometry);
         document.addEventListener('fullscreenchange', scheduleGeometry);
       }
+      current?.addEventListener?.('enterpictureinpicture', scheduleGeometry);
+      current?.addEventListener?.('leavepictureinpicture', scheduleGeometry);
       if (typeof ResizeObserver === 'function') {
         geometryObserver = new ResizeObserver(scheduleGeometry);
         try {
@@ -617,6 +622,10 @@
       if (message?.type === 'ack') {
         pendingFrames = Math.max(0, pendingFrames - 1);
         if (message.dropped) needsKey = true;
+        return;
+      }
+      if (message?.type === 'request-geometry') {
+        sendGeometry(true);
         return;
       }
       if (message?.type === 'request-keyframe') {

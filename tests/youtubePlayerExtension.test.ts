@@ -1043,4 +1043,194 @@ describe('YouTube Player extension background-tab track capture', () => {
       }
     }
   });
+
+  it('recovers visible Sticky geometry when switching away from a YouTube tab (with PiP) and switching back', async () => {
+    const { webcrypto, createHmac } = await import('node:crypto');
+    const hexKey = '11'.repeat(32);
+
+    let onConnect: ((port: unknown) => void) | undefined;
+    let onTabActivated: ((info: { tabId: number; windowId: number }) => void) | undefined;
+    let tabIsActive = true;
+    const wsSentJson: Array<Record<string, unknown>> = [];
+    const portSentMessages: Array<Record<string, unknown>> = [];
+
+    class MockBridgeWebSocket {
+      static OPEN = 1;
+      readyState = 0;
+      bufferedAmount = 0;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      private authed = false;
+      private clientNonce = '';
+      private serverNonce = 'aa'.repeat(16);
+
+      constructor(url: string) {
+        this.clientNonce = url.split('/')[4] ?? '';
+        queueMicrotask(() => {
+          this.readyState = 1;
+          const proof = createHmac('sha256', Buffer.from(hexKey, 'hex'))
+            .update(`live-translator/youtube/v1/desktop/${this.clientNonce}/${this.serverNonce}`)
+            .digest('hex');
+          this.onmessage?.({ data: JSON.stringify({ nonce: this.serverNonce, proof }) });
+        });
+      }
+
+      send(data: string) {
+        if (!this.authed && /^[0-9a-f]{64}$/.test(data)) {
+          this.authed = true;
+          queueMicrotask(() => {
+            this.onmessage?.({ data: JSON.stringify({ maxWidth: 1920, maxHeight: 1080, fps: 30 }) });
+          });
+          return;
+        }
+        try {
+          wsSentJson.push(JSON.parse(data));
+        } catch {
+          // heartbeat string
+        }
+      }
+
+      close() {
+        this.readyState = 3;
+        this.onclose?.();
+      }
+    }
+
+    const Uint8WithHex = Object.assign(Uint8Array, {
+      fromHex: (hex: string) => new Uint8Array(Buffer.from(hex, 'hex')),
+    });
+    const origToHex = (Uint8Array.prototype as unknown as { toHex?: () => string }).toHex;
+    (Uint8Array.prototype as unknown as { toHex: () => string }).toHex = function () {
+      return Buffer.from(this).toString('hex');
+    };
+
+    try {
+      vm.runInNewContext(bridgeSource, {
+        chrome: {
+          runtime: {
+            id: 'ext-tab-switch-test',
+            getURL: () => 'local.json',
+            onConnect: { addListener: (cb: typeof onConnect) => { onConnect = cb; } },
+            onInstalled: { addListener: () => {} },
+            onStartup: { addListener: () => {} },
+          },
+          alarms: {
+            create: () => {},
+            onAlarm: { addListener: () => {} },
+          },
+          storage: {
+            session: {
+              get: async () => ({}),
+              set: async () => {},
+            },
+          },
+          action: {
+            onClicked: { addListener: () => {} },
+            setBadgeText: async () => {},
+            setTitle: async () => {},
+          },
+          tabs: {
+            query: async () => [],
+            get: async (id: number) => ({ id, windowId: 10, active: tabIsActive, url: 'https://www.youtube.com/watch?v=1' }),
+            getZoom: async () => 1,
+            onCreated: { addListener: () => {} },
+            onRemoved: { addListener: () => {} },
+            onActivated: { addListener: (cb: typeof onTabActivated) => { onTabActivated = cb; } },
+            onUpdated: { addListener: () => {} },
+            onZoomChange: { addListener: () => {} },
+          },
+          windows: {
+            get: async () => ({ id: 10, state: 'normal', left: 0, top: 39, width: 2056, height: 1204 }),
+            onBoundsChanged: { addListener: () => {} },
+            onFocusChanged: { addListener: () => {} },
+          },
+        },
+        fetch: async (url: string) => {
+          if (String(url).endsWith('/youtube/ping')) return { status: 204 };
+          return { status: 200, json: async () => ({ key: hexKey }) };
+        },
+        navigator: { userAgent: 'Chrome/159.0.0.0' },
+        crypto: webcrypto,
+        WebSocket: MockBridgeWebSocket,
+        Date,
+        Number,
+        String,
+        Boolean,
+        Uint8Array: Uint8WithHex,
+        TextEncoder,
+        setTimeout,
+        clearTimeout,
+        setInterval,
+        clearInterval,
+      });
+
+      // Wait for WS handshake to finish
+      await vi.waitFor(() => expect(wsSentJson.some((m) => m.type === 'tabs')).toBe(true));
+
+      // Attach content script port for YouTube tab #5
+      let portOnMessage: ((msg: Record<string, unknown>) => void) | undefined;
+      onConnect?.({
+        name: 'youtube-player',
+        sender: { id: 'ext-tab-switch-test', tab: { id: 5 }, frameId: 0, url: 'https://www.youtube.com/watch?v=1' },
+        postMessage(msg: Record<string, unknown>) {
+          portSentMessages.push(msg);
+        },
+        disconnect() {},
+        onMessage: { addListener: (cb: typeof portOnMessage) => { portOnMessage = cb; } },
+        onDisconnect: { addListener: () => {} },
+      });
+      portOnMessage?.({ type: 'connect' });
+      await vi.waitFor(() => expect(portSentMessages.some((m) => m.type === 'limits')).toBe(true));
+
+      const visibleRawGeom = {
+        type: 'geometry',
+        visible: true,
+        videoRect: { left: 100, top: 80, width: 1280, height: 720 },
+        clipRect: { left: 100, top: 80, width: 1280, height: 720 },
+        viewport: { width: 2056, height: 1116 },
+        isFullscreen: false,
+      };
+
+      // 1. Initial visible geometry on YouTube tab -> populates cachedTabMeta with tabActive=true
+      portOnMessage?.(visibleRawGeom);
+      await vi.waitFor(() => {
+        const last = [...wsSentJson].reverse().find((m) => m.type === 'geometry');
+        expect(last?.visible).toBe(true);
+        expect(last?.tabActive).toBe(true);
+      });
+
+      // 2. Switch to another tab (#9): onActivated fires BEFORE player.js reports hidden/PiP,
+      // then player.js reports { visible: false }
+      tabIsActive = false;
+      onTabActivated?.({ tabId: 9, windowId: 10 });
+      await vi.waitFor(() => {
+        const last = [...wsSentJson].reverse().find((m) => m.type === 'geometry');
+        expect(last?.visible).toBe(false);
+      });
+      portOnMessage?.({ type: 'geometry', visible: false });
+
+      // 3. Switch BACK to YouTube tab (#5): onActivated fires while lastRawGeometry.visible is still false,
+      // MUST invalidate cachedTabMeta and request fresh geometry; then player.js reports visible: true
+      wsSentJson.length = 0;
+      portSentMessages.length = 0;
+      tabIsActive = true;
+      onTabActivated?.({ tabId: 5, windowId: 10 });
+      expect(portSentMessages.some((m) => m.type === 'request-geometry')).toBe(true);
+
+      // Player exits PiP / becomes visible again and sends geometry
+      portOnMessage?.(visibleRawGeom);
+      await vi.waitFor(() => {
+        const last = [...wsSentJson].reverse().find((m) => m.type === 'geometry');
+        expect(last?.visible).toBe(true);
+        expect(last?.tabActive).toBe(true);
+      });
+    } finally {
+      if (origToHex) {
+        (Uint8Array.prototype as unknown as { toHex: () => string }).toHex = origToHex;
+      } else {
+        delete (Uint8Array.prototype as unknown as { toHex?: () => string }).toHex;
+      }
+    }
+  });
 });

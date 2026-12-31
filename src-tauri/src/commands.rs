@@ -179,7 +179,8 @@ pub fn sticky_sync_delay(state: State<'_, AppState>, delay_ms: f64) {
 
 #[tauri::command]
 pub fn sticky_action(state: State<'_, AppState>, payload: serde_json::Value) {
-    if payload.get("type").and_then(|v| v.as_str()) == Some("ready") {
+    let action_type = payload.get("type").and_then(|v| v.as_str());
+    if action_type == Some("ready") {
         let latest_layout = {
             let g = state.core.lock();
             if !g.last_overlay_layout_json.is_empty() {
@@ -190,6 +191,11 @@ pub fn sticky_action(state: State<'_, AppState>, payload: serde_json::Value) {
         };
         if let Some(layout) = latest_layout {
             let _ = state.app.emit_to(STICKY_WINDOW_LABEL, "overlay:layout", layout);
+        }
+    } else if action_type == Some("open-settings") {
+        if let Some(main_win) = state.app.get_webview_window("main") {
+            let _ = main_win.show();
+            let _ = main_win.set_focus();
         }
     }
     let _ = state.app.emit_to("main", "sticky:action", payload);

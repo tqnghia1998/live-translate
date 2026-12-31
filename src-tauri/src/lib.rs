@@ -98,10 +98,14 @@ pub fn run() {
                     );
                 }
                 let handle = app.handle().clone();
-                main_win.on_window_event(move |ev| {
-                    if let WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed = ev {
+                main_win.on_window_event(move |ev| match ev {
+                    WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {
                         handle.state::<AppState>().emergency_fail_safe_cleanup();
                     }
+                    WindowEvent::Focused(focused) => {
+                        handle.state::<AppState>().set_main_window_focused(*focused);
+                    }
+                    _ => {}
                 });
             }
 
@@ -184,15 +188,9 @@ pub fn run() {
         }
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => {
-            let st = app_handle.state::<AppState>();
-            let was_sticky = st.core.lock().view_mode == "sticky";
             if let Some(main_win) = app_handle.get_webview_window("main") {
-                if was_sticky && !main_win.is_visible().unwrap_or(false) {
-                    st.apply_view_mode("cinema");
-                } else {
-                    let _ = main_win.show();
-                    let _ = main_win.set_focus();
-                }
+                let _ = main_win.show();
+                let _ = main_win.set_focus();
             }
         }
         _ => {}

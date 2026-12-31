@@ -42,6 +42,7 @@ import {
   configureAnnexBDecoder,
   DECODE_LEAD_MS,
   MAX_DECODED_QUEUE,
+  trimGopBufferOverflow,
 } from './videoDecoderConfig';
 
 const BACKLOG_BOOST_ON_QUEUE_MS = 750;
@@ -169,13 +170,14 @@ class EncodedDelayQueue {
   clear(): void {
     this.queue = [];
   }
-  push(chunk: EncodedVideoChunk, capturedAtMs: number, codec?: string): void {
+  push(chunk: EncodedVideoChunk, capturedAtMs: number, codec?: string): boolean {
     this.queue.push({ chunk, capturedAtMs, isKeyFrame: chunk.type === 'key', codec });
-    while (this.queue.length > 2 && capturedAtMs - this.queue[0].capturedAtMs > this.maxBufferMs) {
-      const nextKey = this.queue.findIndex((item, idx) => idx > 0 && item.isKeyFrame);
-      if (nextKey > 0) this.queue.splice(0, nextKey);
-      else this.queue.shift();
-    }
+    return trimGopBufferOverflow(
+      this.queue,
+      capturedAtMs,
+      this.maxBufferMs,
+      (item) => item.capturedAtMs
+    );
   }
   popDue(nowMs: number, maxPop = 4): QueuedEncodedPacket[] {
     if (this.queue.length === 0) return [];
@@ -1397,6 +1399,12 @@ export class MediaController {
         if (prevMode === 'sticky' && mode === 'cinema') {
           this.resumeCinemaDecoderAfterSticky();
         } else if (mode === 'sticky' && isTauriRuntime()) {
+          this.clearLastRenderedFrame();
+          if (this.videoRenderer) {
+            this.videoRenderer.clear();
+          } else if (this.videoCtx && this.videoCanvas && this.videoCanvas.width > 0 && this.videoCanvas.height > 0) {
+            this.videoCtx.clearRect(0, 0, this.videoCanvas.width, this.videoCanvas.height);
+          }
           this.lastSentStickyDelayMs = -1;
           sendStickyDelay(this.delayQueue.getDelayMs());
         }
@@ -1874,6 +1882,12 @@ export class MediaController {
         } else if (prevMode === 'sticky' && this.viewMode === 'cinema') {
           this.resumeCinemaDecoderAfterSticky();
         } else if (this.viewMode === 'sticky' && isTauriRuntime()) {
+          this.clearLastRenderedFrame();
+          if (this.videoRenderer) {
+            this.videoRenderer.clear();
+          } else if (this.videoCtx && this.videoCanvas && this.videoCanvas.width > 0 && this.videoCanvas.height > 0) {
+            this.videoCtx.clearRect(0, 0, this.videoCanvas.width, this.videoCanvas.height);
+          }
           this.lastSentStickyDelayMs = -1;
           sendStickyDelay(this.delayQueue.getDelayMs());
         }
@@ -3425,7 +3439,9 @@ export class MediaController {
       smoothCapPerf = this.lastSmoothCapPerf + 1;
     }
     this.lastSmoothCapPerf = smoothCapPerf;
-    this.delayQueue.push(chunk, smoothCapPerf, packetCodec);
+    if (this.delayQueue.push(chunk, smoothCapPerf, packetCodec)) {
+      this.decoderNeedsKeyFrame = true;
+    }
   }
 
   private async syncVideoToApp(

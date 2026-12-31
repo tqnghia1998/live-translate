@@ -190,6 +190,12 @@ function sendGeometryWithMeta(tabId, rawGeometry, meta) {
 async function pushGeometry(rawGeometry = lastRawGeometry, forceRefreshMeta = false) {
   if (phase !== 'ready' || socket?.readyState !== WebSocket.OPEN || !activeTabId) return;
   const tabId = activeTabId;
+  // Always invalidate cached tab metadata when a forced refresh is requested (tab switch,
+  // window focus/bounds change) BEFORE any early return, so a stale `tabActive: false`
+  // cached while leaving the video tab can never stick when returning to the tab.
+  if (forceRefreshMeta) {
+    cachedTabMeta = null;
+  }
   if (!rawGeometry || !rawGeometry.visible) {
     sendJson({ type: 'geometry', tabId, visible: false });
     return;
@@ -575,8 +581,9 @@ chrome.runtime.onConnect.addListener((port) => {
         if (!dropped) socket.send(packet);
         port.postMessage({ type: 'ack', dropped });
       } else if (message?.type === 'geometry') {
+        const becameVisible = Boolean(message.visible) && !lastRawGeometry?.visible;
         lastRawGeometry = message;
-        void pushGeometry(message);
+        void pushGeometry(message, becameVisible);
       } else if (message?.type === 'waiting' || message?.type === 'unsupported') {
         lastRawGeometry = null;
         waitingForKey = true;
@@ -615,10 +622,18 @@ chrome.tabs?.onRemoved?.addListener?.((tabId) => {
   if (phase === 'ready') schedulePushTabs();
 });
 
-chrome.tabs?.onActivated?.addListener?.(() => {
+chrome.tabs?.onActivated?.addListener?.((activeInfo) => {
   if (phase === 'ready') {
     schedulePushTabs();
-    if (activeTabId) void pushGeometry(lastRawGeometry, true);
+    if (activeTabId) {
+      cachedTabMeta = null;
+      if (activeInfo && Number.isInteger(activeInfo.tabId) && activeInfo.tabId === activeTabId && activePort) {
+        try {
+          activePort.postMessage({ type: 'request-geometry' });
+        } catch {}
+      }
+      void pushGeometry(lastRawGeometry, true);
+    }
   } else {
     void ensureSocket();
   }
