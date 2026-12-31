@@ -70,6 +70,10 @@ class BgAudioProcessor extends AudioWorkletBase {
     this.passWindows = [];
     this.rawMix = 0;
     this.rawMixStep = 1 / Math.max(1, Math.round(this.sr * 0.03));
+    this.rawBaseGain = 0;
+    this.currentRawBaseGain = 0;
+    this.lastRawL = 0;
+    this.lastRawR = 0;
     this.gated = false;
 
     this.port.onmessage = (e) => {
@@ -124,6 +128,9 @@ class BgAudioProcessor extends AudioWorkletBase {
         if (typeof msg.gain === 'number' && Number.isFinite(msg.gain)) {
           this.targetGain = Math.max(0, Math.min(1, msg.gain));
         }
+        if (typeof msg.rawGain === 'number' && Number.isFinite(msg.rawGain)) {
+          this.rawBaseGain = Math.max(0, Math.min(1, msg.rawGain));
+        }
       } else if (msg.type === 'gated') {
         this.gated = Boolean(msg.gated);
       } else if (msg.type === 'flush') {
@@ -171,6 +178,9 @@ class BgAudioProcessor extends AudioWorkletBase {
     this.rawStep = 1.0;
     this.passWindows = [];
     this.rawMix = 0;
+    this.currentRawBaseGain = 0;
+    this.lastRawL = 0;
+    this.lastRawR = 0;
   }
 
   addPassWindow(startWallMs, endWallMs) {
@@ -245,20 +255,22 @@ class BgAudioProcessor extends AudioWorkletBase {
     const lag = this.rawTotalWritten - this.rawTotalRead;
     const err = lag - desiredLag;
     const maxLag = this.cap - 2048;
+    const rawAudible =
+      this.rawMix > 0.0001 || this.rawBaseGain > 0.0001 || this.currentRawBaseGain > 0.0001;
     if (lag > maxLag) {
       this.rawTotalRead = this.rawTotalWritten - desiredLag;
       this.rawStep = 1.0;
-    } else if (Math.abs(err) > this.sr * 0.3 && this.rawMix === 0) {
+    } else if (Math.abs(err) > this.sr * 0.3 && !rawAudible) {
       // Seek through unheard audio only. When lag is still too small (desiredRead < rawPlayedThrough),
-      // pause silent Ring B reads (rawStep = 0) while rawMix === 0 so delay builds at 1x real time
+      // pause silent Ring B reads (rawStep = 0) while unheard so delay builds at 1x real time
       // instead of crawling at 0.98x for 30-120s — without ever replaying heard audio!
       const desiredRead = this.rawTotalWritten - desiredLag;
       this.rawTotalRead = Math.max(this.rawPlayedThrough, desiredRead);
       this.rawStep = this.rawTotalRead > desiredRead ? 0 : 1.0;
     } else if (err > this.sr * 0.05) {
       this.rawStep = err > this.sr * 0.2 ? 1.02 : 1.005;
-    } else if (err < -(this.rawMix === 0 ? this.sr * 0.02 : this.sr * 0.05)) {
-      this.rawStep = this.rawMix === 0 ? 0 : err < -this.sr * 0.2 ? 0.98 : 0.995;
+    } else if (err < -(!rawAudible ? this.sr * 0.02 : this.sr * 0.05)) {
+      this.rawStep = !rawAudible ? 0 : err < -this.sr * 0.2 ? 0.98 : 0.995;
     } else {
       this.rawStep = 1.0;
     }
@@ -415,19 +427,32 @@ class BgAudioProcessor extends AudioWorkletBase {
       wantRaw = this.isWallMsInPassWindow(readWallMs);
     }
 
+    const rawMixActive = this.rawBaseGain > 0.0001 || this.currentRawBaseGain > 0.0001;
     const hasStarvationTail =
       !bgmActive && (Math.abs(this.lastBgmL) > 1e-5 || Math.abs(this.lastBgmR) > 1e-5);
-    if (!bgmActive && !hasStarvationTail && !rawAvailable && this.rawMix <= 0.0001) {
+    const hasRawStarvationTail =
+      !rawAvailable && (Math.abs(this.lastRawL) > 1e-5 || Math.abs(this.lastRawR) > 1e-5);
+    if (
+      !bgmActive &&
+      !hasStarvationTail &&
+      !rawAvailable &&
+      !hasRawStarvationTail &&
+      this.rawMix <= 0.0001 &&
+      !rawMixActive
+    ) {
       this.lastBgmL = 0;
       this.lastBgmR = 0;
+      this.lastRawL = 0;
+      this.lastRawR = 0;
       outL.fill(0);
       outR.fill(0);
       return true;
     }
 
     const targetStep = this.playbackStep;
-    // Never freeze Ring B while audible (wantRaw or fading out); fall back to gentle 0.98x
-    const rStep = this.rawStep === 0 && (wantRaw || this.rawMix > 0) ? 0.98 : this.rawStep;
+    // Never freeze Ring B while audible (wantRaw, rawMix, or Mix mode); fall back to gentle 0.98x
+    const rStep =
+      this.rawStep === 0 && (wantRaw || this.rawMix > 0 || rawMixActive) ? 0.98 : this.rawStep;
     const mixDelta = this.rawMixStep;
 
     for (let i = 0; i < n; i++) {
@@ -481,6 +506,9 @@ class BgAudioProcessor extends AudioWorkletBase {
         this.rawTotalRead += rStep;
       }
 
+      // Smooth continuous original mix gain (zero zipper noise on slider drags / mode toggles)
+      this.currentRawBaseGain += 0.002 * (this.rawBaseGain - this.currentRawBaseGain);
+
       // 30ms click-free crossfade between AI BGM and original target-language voice
       if (wantRaw && rawAvailable) {
         this.rawMix = this.rawMix + mixDelta >= 1 ? 1 : this.rawMix + mixDelta;
@@ -489,11 +517,26 @@ class BgAudioProcessor extends AudioWorkletBase {
       }
 
       const rm = this.rawMix;
-      if (rm > 0 && rawAvailable && !this.gated) {
-        this.rawPlayedThrough = this.rawTotalRead;
+      const effectiveRawGain =
+        this.rawBaseGain > 0.001 ? this.currentRawBaseGain : Math.max(this.currentRawBaseGain, rm);
+      let mixedRawL = 0;
+      let mixedRawR = 0;
+      if (rawAvailable) {
+        mixedRawL = rawL * effectiveRawGain;
+        mixedRawR = rawR * effectiveRawGain;
+        this.lastRawL = mixedRawL;
+        this.lastRawR = mixedRawR;
+        if (effectiveRawGain > 0 && !this.gated) {
+          this.rawPlayedThrough = this.rawTotalRead;
+        }
+      } else if (hasRawStarvationTail) {
+        this.lastRawL *= 0.992;
+        this.lastRawR *= 0.992;
+        mixedRawL = this.lastRawL;
+        mixedRawR = this.lastRawR;
       }
-      outL[i] = bgmL * (1 - rm) + rawL * rm;
-      outR[i] = bgmR * (1 - rm) + rawR * rm;
+      outL[i] = bgmL * (1 - rm) + mixedRawL;
+      outR[i] = bgmR * (1 - rm) + mixedRawR;
     }
 
     return true;

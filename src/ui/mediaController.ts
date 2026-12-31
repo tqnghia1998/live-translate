@@ -1,4 +1,5 @@
 import type { AppInfo } from '../audio/appDiscovery';
+import type { SoundMode } from '../audio/playback';
 import type { RememberedApp, VideoPreset } from '../config/capturePreferences';
 import {
   type SupportedLanguage,
@@ -12,6 +13,8 @@ import type {
   NativeContentRectPayload,
   NativeVideoFramePayload,
   OverlayLayoutPayload,
+  PermissionKind,
+  PermissionsSnapshot,
   RawPassthroughAudioPayload,
   RawPassWindowPayload,
   SubtitlePayload,
@@ -52,6 +55,10 @@ export function translatedVolumePctToGain(pct: number): number {
   const clamped = Math.max(10, Math.min(100, Math.round(pct)));
   // Natural audio taper: 65% -> ~0.56 (-5 dB, matching Zoom/YouTube speech); 100% -> 1.0
   return Math.pow(clamped / 100, 1.35);
+}
+
+export function isScreenRecordingPermissionError(message: string): boolean {
+  return /declined\s+tcc|user\s*declined|screen\s*recording\s*permission|-3801/i.test(message);
 }
 
 export const LANG_DISPLAY_NAMES: Record<SupportedLanguage, string> = {
@@ -119,6 +126,7 @@ export interface UISnapshot {
   hasRenderedFirstFrame: boolean;
   stageMode: 'idle' | 'status' | 'buffering' | 'live';
   stageMessage: string;
+  screenRecordingBlocked: boolean;
   bufferPct: number;
   showYoutubeRetry: boolean;
   sourceCaption: string;
@@ -127,8 +135,10 @@ export interface UISnapshot {
   translatedCaptionFaded: boolean;
   syncStatus: SyncStatus;
   usage: UsageSnapshot | null;
+  permissions: PermissionsSnapshot | null;
   roomState: RoomSnapshot | null;
   preferredBgmVolumePct: number;
+  preferredMixVolumePct: number;
   translatedVolumePct: number;
   audioSyncOffsetMs: number;
   toast: ToastMessage | null;
@@ -381,6 +391,7 @@ export class MediaController {
   private nativeContentRect: NativeContentRectPayload | null = null;
   private captionsEnabled = true;
   private preferredBgmVolumePct = 100;
+  private preferredMixVolumePct = 80;
   private translatedVolumePct = DEFAULT_TRANSLATED_VOLUME_PCT;
   private pickerOpen = false;
   private pickerActiveApp: AppInfo | null = null;
@@ -390,6 +401,7 @@ export class MediaController {
   // Stage & subtitles state
   private stageMode: 'idle' | 'status' | 'buffering' | 'live' = 'idle';
   private stageMessage = 'Pick an app to start.';
+  private screenRecordingBlocked = false;
   private bufferPct = 0;
   private lastEmittedBufferPct = -1;
   private youtubeRetry = false;
@@ -399,6 +411,7 @@ export class MediaController {
   private translatedCaptionFaded = false;
   private syncStatus: SyncStatus = EMPTY_SYNC_STATUS;
   private usage: UsageSnapshot | null = null;
+  private permissions: PermissionsSnapshot | null = null;
   private settingsOpen = false;
   private roomState: RoomSnapshot | null = null;
   private toast: ToastMessage | null = null;
@@ -523,6 +536,7 @@ export class MediaController {
       hasRenderedFirstFrame: this.hasRenderedFirstFrame,
       stageMode: this.stageMode,
       stageMessage: this.stageMessage,
+      screenRecordingBlocked: this.screenRecordingBlocked,
       bufferPct: this.bufferPct,
       showYoutubeRetry:
         this.cinemaOpen &&
@@ -535,8 +549,10 @@ export class MediaController {
       translatedCaptionFaded: this.translatedCaptionFaded,
       syncStatus: this.syncStatus,
       usage: this.usage,
+      permissions: this.permissions,
       roomState: this.roomState,
       preferredBgmVolumePct: this.preferredBgmVolumePct,
+      preferredMixVolumePct: this.preferredMixVolumePct,
       translatedVolumePct: this.translatedVolumePct,
       audioSyncOffsetMs: this.lipSyncMath.getAudioSyncOffsetMs(),
       toast: this.toast,
@@ -747,6 +763,7 @@ export class MediaController {
     if (seq !== this.initSeq) return;
     this.roomState = await this.api.rooms.getState();
     if (seq !== this.initSeq) return;
+    void this.refreshPermissions();
     this.syncExpectedTtsProvider();
     this.emitChange();
 
@@ -1203,9 +1220,15 @@ export class MediaController {
     }
   }
 
-  async setSoundMode(mode: 'mute' | 'bgm'): Promise<void> {
+  async setSoundMode(mode: SoundMode): Promise<void> {
     try {
-      await this.api.setSoundMode(mode, this.preferredBgmVolumePct / 100);
+      const volume =
+        mode === 'mix'
+          ? this.preferredMixVolumePct / 100
+          : mode === 'bgm'
+            ? this.preferredBgmVolumePct / 100
+            : undefined;
+      await this.api.setSoundMode(mode, volume);
     } catch (err) {
       this.showToast('error', this.formatUiError(err));
     }
@@ -1238,15 +1261,32 @@ export class MediaController {
     this.emitChange();
   }
 
-  setBgmVolumePct(pct: number): void {
+  setBgmVolumePct(pct: number, commit = true): void {
     const clamped = Math.max(10, Math.min(100, Math.round(pct)));
     this.preferredBgmVolumePct = clamped;
-    this.emitChange();
-    if (this.state?.playback.removeVoiceOnly) {
-      void this.api.setOriginalVolume(clamped / 100).catch((err) => {
-        this.showToast('error', this.formatUiError(err));
-      });
+    if (this.state?.playback.removeVoiceOnly && !this.state.playback.originalMuted) {
+      this.audioEngine.setBackgroundGain(clamped / 100);
+      if (commit) {
+        void this.api.setOriginalVolume(clamped / 100).catch((err) => {
+          this.showToast('error', this.formatUiError(err));
+        });
+      }
     }
+    this.emitChange();
+  }
+
+  setMixVolumePct(pct: number, commit = true): void {
+    const clamped = Math.max(10, Math.min(100, Math.round(pct)));
+    this.preferredMixVolumePct = clamped;
+    if (this.isRawMixActive()) {
+      this.audioEngine.setRawMixGain?.(clamped / 100);
+      if (commit) {
+        void this.api.setOriginalVolume(clamped / 100).catch((err) => {
+          this.showToast('error', this.formatUiError(err));
+        });
+      }
+    }
+    this.emitChange();
   }
 
   setAudioSyncOffsetMs(ms: number): void {
@@ -1397,6 +1437,20 @@ export class MediaController {
     }
   }
 
+  async setTtsSpeed(speed: number): Promise<void> {
+    if (!Number.isFinite(speed)) return;
+    try {
+      const res = await this.api.setCredentials({ ttsSpeed: speed });
+      this.backlogBoostActive = false;
+      this.backlogHighSincePerf = 0;
+      if (res.warning) {
+        this.showToast('warn', res.warning);
+      }
+    } catch (err) {
+      this.showToast('error', this.formatUiError(err));
+    }
+  }
+
   async saveCredentials(params: {
     apiKey?: string;
     ttsProvider?: 'soniox' | 'inworld';
@@ -1470,6 +1524,53 @@ export class MediaController {
 
   openBillingPage(): void {
     void this.api.openBillingPage();
+  }
+
+  async refreshPermissions(): Promise<PermissionsSnapshot | null> {
+    if (!this.api.getPermissions) return null;
+    try {
+      const snap = await this.api.getPermissions();
+      this.permissions = snap;
+      if (this.screenRecordingBlocked && snap.screenRecording === 'granted') {
+        this.screenRecordingBlocked = false;
+      }
+      this.emitChange();
+      return snap;
+    } catch {
+      return this.permissions;
+    }
+  }
+
+  async requestPermission(kind: PermissionKind): Promise<PermissionsSnapshot | null> {
+    if (!this.api.requestPermission) return null;
+    try {
+      const snap = await this.api.requestPermission(kind);
+      this.permissions = snap;
+      if (this.screenRecordingBlocked && snap.screenRecording === 'granted') {
+        this.screenRecordingBlocked = false;
+      }
+      this.emitChange();
+      return snap;
+    } catch (err) {
+      this.showToast('error', this.formatUiError(err));
+      return this.permissions;
+    }
+  }
+
+  async openPermissionSettings(kind: PermissionKind): Promise<void> {
+    if (!this.api.openPermissionSettings) return;
+    try {
+      await this.api.openPermissionSettings(kind);
+    } catch (err) {
+      this.showToast('error', this.formatUiError(err));
+    }
+  }
+
+  retryNativeVideoCapture(): void {
+    if (this.selectedApp && this.cinemaOpen && this.state?.running && !this.state.paused) {
+      this.screenRecordingBlocked = false;
+      void this.startNativeMacCursorFreeCapture(this.selectedApp, true);
+    }
   }
 
   retryYoutubeCapture(): void {
@@ -1662,7 +1763,11 @@ export class MediaController {
         }
       }),
       this.api.onRawAudio((payload: RawPassthroughAudioPayload) => {
-        if (this.state?.running && !this.state.paused && this.shouldPlayCinemaOriginalVoice()) {
+        if (
+          this.state?.running &&
+          !this.state.paused &&
+          (this.shouldPlayCinemaOriginalVoice() || this.isRawMixActive())
+        ) {
           this.audioEngine.playRawPcmForPassthrough(payload);
         }
       }),
@@ -1783,14 +1888,32 @@ export class MediaController {
         10,
         Math.min(100, Math.round(snapshot.playback.originalVolume * 100))
       );
+    } else if (snapshot.playback.mixOriginal && !snapshot.playback.originalMuted) {
+      this.preferredMixVolumePct = Math.max(
+        10,
+        Math.min(100, Math.round(snapshot.playback.originalVolume * 100))
+      );
     }
+
+    const bgGain =
+      snapshot.playback.removeVoiceOnly && !snapshot.playback.originalMuted
+        ? snapshot.playback.originalVolume
+        : 0;
+    const rawMixGain =
+      snapshot.playback.mixOriginal && !snapshot.playback.originalMuted
+        ? snapshot.playback.originalVolume
+        : 0;
 
     if (prevPlayVoice === false && snapshot.playback.playTranslatedVoice) {
       for (const id of this.translatedCue.pendingTimers) {
         window.clearTimeout(id);
       }
       this.translatedCue.pendingTimers.clear();
-    } else if (prevPlayVoice !== false && snapshot.playback.playTranslatedVoice === false) {
+    } else if (
+      prevPlayVoice !== false &&
+      snapshot.playback.playTranslatedVoice === false &&
+      rawMixGain <= 0.01
+    ) {
       this.audioEngine.clearCinemaOriginalVoice();
     }
 
@@ -1814,14 +1937,11 @@ export class MediaController {
       this.selectedApp = recovered;
     }
 
-    const bgGain =
-      snapshot.playback.removeVoiceOnly && !snapshot.playback.originalMuted
-        ? snapshot.playback.originalVolume
-        : 0;
     if (prevBgm && bgGain === 0) {
       this.audioEngine.flushBgmOnly();
     }
     this.audioEngine.setBackgroundGain(bgGain);
+    this.audioEngine.setRawMixGain?.(rawMixGain);
 
     const wasRunning = this.lastRunningState;
     const wasPaused = this.lastPausedState;
@@ -1844,6 +1964,8 @@ export class MediaController {
       this.syncSeverityTracker?.reset();
       if (this.cinemaOpen) {
         this.primeCinemaAudioDelay();
+      } else {
+        this.audioEngine.setBackgroundDelayMs(25);
       }
       this.audioEngine.warmUp();
       if (this.cinemaOpen && this.selectedApp) {
@@ -2142,10 +2264,17 @@ export class MediaController {
     }
   }
 
+  private isRawMixActive(): boolean {
+    const playback = this.state?.playback;
+    return Boolean(playback?.mixOriginal && !playback.originalMuted && playback.originalVolume > 0.01);
+  }
+
   private shouldPlayCinemaOriginalVoice(): boolean {
     const playback = this.state?.playback;
     if (!this.cinemaOpen || !playback) return false;
-    const nativeMuted = Boolean(playback.originalMuted || playback.removeVoiceOnly);
+    const nativeMuted = Boolean(
+      playback.originalMuted || playback.removeVoiceOnly || playback.mixOriginal
+    );
     return nativeMuted && playback.playTranslatedVoice !== false;
   }
 
@@ -2157,7 +2286,8 @@ export class MediaController {
 
     const isSource = payload.kind === 'source';
     const allowCinemaSameLangSub =
-      this.shouldPlayCinemaOriginalVoice() && payload.isSameTargetLang === true;
+      (this.shouldPlayCinemaOriginalVoice() || this.isRawMixActive()) &&
+      payload.isSameTargetLang === true;
     if (
       !isSource &&
       this.state?.playback.playTranslatedVoice !== false &&
@@ -2565,6 +2695,7 @@ export class MediaController {
     this.youtubeGateAudio = false;
     this.youtubeStatusReceivedForRun = null;
     this.youtubeRetry = false;
+    this.screenRecordingBlocked = false;
     this.pendingBrowserTarget = null;
     this.lastAutoSelectTabAttempt = null;
     this.nativeVideoActive = false;
@@ -3010,9 +3141,16 @@ export class MediaController {
           void this.waitForZoomSharedScreen(app, true);
           return;
         }
-        this.showVideoStatus(
-          `Video capture failed: ${err instanceof Error ? err.message : String(err)}.`
-        );
+        const errText = err instanceof Error ? err.message : String(err);
+        if (isScreenRecordingPermissionError(errText)) {
+          this.screenRecordingBlocked = true;
+          void this.refreshPermissions();
+          this.showVideoStatus(
+            'Screen Recording permission is required for synced video. Translation audio is still running.'
+          );
+          return;
+        }
+        this.showVideoStatus(`Video capture failed: ${errText}.`);
       }
     }
   }

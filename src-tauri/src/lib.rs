@@ -3,10 +3,12 @@ pub mod commands;
 pub mod config;
 pub mod media_channel;
 pub mod overlay;
+pub mod permissions;
 pub mod share;
 pub mod soniox;
 pub mod state;
 pub mod tts;
+pub mod updater;
 pub mod usage;
 pub mod video;
 
@@ -75,9 +77,11 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let state = AppState::new(app.handle().clone());
             app.manage(state);
+            app.manage(updater::UpdaterState::new());
 
             if let Some(main_win) = app.get_webview_window("main") {
                 if let Ok(Some(mon)) = main_win.current_monitor() {
@@ -111,6 +115,9 @@ pub fn run() {
                     let _ = st.ensure_browser_bridge(None).await;
                 });
             }
+
+            // Schedule startup + 30-minute periodic update checks in packaged builds.
+            updater::spawn_periodic_update_checks(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -155,12 +162,23 @@ pub fn run() {
             commands::get_usage_snapshot,
             commands::reset_usage,
             commands::open_billing_page,
+            commands::get_permissions,
+            commands::request_permission,
+            commands::open_permission_settings,
+            updater::get_app_version,
+            updater::get_update_state,
+            updater::check_for_updates,
+            updater::download_and_install_update,
+            updater::relaunch_app,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Live Translator");
 
     app.run(|app_handle, event| match event {
         RunEvent::ExitRequested { .. } | RunEvent::Exit => {
+            if let Some(updater_state) = app_handle.try_state::<updater::UpdaterState>() {
+                updater_state.signal_shutdown();
+            }
             let _ = app_handle.global_shortcut().unregister_all();
             app_handle.state::<AppState>().emergency_fail_safe_cleanup();
         }

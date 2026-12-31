@@ -42,10 +42,29 @@ jobs:
       - name: Verify typecheck, JS & Rust tests
         run: npm run typecheck && npm test && npm run test:rust
 
-      - name: Build Tauri app & macOS Apple Silicon DMG
+      - name: Build Tauri app, macOS Apple Silicon DMG & signed updater archive
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npm run dist:mac
+
+      - name: Stage GitHub Releases updater manifest
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          TARBALL="$(ls -1 release/Live-Translator-*-mac-arm64.app.tar.gz 2>/dev/null | head -n 1 || true)"
+          SIG_FILE="${TARBALL}.sig"
+          if [ -n "$TARBALL" ] && [ -f "$SIG_FILE" ]; then
+            node scripts/stage-updater.mjs \
+              --tarball "$TARBALL" \
+              --sig "$SIG_FILE" \
+              --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}" \
+              --out-dir updater-dist \
+              --notes "Live Translator ${TAG}"
+          else
+            echo "Signed updater artifacts not generated (TAURI_SIGNING_PRIVATE_KEY secret unset); skipping updater.json."
+          fi
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -54,6 +73,11 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           DMG_FILE="$(ls release/Live-Translator-*-mac-arm64.dmg | head -n 1)"
+          ASSETS=("${DMG_FILE}")
+          if [ -f updater-dist/updater.json ]; then
+            UPDATER_TARBALL="$(ls -1 updater-dist/*.app.tar.gz | head -n 1)"
+            ASSETS+=("${UPDATER_TARBALL}" "${UPDATER_TARBALL}.sig" "updater-dist/updater.json")
+          fi
           cat <<'EOF' > /tmp/release-notes.md
           ## Download for macOS (Apple Silicon)
 
@@ -67,13 +91,17 @@ jobs:
           ### Using an Intel Mac or Windows?
           Prebuilt installers currently target **macOS Apple Silicon (M1–M4)** only. On an Intel Mac or Windows 10/11, build directly from source — see the [Quick Start guide](https://tqnghia1998.github.io/live-translate/docs/getting-started/quick-start/).
           EOF
-          gh release create "${TAG}" "${DMG_FILE}" \
+          gh release create "${TAG}" "${ASSETS[@]}" \
             --title "Live Translator ${TAG}" \
             --notes-file /tmp/release-notes.md \
             --generate-notes
 
-      - name: Upload DMG workflow artifact
+      - name: Upload DMG & updater workflow artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Live-Translator-mac-arm64-dmg
-          path: release/Live-Translator-*-mac-arm64.dmg
+          name: Live-Translator-mac-arm64-release
+          path: |
+            release/Live-Translator-*-mac-arm64.dmg
+            release/Live-Translator-*-mac-arm64.app.tar.gz
+            release/Live-Translator-*-mac-arm64.app.tar.gz.sig
+            updater-dist/

@@ -6,6 +6,7 @@ use crate::config::{
     MAX_TRANSLATION_TERMS,
 };
 use crate::overlay::STICKY_WINDOW_LABEL;
+use crate::permissions::{PermissionKind, PermissionsSnapshot};
 use crate::share::desktop_rooms::RoomSnapshot;
 use crate::share::protocol::{parse_server_base_url, read_invite, validate_server_credentials};
 use crate::state::{ActivePipeline, AppState, RoomInviteSummary, TranslatorStateSnapshot, ZoomWindowsSnapshot};
@@ -886,4 +887,25 @@ pub fn open_billing_page(state: State<'_, AppState>) -> Result<(), String> {
         .opener()
         .open_url("https://console.soniox.com", None::<&str>)
         .map_err(|e| format!("Failed to open billing page: {e}"))
+}
+
+#[tauri::command]
+pub async fn get_permissions() -> Result<PermissionsSnapshot, String> {
+    tokio::task::spawn_blocking(crate::permissions::get_permissions_snapshot)
+        .await
+        .map_err(|e| format!("Failed to check permissions: {e}"))
+}
+
+#[tauri::command]
+pub async fn request_permission(kind: PermissionKind) -> Result<PermissionsSnapshot, String> {
+    tokio::task::spawn_blocking(move || crate::permissions::request_permission(kind))
+        .await
+        .map_err(|e| format!("Failed to request permission: {e}"))?
+}
+
+#[tauri::command]
+pub async fn open_permission_settings(kind: PermissionKind) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || crate::permissions::open_permission_settings(kind))
+        .await
+        .map_err(|e| format!("Failed to open permission settings: {e}"))?
 }

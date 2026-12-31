@@ -5,6 +5,7 @@ import type {
   NativeContentRectPayload,
   NativeVideoFramePayload,
   OverlayLayoutPayload,
+  PermissionsSnapshot,
   RawPassthroughAudioPayload,
   RawPassWindowPayload,
   SubtitlePayload,
@@ -405,6 +406,9 @@ export function createTauriTranslatorAPI(): TranslatorAPI {
     getUsageSnapshot: () => invoke<UsageSnapshot | null>('get_usage_snapshot'),
     resetUsage: () => invoke<UsageSnapshot | null>('reset_usage'),
     openBillingPage: () => invoke('open_billing_page'),
+    getPermissions: () => invoke<PermissionsSnapshot>('get_permissions'),
+    requestPermission: (kind) => invoke<PermissionsSnapshot>('request_permission', { kind }),
+    openPermissionSettings: (kind) => invoke('open_permission_settings', { kind }),
 
     onStateChanged: (cb) => subscribeTauriEvent<TranslatorStateSnapshot>('translator:state', cb),
     onUsageChanged: (cb) => subscribeTauriEvent<UsageSnapshot>('translator:usage', cb),

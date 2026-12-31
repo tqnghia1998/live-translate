@@ -20,6 +20,7 @@ import {
   PictureInPicture2,
   Play,
   RefreshCw,
+  ShieldAlert,
   Square,
   Users,
   Volume2,
@@ -33,6 +34,7 @@ interface StageProps {
   snapshot: UISnapshot;
   onOpenPicker: () => void;
   onOpenEngineSettings?: () => void;
+  onOpenPermissionsSettings?: () => void;
 }
 
 interface PausedNoticeProps {
@@ -89,6 +91,7 @@ export const Stage: React.FC<StageProps> = React.memo(({
   snapshot,
   onOpenPicker,
   onOpenEngineSettings,
+  onOpenPermissionsSettings,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -106,6 +109,7 @@ export const Stage: React.FC<StageProps> = React.memo(({
     captionsEnabled,
     stageMode,
     stageMessage,
+    screenRecordingBlocked,
     bufferPct,
     showYoutubeRetry,
     sourceCaption,
@@ -122,7 +126,13 @@ export const Stage: React.FC<StageProps> = React.memo(({
   const roomReady = isRoomMode && Boolean(state?.roomInviteConfigured);
   const hasOwnedRoom = state?.engineMode === 'server' && Boolean(snapshot.roomState?.hasOwnedRoom);
   const targetLangName = LANG_DISPLAY_NAMES[state?.targetLanguage ?? 'en'];
-  const bgmOn = Boolean(state?.playback.removeVoiceOnly);
+  const soundMode: 'mute' | 'mix' | 'bgm' = state?.playback.removeVoiceOnly
+    ? 'bgm'
+    : state?.playback.mixOriginal && !state.playback.originalMuted
+      ? 'mix'
+      : 'mute';
+  const nextSoundMode: 'mute' | 'mix' | 'bgm' =
+    soundMode === 'mute' ? 'mix' : soundMode === 'mix' ? 'bgm' : 'mute';
   const busy = startStopPending !== null || pausePending !== null;
   const canStartAudioOnly = Boolean(selectedApp) || roomReady;
 
@@ -383,21 +393,27 @@ export const Stage: React.FC<StageProps> = React.memo(({
                   </Flex>
                 </Badge>
               )}
-              <Tooltip content="Toggle original audio (⌘⇧M)">
+              <Tooltip content="Cycle original audio: Muted → Mix → Keep BGM (⌘⇧M)">
                 <Button
                   type="button"
                   size="1"
                   variant="soft"
-                  color="gray"
-                  onClick={() => void controller.setSoundMode(bgmOn ? 'mute' : 'bgm')}
+                  color={soundMode === 'mute' ? 'gray' : 'teal'}
+                  onClick={() => void controller.setSoundMode(nextSoundMode)}
                   style={{ cursor: 'pointer' }}
                 >
-                  {bgmOn ? (
-                    <Volume2 size={12} strokeWidth={1.8} aria-hidden="true" />
-                  ) : (
+                  {soundMode === 'mute' ? (
                     <VolumeX size={12} strokeWidth={1.8} aria-hidden="true" />
+                  ) : (
+                    <Volume2 size={12} strokeWidth={1.8} aria-hidden="true" />
                   )}
-                  <span>{bgmOn ? 'Keep BGM' : 'Muted'}</span>
+                  <span>
+                    {soundMode === 'bgm'
+                      ? 'Keep BGM'
+                      : soundMode === 'mix'
+                        ? `Mix ${snapshot.preferredMixVolumePct}%`
+                        : 'Muted'}
+                  </span>
                 </Button>
               </Tooltip>
             </Flex>
@@ -455,6 +471,41 @@ export const Stage: React.FC<StageProps> = React.memo(({
                 <Text size="1" color="gray">
                   Play the video, or switch to Whole Window.
                 </Text>
+              )}
+              {screenRecordingBlocked && (
+                <Flex align="center" gap="2" wrap="wrap" justify="center">
+                  <Button
+                    size="2"
+                    variant="solid"
+                    color="teal"
+                    onClick={() => void controller.requestPermission('screenRecording')}
+                    style={{ cursor: 'pointer' }}
+                  >
+                    <ShieldAlert size={14} strokeWidth={1.85} aria-hidden="true" />
+                    Grant Permission
+                  </Button>
+                  {onOpenPermissionsSettings && (
+                    <Button
+                      size="2"
+                      variant="soft"
+                      color="gray"
+                      onClick={onOpenPermissionsSettings}
+                      style={{ cursor: 'pointer' }}
+                    >
+                      Settings
+                    </Button>
+                  )}
+                  <Button
+                    size="2"
+                    variant="soft"
+                    color="gray"
+                    onClick={() => controller.retryNativeVideoCapture()}
+                    style={{ cursor: 'pointer' }}
+                  >
+                    <RefreshCw size={14} strokeWidth={1.75} aria-hidden="true" />
+                    Retry
+                  </Button>
+                </Flex>
               )}
               {(showYoutubeRetry ||
                 (stageMessage.startsWith('Waiting for video frames') &&

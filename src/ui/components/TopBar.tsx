@@ -36,6 +36,8 @@ import {
 } from '../lipSyncMath';
 import type { MediaController, UISnapshot } from '../mediaController';
 import { LANG_DISPLAY_NAMES } from '../mediaController';
+import { useDesktopUpdateState } from '../updater';
+import type { SettingsTab } from './SettingsDialog';
 import { SourcePicker } from './SourcePicker';
 
 interface TopBarProps {
@@ -43,7 +45,7 @@ interface TopBarProps {
   snapshot: UISnapshot;
   pickerOpen: boolean;
   onPickerOpenChange: (open: boolean) => void;
-  onOpenSettings: (tab?: 'engine' | 'controls' | 'usage') => void;
+  onOpenSettings: (tab?: SettingsTab) => void;
 }
 
 const LANGUAGES: SupportedLanguage[] = SUPPORTED_LANGUAGES.map((l) => l.code);
@@ -56,6 +58,8 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
   onOpenSettings,
 }) => {
   const [langBusy, setLangBusy] = useState(false);
+  const desktopUpdateState = useDesktopUpdateState();
+  const showUpdateReadyDot = desktopUpdateState.status === 'downloaded';
 
   const {
     state,
@@ -388,17 +392,30 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
           </Tooltip>
         )}
 
-        <Tooltip content="Settings">
+        <Tooltip
+          content={
+            showUpdateReadyDot
+              ? `Settings · Update v${desktopUpdateState.version ?? ''} ready`
+              : 'Settings'
+          }
+        >
           <IconButton
             size="2"
             variant="ghost"
             color="gray"
             className="no-drag"
-            aria-label="Settings"
-            onClick={() => onOpenSettings('engine')}
-            style={{ cursor: 'pointer' }}
+            aria-label={showUpdateReadyDot ? 'Settings (update ready)' : 'Settings'}
+            onClick={() => onOpenSettings(showUpdateReadyDot ? 'updates' : 'engine')}
+            style={{ cursor: 'pointer', position: 'relative' }}
           >
             <SlidersHorizontal size={16} strokeWidth={1.75} aria-hidden="true" />
+            {showUpdateReadyDot && (
+              <span
+                className="update-ready-dot"
+                role="status"
+                aria-label="Update ready"
+              />
+            )}
           </IconButton>
         </Tooltip>
       </Flex>

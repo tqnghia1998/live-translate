@@ -59,6 +59,7 @@ export class WebAudioPlaybackEngine {
   private bgTargetDelayMs = 25;
   private bgLastSentDelayMs = -1;
   private bgTargetGain = 0;
+  private rawMixTargetGain = 0;
   // Default ~-5 dB (0.56 linear) so studio-mastered TTS (~-14 LUFS) matches Zoom/YouTube speech
   // levels (~-19 LUFS) instead of blasting full-scale 0 dBFS into headphones/AirPods.
   private translatedVolume = 0.56;
@@ -321,6 +322,7 @@ export class WebAudioPlaybackEngine {
             type: 'config',
             delayMs: this.bgTargetDelayMs,
             gain: this.bgTargetGain,
+            rawGain: this.rawMixTargetGain,
           });
           const flushNow = Date.now();
           for (const chunk of this.pendingBgmChunks) {
@@ -400,6 +402,16 @@ export class WebAudioPlaybackEngine {
       this.bgWorkletNode.port.postMessage({
         type: 'config',
         gain: this.bgTargetGain,
+      });
+    }
+  }
+
+  setRawMixGain(gain: number): void {
+    this.rawMixTargetGain = Math.max(0, Math.min(1, gain));
+    if (this.bgWorkletReady && this.bgWorkletNode) {
+      this.bgWorkletNode.port.postMessage({
+        type: 'config',
+        rawGain: this.rawMixTargetGain,
       });
     }
   }

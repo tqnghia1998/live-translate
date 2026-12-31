@@ -353,6 +353,7 @@ impl CoreState {
         self.settings.engine_mode = Some(self.engine_mode.clone());
         self.settings.sound_mode = self.playback.get_sound_mode().as_str().to_string();
         self.settings.bgm_volume = self.playback.get_preferred_bgm_volume();
+        self.settings.mix_volume = self.playback.get_preferred_mix_volume();
         if let Some(ref creds) = self.server_credentials {
             self.settings.server_origin = creds.origin.clone();
             self.settings.server_token = creds.token.clone();
@@ -441,6 +442,7 @@ impl AppState {
         playback.restore_sound_preference(
             SoundMode::parse(&settings.sound_mode),
             Some(settings.bgm_volume),
+            Some(settings.mix_volume),
         );
 
         let server_credentials = if !settings.server_origin.is_empty() && !settings.server_token.is_empty() {
@@ -842,9 +844,13 @@ impl AppState {
     }
 
     pub fn push_local_raw_pcm_chunk(&self, raw_chunk: &[u8], fmt: &TapFormat, chunk_now_ms: i64) {
-        let (bgm_gain, cinema_orig) = {
+        let (bgm_gain, raw_mix_gain, cinema_orig) = {
             let g = self.core.lock();
-            (g.playback.get_bgm_gain(), g.cinema_original_voice)
+            (
+                g.playback.get_bgm_gain(),
+                g.playback.get_raw_mix_gain(),
+                g.cinema_original_voice,
+            )
         };
 
         {
@@ -858,14 +864,20 @@ impl AppState {
             }
         }
 
-        if cinema_orig {
+        let stream_raw = cinema_orig || raw_mix_gain > 0.0;
+        if stream_raw {
+            let flush_interval_ms = if !cinema_orig && raw_mix_gain > 0.0 {
+                20
+            } else {
+                55
+            };
             let flush_buf: Option<Vec<u8>> = {
                 let mut g = self.core.lock();
                 g.raw_pass_batch.chunks.extend_from_slice(raw_chunk);
                 if g.raw_pass_batch.last_flush_ms == 0 {
                     g.raw_pass_batch.last_flush_ms = chunk_now_ms;
                 }
-                if chunk_now_ms - g.raw_pass_batch.last_flush_ms >= 55
+                if chunk_now_ms - g.raw_pass_batch.last_flush_ms >= flush_interval_ms
                     || g.raw_pass_batch.chunks.len() >= 32768
                 {
                     g.raw_pass_batch.last_flush_ms = chunk_now_ms;
@@ -911,6 +923,7 @@ impl AppState {
         let (next, is_remote, generation) = {
             let mut g = self.core.lock();
             g.cinema_original_voice = g.playback.should_play_cinema_original_voice(g.sync_mode_enabled);
+            let suppress_same_lang = g.playback.should_suppress_same_lang_tts(g.sync_mode_enabled);
             let is_remote = g.use_server && g.server_credentials.is_some();
             let p = if is_remote {
                 let creds = g.server_credentials.clone().unwrap();
@@ -919,7 +932,7 @@ impl AppState {
                     g.target_language,
                     RemoteRuntimeControls {
                         tts_enabled: g.playback.get_settings().play_translated_voice,
-                        raw_passthrough: g.cinema_original_voice,
+                        raw_passthrough: suppress_same_lang,
                         tts_speed: g.settings.tts_speed,
                         multi_speaker_voices: g.settings.multi_speaker_voices,
                         speed_override: None,
@@ -937,7 +950,7 @@ impl AppState {
                     g.playback.get_settings().play_translated_voice,
                     event_tx,
                 );
-                lp.set_cinema_raw_passthrough(g.cinema_original_voice);
+                lp.set_cinema_raw_passthrough(suppress_same_lang);
                 ActivePipeline::Local(lp)
             };
             g.pipeline = Some(p.clone());
@@ -1147,15 +1160,17 @@ impl AppState {
     pub fn sync_cinema_original_voice(&self) {
         let mut g = self.core.lock();
         let enabled = g.playback.should_play_cinema_original_voice(g.sync_mode_enabled);
-        if g.cinema_original_voice == enabled {
-            return;
-        }
+        let suppress_same_lang = g.playback.should_suppress_same_lang_tts(g.sync_mode_enabled);
+        let raw_mix_active = g.playback.get_raw_mix_gain() > 0.0;
+        let changed = g.cinema_original_voice != enabled;
         g.cinema_original_voice = enabled;
         if let Some(ref p) = g.pipeline {
-            p.set_cinema_raw_passthrough(enabled);
+            p.set_cinema_raw_passthrough(suppress_same_lang);
         }
-        g.raw_pass_batch.chunks.clear();
-        g.raw_pass_batch.last_flush_ms = 0;
+        if changed || (!enabled && !raw_mix_active) {
+            g.raw_pass_batch.chunks.clear();
+            g.raw_pass_batch.last_flush_ms = 0;
+        }
     }
 
     pub async fn attach_audio_tap_to_app(&self, pid: u32, _app_name: &str, send_to_stt: bool) -> Result<(), String> {
@@ -2978,35 +2993,30 @@ impl AppState {
     }
 
     pub async fn toggle_sound_mode_hotkey(&self) {
-        let orig_muted = self.core.lock().playback.get_settings().original_muted;
-        if orig_muted {
-            {
-                let mut g = self.core.lock();
-                g.playback.set_sound_mode(SoundMode::Bgm, None);
-                g.save_settings_now();
-            }
-            self.sync_native_mute_from_playback().await;
-            self.broadcast_state();
-            if !self.core.lock().paused {
+        let next_mode = match self.core.lock().playback.get_sound_mode() {
+            SoundMode::Mute => SoundMode::Mix,
+            SoundMode::Mix => SoundMode::Bgm,
+            SoundMode::Bgm => SoundMode::Mute,
+        };
+        let (running, paused) = {
+            let mut g = self.core.lock();
+            g.playback.set_sound_mode(next_mode, None);
+            g.save_settings_now();
+            (g.running, g.paused)
+        };
+        self.sync_native_mute_from_playback().await;
+        self.broadcast_state();
+        if next_mode == SoundMode::Bgm {
+            if !paused {
                 self.ensure_ai_vocal_separator_ready().await;
             }
         } else {
-            let running = {
-                let mut g = self.core.lock();
-                g.playback.set_sound_mode(SoundMode::Mute, None);
-                g.save_settings_now();
-                g.running
-            };
-            {
-                let mut vs = self.vocal_separator.lock();
-                if running {
-                    vs.reset();
-                } else {
-                    vs.stop();
-                }
+            let mut vs = self.vocal_separator.lock();
+            if running {
+                vs.reset();
+            } else {
+                vs.stop();
             }
-            self.sync_native_mute_from_playback().await;
-            self.broadcast_state();
         }
     }
 

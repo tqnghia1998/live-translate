@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { PlaybackController, readBgmVolume, readSoundMode } from '../src/audio/playback';
+import {
+  PlaybackController,
+  readBgmVolume,
+  readMixVolume,
+  readSoundMode,
+} from '../src/audio/playback';
 
 describe('PlaybackController (AI BGM Vocal Removal + Mute Original)', () => {
   it('defaults to Original Muted and toggles cleanly between Mute and BGM', () => {
@@ -91,5 +96,36 @@ describe('PlaybackController (AI BGM Vocal Removal + Mute Original)', () => {
 
     ctrl.setSoundMode('bgm');
     expect(ctrl.getBgmGain()).toBeCloseTo(0.65, 5);
+  });
+
+  it('supports Mix mode with independent original volume while keeping native tap muted and BGM off', () => {
+    expect(readSoundMode('mix')).toBe('mix');
+    expect(readMixVolume(undefined)).toBeCloseTo(0.8, 5);
+    expect(readMixVolume(0.02)).toBeCloseTo(0.1, 5);
+    expect(readMixVolume(1.5)).toBeCloseTo(1.0, 5);
+
+    const ctrl = new PlaybackController();
+    ctrl.setSoundMode('mix');
+    expect(ctrl.getSoundMode()).toBe('mix');
+    expect(ctrl.shouldNativeTapMute()).toBe(true);
+    expect(ctrl.getBgmGain()).toBe(0);
+    expect(ctrl.getRawMixGain()).toBeCloseTo(0.8, 5);
+
+    ctrl.setOriginalVolume(0.45);
+    expect(ctrl.getRawMixGain()).toBeCloseTo(0.45, 5);
+    expect(ctrl.getPreferredMixVolume()).toBeCloseTo(0.45, 5);
+
+    // Switching to BGM preserves Mix volume independently
+    ctrl.setSoundMode('bgm', 0.7);
+    expect(ctrl.getSoundMode()).toBe('bgm');
+    expect(ctrl.getRawMixGain()).toBe(0);
+    expect(ctrl.getBgmGain()).toBeCloseTo(0.7, 5);
+    expect(ctrl.getPreferredMixVolume()).toBeCloseTo(0.45, 5);
+
+    // Switching back to Mix restores 0.45 without turning on BGM
+    ctrl.setSoundMode('mix');
+    expect(ctrl.getSoundMode()).toBe('mix');
+    expect(ctrl.getRawMixGain()).toBeCloseTo(0.45, 5);
+    expect(ctrl.getBgmGain()).toBe(0);
   });
 });

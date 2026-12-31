@@ -345,6 +345,8 @@ pub struct PersistedSettings {
     pub sound_mode: String,
     #[serde(default = "default_bgm_volume")]
     pub bgm_volume: f64,
+    #[serde(default = "default_mix_volume")]
+    pub mix_volume: f64,
     #[serde(default)]
     pub server_origin: String,
     #[serde(default)]
@@ -376,6 +378,9 @@ fn default_sound_mode() -> String {
 fn default_bgm_volume() -> f64 {
     1.0
 }
+fn default_mix_volume() -> f64 {
+    0.8
+}
 
 impl Default for PersistedSettings {
     fn default() -> Self {
@@ -389,6 +394,7 @@ impl Default for PersistedSettings {
             translation_terms: Vec::new(),
             sound_mode: "mute".to_string(),
             bgm_volume: 1.0,
+            mix_volume: 0.8,
             server_origin: String::new(),
             server_token: String::new(),
             use_server: false,
@@ -455,6 +461,7 @@ pub fn load_persisted_settings() -> PersistedSettings {
     }
     settings.tts_speed = clamp_tts_speed(settings.tts_speed);
     settings.bgm_volume = settings.bgm_volume.clamp(0.1, 1.0);
+    settings.mix_volume = settings.mix_volume.clamp(0.1, 1.0);
     settings.inworld_model = normalize_inworld_model(&settings.inworld_model);
     settings.translation_terms = sanitize_persisted_translation_terms(&settings.translation_terms);
 

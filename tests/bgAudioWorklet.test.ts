@@ -297,4 +297,64 @@ describe('BgAudioProcessor (Vis-Synced AI BGM Playback)', () => {
     });
     expect(proc.playbackStep).toBe(1.0);
   });
+
+  it('plays continuous raw stereo audio at config.rawGain in Mix mode without passWindows or jumps', () => {
+    const proc = new BgAudioProcessor({ processorOptions: { sampleRate: SR } });
+    proc.port.onmessage?.({
+      data: { type: 'config', delayMs: 25, gain: 0.0, rawGain: 0.4 },
+    });
+
+    const outL = new Float32Array(128);
+    const outR = new Float32Array(128);
+    const chunk20ms = Math.round(SR * 0.02);
+    const blocksPer20ms = Math.floor(chunk20ms / 128);
+    const rawChunk = new Float32Array(chunk20ms).fill(0.5);
+
+    let wallMs = 5000;
+    for (let i = 0; i < 12; i++) {
+      wallMs += 20;
+      proc.pushRawStereo(rawChunk, rawChunk, wallMs, 0);
+      for (let b = 0; b < blocksPer20ms; b++) {
+        proc.process([], [[outL, outR]]);
+      }
+    }
+    // 0.5 input * 0.4 rawGain ≈ 0.20 RMS
+    expect(rms(outL)).toBeGreaterThan(0.18);
+    expect(rms(outL)).toBeLessThan(0.22);
+
+    // Same-language passWindow must NOT jump Mix volume from 0.4 up to 1.0
+    proc.port.onmessage?.({
+      data: { type: 'passWindow', startWallMs: wallMs - 100, endWallMs: wallMs + 200 },
+    });
+    for (let i = 0; i < 5; i++) {
+      wallMs += 20;
+      proc.pushRawStereo(rawChunk, rawChunk, wallMs, 0);
+      for (let b = 0; b < blocksPer20ms; b++) {
+        proc.process([], [[outL, outR]]);
+      }
+    }
+    expect(rms(outL)).toBeGreaterThan(0.18);
+    expect(rms(outL)).toBeLessThan(0.22);
+
+    // Raising rawGain to 0.9 scales smoothly; setting rawGain to 0.0 fades cleanly to silence
+    proc.port.onmessage?.({ data: { type: 'config', rawGain: 0.9 } });
+    for (let i = 0; i < 10; i++) {
+      wallMs += 20;
+      proc.pushRawStereo(rawChunk, rawChunk, wallMs, 0);
+      for (let b = 0; b < blocksPer20ms; b++) {
+        proc.process([], [[outL, outR]]);
+      }
+    }
+    expect(rms(outL)).toBeGreaterThan(0.42);
+
+    proc.port.onmessage?.({ data: { type: 'config', rawGain: 0.0 } });
+    for (let i = 0; i < 10; i++) {
+      wallMs += 20;
+      proc.pushRawStereo(rawChunk, rawChunk, wallMs, 0);
+      for (let b = 0; b < blocksPer20ms; b++) {
+        proc.process([], [[outL, outR]]);
+      }
+    }
+    expect(rms(outL)).toBeLessThan(0.01);
+  });
 });

@@ -34,12 +34,12 @@ describe('settings engine controls', () => {
     expect(settings).not.toContain('hot-swaps STT live');
   });
 
-  it('shows voice speed based on the active engineSource toggle and persists speed in both modes', () => {
+  it('places voice speed in Audio & View with immediate persistence and keeps speed in both Engine & Keys saves', () => {
     expect(settings).toContain('const savedSpeed = state.ttsSpeed ?? 1.15');
     expect(settings).toContain('setTtsSpeed(String(savedSpeed))');
-    expect(settings).toContain("{engineSource === 'server' && (");
-    expect(settings).toContain("renderVoiceSpeed(serverConnected ? 'Server Voice Speed' : 'Preferred Server Voice Speed')");
-    expect(settings).toContain("{renderVoiceSpeed('Voice Speed')}");
+    expect(settings).toContain("persistedMode !== 'room'");
+    expect(settings).toContain("serverConnected ? 'Server Voice Speed' : 'Voice Speed'");
+    expect(settings).toContain('void controller.setTtsSpeed(Number(next) || 1.15)');
     expect(settings).toContain('forServer: true');
     expect(settings).toContain('forServer: false');
     // Switching from Translation Server to Own API Keys disables server mode BEFORE saving local credentials

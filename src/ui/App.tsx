@@ -1,11 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Button, Callout, Flex, IconButton, Spinner, Text, Theme } from '@radix-ui/themes';
-import { AlertCircle, AlertTriangle, Check, Copy, Info, Maximize2, Play, RefreshCw, X } from 'lucide-react';
+import { AlertCircle, AlertTriangle, Check, Copy, Info, Maximize2, Play, RefreshCw, ShieldAlert, X } from 'lucide-react';
 import type { MediaController } from './mediaController';
 import { TopBar } from './components/TopBar';
 import { Stage } from './components/Stage';
 import { StickyOverlay } from './components/StickyOverlay';
-import { SettingsDialog } from './components/SettingsDialog';
+import { SettingsDialog, type SettingsTab } from './components/SettingsDialog';
 import { ErrorBoundary } from './components/ErrorBoundary';
 
 interface AppProps {
@@ -17,7 +17,7 @@ export const App: React.FC<AppProps> = ({ controller }) => {
 
   const [pickerOpen, setPickerOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<'engine' | 'controls' | 'glossary' | 'usage'>('engine');
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('engine');
   const [focusApiKeySeq, setFocusApiKeySeq] = useState(0);
   const [focusServerSeq, setFocusServerSeq] = useState(0);
   const [focusRoomSeq, setFocusRoomSeq] = useState(0);
@@ -86,7 +86,7 @@ export const App: React.FC<AppProps> = ({ controller }) => {
     controller.setSettingsOpen(settingsOpen);
   }, [controller, settingsOpen]);
 
-  const handleOpenSettings = useCallback((tab: 'engine' | 'controls' | 'usage' = 'engine') => {
+  const handleOpenSettings = useCallback((tab: SettingsTab = 'engine') => {
     setPickerOpen(false);
     setSettingsTab(tab);
     setSettingsOpen(true);
@@ -173,6 +173,30 @@ export const App: React.FC<AppProps> = ({ controller }) => {
                         {snapshot.pausePending === 'resuming' ? 'Resuming…' : 'Resume'}
                       </Button>
                     )}
+                    {!paused && snapshot.screenRecordingBlocked && (
+                      <>
+                        <Button
+                          size="2"
+                          variant="solid"
+                          color="teal"
+                          onClick={() => void controller.requestPermission('screenRecording')}
+                          style={{ cursor: 'pointer' }}
+                        >
+                          <ShieldAlert size={14} strokeWidth={1.85} aria-hidden="true" />
+                          Grant Permission
+                        </Button>
+                        <Button
+                          size="2"
+                          variant="soft"
+                          color="gray"
+                          onClick={() => controller.retryNativeVideoCapture()}
+                          style={{ cursor: 'pointer' }}
+                        >
+                          <RefreshCw size={14} strokeWidth={1.75} aria-hidden="true" />
+                          Retry
+                        </Button>
+                      </>
+                    )}
                     {!paused && snapshot.showYoutubeRetry && (
                       <Button
                         size="2"
@@ -205,6 +229,7 @@ export const App: React.FC<AppProps> = ({ controller }) => {
               snapshot={snapshot}
               onOpenPicker={handleOpenPicker}
               onOpenEngineSettings={handleOpenRoomSettings}
+              onOpenPermissionsSettings={handleOpenControlsSettings}
             />
           )}
 

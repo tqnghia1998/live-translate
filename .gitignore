@@ -1,6 +1,7 @@
 node_modules/
 dist/
 release/
+updater-dist/
 native/bin/
 .env
 *.log

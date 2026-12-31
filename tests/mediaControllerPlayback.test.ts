@@ -33,6 +33,7 @@ function applySnapshot(
     },
     audioEngine: {
       setBackgroundGain: vi.fn(),
+      setRawMixGain: vi.fn(),
       setBackgroundDelayMs: () => calls.push('background'),
       warmUp: () => calls.push('warm'),
     },
@@ -652,6 +653,82 @@ it('does not flash Connecting over Waiting or active video on Pause -> Resume in
   resolveStartYoutube(selectedState);
   await resumePromise;
   expect(statusHistory).toEqual(['Waiting for video frames from Chrome…']);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('keeps Mix audio uninterrupted when Voice Output toggles off, resets Audio-Only delay on resume, and separates live slider drag from commit', () => {
+  vi.stubGlobal('document', { body: { classList: { toggle: vi.fn() } } });
+  try {
+    const clearCinemaOriginalVoice = vi.fn();
+    const setBackgroundDelayMs = vi.fn();
+    const setRawMixGain = vi.fn();
+    const setOriginalVolume = vi.fn().mockResolvedValue({});
+
+    const controller = Object.assign(Object.create(MediaController.prototype), {
+      state: {
+        running: true,
+        paused: true,
+        viewMode: 'audio',
+        platform: 'darwin',
+        playback: {
+          playTranslatedVoice: true,
+          originalMuted: false,
+          removeVoiceOnly: false,
+          mixOriginal: true,
+          originalVolume: 0.8,
+          continuousStream: true,
+        },
+      },
+      viewMode: 'audio',
+      cinemaOpen: false,
+      lastRunningState: true,
+      lastPausedState: true,
+      preferredBgmVolumePct: 100,
+      preferredMixVolumePct: 80,
+      apps: [],
+      selectedApp: { pid: 1, name: 'Zoom' },
+      translatedCue: { pendingTimers: new Set() },
+      lipSyncMath: { resetForNewRun: vi.fn() },
+      syncSeverityTracker: { reset: vi.fn() },
+      audioEngine: {
+        setBackgroundGain: vi.fn(),
+        setRawMixGain,
+        setBackgroundDelayMs,
+        clearCinemaOriginalVoice,
+        flushBgmOnly: vi.fn(),
+        warmUp: vi.fn(),
+      },
+      api: { setOriginalVolume },
+      updateSyncStatusTooltip: vi.fn(),
+      emitChange: vi.fn(),
+    });
+
+    // Resume from pause in Audio-Only + Mix with Voice Output toggled OFF:
+    // 1) Must NOT flush Ring B via clearCinemaOriginalVoice()
+    // 2) Must reset background delay to 25ms
+    controller.applyStateSnapshot({
+      ...controller.state,
+      paused: false,
+      playback: {
+        ...controller.state.playback,
+        playTranslatedVoice: false,
+      },
+    });
+    expect(clearCinemaOriginalVoice).not.toHaveBeenCalled();
+    expect(setBackgroundDelayMs).toHaveBeenCalledWith(25);
+    expect(setRawMixGain).toHaveBeenCalledWith(0.8);
+
+    // Live slider drag (commit=false) updates local WebAudio gain immediately without IPC spam;
+    // release (commit=true) persists once via setOriginalVolume.
+    controller.setMixVolumePct(45, false);
+    expect(setRawMixGain).toHaveBeenLastCalledWith(0.45);
+    expect(setOriginalVolume).not.toHaveBeenCalled();
+
+    controller.setMixVolumePct(45, true);
+    expect(setOriginalVolume).toHaveBeenCalledTimes(1);
+    expect(setOriginalVolume).toHaveBeenCalledWith(0.45);
   } finally {
     vi.unstubAllGlobals();
   }

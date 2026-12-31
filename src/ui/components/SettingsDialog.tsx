@@ -24,7 +24,30 @@ import {
   TextField,
   Tooltip,
 } from '@radix-ui/themes';
-import { AlertTriangle, ArrowRight, BookOpen, Copy, ExternalLink, Minus, Plus, RotateCcw, Server, Trash2, Users, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowRight,
+  BarChart3,
+  BookOpen,
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  KeyRound,
+  Minus,
+  Monitor,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Server,
+  ShieldAlert,
+  ShieldCheck,
+  SlidersHorizontal,
+  Trash2,
+  Users,
+  Volume2,
+  X,
+} from 'lucide-react';
 import {
   formatTranslationTermsText,
   INWORLD_CONFIG,
@@ -45,11 +68,13 @@ import {
   AUDIO_SYNC_OFFSET_STEP_MS,
   formatAudioSyncOffset,
 } from '../lipSyncMath';
-import type { EngineMode } from '../../preload';
+import type { EngineMode, PermissionKind, PermissionStatus } from '../../preload';
 import type { MediaController, UISnapshot } from '../mediaController';
 import { LANG_DISPLAY_NAMES } from '../mediaController';
+import { useDesktopUpdateState } from '../updater';
+import { DesktopUpdateSection } from './DesktopUpdateSection';
 
-export type SettingsTab = 'controls' | 'engine' | 'glossary' | 'usage';
+export type SettingsTab = 'controls' | 'engine' | 'glossary' | 'usage' | 'updates';
 
 interface SettingsDialogProps {
   controller: MediaController;
@@ -153,10 +178,12 @@ const SettingsDialogContent: React.FC<SettingsDialogInnerProps> = ({
   const {
     state,
     usage,
+    permissions,
     roomState,
     viewMode,
     captionsEnabled,
     preferredBgmVolumePct,
+    preferredMixVolumePct,
     translatedVolumePct,
     audioSyncOffsetMs,
   } = snapshot;
@@ -183,6 +210,10 @@ const SettingsDialogContent: React.FC<SettingsDialogInnerProps> = ({
   const [saving, setSaving] = useState(false);
   const [confirmResetUsage, setConfirmResetUsage] = useState(false);
   const [resettingUsage, setResettingUsage] = useState(false);
+  const [checkingPermissions, setCheckingPermissions] = useState(false);
+  const [requestingPermission, setRequestingPermission] = useState<PermissionKind | null>(null);
+  const desktopUpdateState = useDesktopUpdateState();
+  const isUpdateReady = desktopUpdateState.status === 'downloaded';
   const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
   const inworldApiKeyInputRef = useRef<HTMLInputElement | null>(null);
   const serverOriginInputRef = useRef<HTMLInputElement | null>(null);
@@ -228,7 +259,17 @@ const SettingsDialogContent: React.FC<SettingsDialogInnerProps> = ({
     setNewTermTarget('');
     setGlossaryError('');
     void controller.refreshUsage();
+    void controller.refreshPermissions();
   }, [open, state, controller]);
+
+  useEffect(() => {
+    if (!open) return;
+    const handleFocus = () => {
+      void controller.refreshPermissions();
+    };
+    window.addEventListener('focus', handleFocus);
+    return () => window.removeEventListener('focus', handleFocus);
+  }, [open, controller]);
 
   useEffect(() => {
     if (open && activeTab === 'engine' && focusApiKeySeq > lastFocusedApiKeySeqRef.current) {
@@ -263,7 +304,11 @@ const SettingsDialogContent: React.FC<SettingsDialogInnerProps> = ({
     }
   }, [open, activeTab, controller]);
 
-  const soundMode = state?.playback.removeVoiceOnly ? 'bgm' : 'mute';
+  const soundMode: 'mute' | 'mix' | 'bgm' = state?.playback.removeVoiceOnly
+    ? 'bgm'
+    : state?.playback.mixOriginal && !state.playback.originalMuted
+      ? 'mix'
+      : 'mute';
   const serverConnected = Boolean(
     state?.useServer &&
     (state.connectionState === 'connected' || state.connectionState === 'reconnecting')
@@ -532,15 +577,20 @@ const SettingsDialogContent: React.FC<SettingsDialogInnerProps> = ({
   );
 
   const renderVoiceSpeed = (label: string) => (
-    <Flex align="center" justify="between" gap="3" pt="1">
-      <Text size="2" weight="medium">
-        {label}
-      </Text>
+    <Flex align="center" justify="between" gap="4">
+      <Tooltip content="Playback speed for translated speech">
+        <Text size="2" weight="medium" style={{ cursor: 'default' }}>
+          {label}
+        </Text>
+      </Tooltip>
       <SegmentedControl.Root
         size="1"
         aria-label={label}
         value={ttsSpeed}
-        onValueChange={setTtsSpeed}
+        onValueChange={(next) => {
+          setTtsSpeed(next);
+          void controller.setTtsSpeed(Number(next) || 1.15);
+        }}
       >
         {!speedPresets.includes(ttsSpeed) && (
           <SegmentedControl.Item value={ttsSpeed} style={{ cursor: 'pointer' }}>
@@ -567,21 +617,106 @@ const SettingsDialogContent: React.FC<SettingsDialogInnerProps> = ({
     }
   };
 
+  const handleRefreshPermissions = async () => {
+    if (checkingPermissions) return;
+    setCheckingPermissions(true);
+    try {
+      await controller.refreshPermissions();
+    } finally {
+      setCheckingPermissions(false);
+    }
+  };
+
+  const handleGrantPermission = async (kind: PermissionKind) => {
+    if (requestingPermission !== null) return;
+    setRequestingPermission(kind);
+    try {
+      await controller.requestPermission(kind);
+    } finally {
+      setRequestingPermission(null);
+    }
+  };
+
+  const isMissingPermission = (status: PermissionStatus | undefined): boolean =>
+    status === 'denied' || status === 'notDetermined';
+
+  const missingPermissionsCount = permissions?.supported
+    ? Number(isMissingPermission(permissions.systemAudio)) +
+      Number(isMissingPermission(permissions.screenRecording))
+    : 0;
+
+  const renderPermissionRow = (
+    kind: PermissionKind,
+    title: string,
+    description: string,
+    status: PermissionStatus,
+    icon: React.ReactNode
+  ) => {
+    const granted = status === 'granted';
+    const denied = status === 'denied';
+    const busy = requestingPermission === kind;
+    return (
+      <Flex align="center" justify="between" gap="3">
+        <Flex align="start" gap="2" style={{ minWidth: 0, flex: 1 }}>
+          <Box mt="1" style={{ flexShrink: 0, opacity: 0.8 }}>
+            {icon}
+          </Box>
+          <Flex direction="column" gap="0" style={{ minWidth: 0 }}>
+            <Text size="2" weight="medium">
+              {title}
+            </Text>
+            <Text size="1" color="gray">
+              {description}
+            </Text>
+          </Flex>
+        </Flex>
+        <Box style={{ flexShrink: 0 }}>
+          {granted ? (
+            <Badge size="1" variant="soft" color="teal">
+              <Flex align="center" gap="1">
+                <Check size={12} strokeWidth={2.2} aria-hidden="true" />
+                <span>Granted</span>
+              </Flex>
+            </Badge>
+          ) : (
+            <Tooltip
+              content={
+                denied
+                  ? 'Open macOS System Settings to enable this permission'
+                  : 'Request macOS permission'
+              }
+            >
+              <Button
+                type="button"
+                size="1"
+                variant="soft"
+                color="teal"
+                disabled={requestingPermission !== null}
+                onClick={() => void handleGrantPermission(kind)}
+                style={{ cursor: requestingPermission !== null ? 'wait' : 'pointer' }}
+              >
+                {busy ? (
+                  <Spinner size="1" />
+                ) : denied ? (
+                  <ExternalLink size={12} strokeWidth={1.85} aria-hidden="true" />
+                ) : null}
+                <span>{busy ? 'Requesting…' : 'Grant'}</span>
+              </Button>
+            </Tooltip>
+          )}
+        </Box>
+      </Flex>
+    );
+  };
+
   return (
     <>
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog.Content maxWidth="480px" className="no-drag">
-        <Flex align="center" justify="between" mb="3">
-          <Flex align="center" gap="2">
-            <Dialog.Title mb="0" size="4">
-              Settings
-            </Dialog.Title>
-            {state?.providerLabel && (
-              <Badge size="1" variant="soft" color="teal">
-                {state.providerLabel}
-              </Badge>
-            )}
-          </Flex>
+      <Dialog.Content maxWidth="960px" className="settings-dialog-content no-drag">
+        <Flex align="center" justify="between" className="settings-dialog-header">
+          <Dialog.Title mb="0" size="4">
+            Settings
+          </Dialog.Title>
           <Dialog.Close>
             <IconButton
               size="1"
@@ -596,19 +731,37 @@ const SettingsDialogContent: React.FC<SettingsDialogInnerProps> = ({
         </Flex>
 
         <Tabs.Root
+          className="settings-layout"
+          orientation="vertical"
           value={activeTab}
           onValueChange={(val) => onTabChange(val as SettingsTab)}
         >
-          <Tabs.List mb="4">
+          <Tabs.List className="settings-nav">
             <Tabs.Trigger value="engine" style={{ cursor: 'pointer' }}>
-              Engine &amp; Keys
+              <Flex align="center" gap="2" width="100%">
+                <KeyRound size={15} strokeWidth={1.75} aria-hidden="true" />
+                <span>Engine &amp; Keys</span>
+              </Flex>
             </Tabs.Trigger>
             <Tabs.Trigger value="controls" style={{ cursor: 'pointer' }}>
-              Audio &amp; View
+              <Flex align="center" justify="between" gap="2" width="100%">
+                <Flex align="center" gap="2">
+                  <SlidersHorizontal size={15} strokeWidth={1.75} aria-hidden="true" />
+                  <span>Audio &amp; View</span>
+                </Flex>
+                {missingPermissionsCount > 0 && (
+                  <Badge size="1" variant="soft" color="amber" radius="full">
+                    {missingPermissionsCount}
+                  </Badge>
+                )}
+              </Flex>
             </Tabs.Trigger>
             <Tabs.Trigger value="glossary" style={{ cursor: 'pointer' }}>
-              <Flex align="center" gap="1">
-                <span>Glossary</span>
+              <Flex align="center" justify="between" gap="2" width="100%">
+                <Flex align="center" gap="2">
+                  <BookOpen size={15} strokeWidth={1.75} aria-hidden="true" />
+                  <span>Glossary</span>
+                </Flex>
                 {glossaryTerms.length > 0 && (
                   <Badge size="1" variant="soft" color="teal" radius="full">
                     {glossaryTerms.length}
@@ -617,203 +770,363 @@ const SettingsDialogContent: React.FC<SettingsDialogInnerProps> = ({
               </Flex>
             </Tabs.Trigger>
             <Tabs.Trigger value="usage" style={{ cursor: 'pointer' }}>
-              Usage
+              <Flex align="center" gap="2" width="100%">
+                <BarChart3 size={15} strokeWidth={1.75} aria-hidden="true" />
+                <span>Usage</span>
+              </Flex>
+            </Tabs.Trigger>
+            <Tabs.Trigger value="updates" style={{ cursor: 'pointer' }}>
+              <Flex align="center" justify="between" gap="2" width="100%">
+                <Flex align="center" gap="2">
+                  <Download size={15} strokeWidth={1.75} aria-hidden="true" />
+                  <span>Updates</span>
+                </Flex>
+                {isUpdateReady && (
+                  <span
+                    className="settings-nav-update-dot"
+                    role="status"
+                    aria-label="Update ready"
+                  />
+                )}
+              </Flex>
             </Tabs.Trigger>
           </Tabs.List>
 
+          <div className="settings-pane">
           {/* Tab 2: Audio & View */}
           <Tabs.Content value="controls">
             <Flex direction="column" gap="4">
-              <Flex align="center" justify="between" gap="3">
-                <Tooltip content="Mute app or keep background music">
-                  <Text size="2" weight="medium" style={{ cursor: 'default' }}>
-                    Original Audio
-                  </Text>
-                </Tooltip>
-                <SegmentedControl.Root
-                  size="1"
-                  value={soundMode}
-                  onValueChange={(val) => {
-                    if (val === 'bgm' || val === 'mute') {
-                      void controller.setSoundMode(val);
-                    }
-                  }}
-                >
-                  <SegmentedControl.Item value="mute" style={{ cursor: 'pointer' }}>
-                    Mute
-                  </SegmentedControl.Item>
-                  <SegmentedControl.Item value="bgm" style={{ cursor: 'pointer' }}>
-                    Keep BGM
-                  </SegmentedControl.Item>
-                </SegmentedControl.Root>
-              </Flex>
+              <Card size="2" variant="surface">
+                <Flex direction="column" gap="4">
+                  <Text className="settings-eyebrow">Audio</Text>
 
-              {soundMode === 'bgm' && (
-                <Flex direction="column" gap="2">
-                  <Flex align="center" justify="between">
-                    <Text size="2" color="gray">
-                      BGM Volume
-                    </Text>
-                    <Text size="1" color="gray" className="tabular-nums">
-                      {preferredBgmVolumePct}%
-                    </Text>
-                  </Flex>
-                  <Slider
-                    size="1"
-                    min={10}
-                    max={100}
-                    step={1}
-                    value={[preferredBgmVolumePct]}
-                    onValueChange={([val]) => controller.setBgmVolumePct(val)}
-                  />
-                </Flex>
-              )}
-
-              <Separator size="4" />
-
-              <Flex align="center" justify="between" gap="3">
-                <Tooltip content="Delayed video, floating overlay, or audio only">
-                  <Text size="2" weight="medium" style={{ cursor: 'default' }}>
-                    Display Mode
-                  </Text>
-                </Tooltip>
-                <SegmentedControl.Root
-                  size="1"
-                  value={viewMode}
-                  onValueChange={(val) => {
-                    if (val === 'cinema' || val === 'sticky' || val === 'audio') {
-                      if (val === 'sticky') onOpenChange(false);
-                      void controller.setViewMode(val);
-                    }
-                  }}
-                >
-                  <SegmentedControl.Item value="cinema" style={{ cursor: 'pointer' }}>
-                    Cinema
-                  </SegmentedControl.Item>
-                  {state?.platform === 'darwin' && (
-                    <SegmentedControl.Item value="sticky" style={{ cursor: 'pointer' }}>
-                      Stick
-                    </SegmentedControl.Item>
-                  )}
-                  <SegmentedControl.Item value="audio" style={{ cursor: 'pointer' }}>
-                    Audio Only
-                  </SegmentedControl.Item>
-                </SegmentedControl.Root>
-              </Flex>
-
-              {viewMode !== 'audio' && (
-                <Flex align="center" justify="between" gap="3">
-                  <Flex align="center" gap="2">
-                    <Tooltip content="Nudge audio vs. video">
+                  <Flex align="center" justify="between" gap="4">
+                    <Tooltip content="Mute app, mix original audio with translation, or keep background music">
                       <Text size="2" weight="medium" style={{ cursor: 'default' }}>
-                        Audio Timing
+                        Original Audio
                       </Text>
                     </Tooltip>
-                    <Badge
+                    <SegmentedControl.Root
                       size="1"
-                      variant="soft"
-                      color={audioSyncOffsetMs !== 0 ? 'teal' : 'gray'}
-                      className="tabular-nums"
+                      value={soundMode}
+                      onValueChange={(val) => {
+                        if (val === 'bgm' || val === 'mix' || val === 'mute') {
+                          void controller.setSoundMode(val);
+                        }
+                      }}
                     >
-                      {formatAudioSyncOffset(audioSyncOffsetMs)}
-                    </Badge>
+                      <SegmentedControl.Item value="mute" style={{ cursor: 'pointer' }}>
+                        Mute
+                      </SegmentedControl.Item>
+                      <SegmentedControl.Item value="mix" style={{ cursor: 'pointer' }}>
+                        Mix
+                      </SegmentedControl.Item>
+                      <SegmentedControl.Item value="bgm" style={{ cursor: 'pointer' }}>
+                        Keep BGM
+                      </SegmentedControl.Item>
+                    </SegmentedControl.Root>
                   </Flex>
-                  <Flex align="center" gap="1">
-                    <Tooltip content={`Click if audio late (−${(AUDIO_SYNC_OFFSET_STEP_MS / 1000).toFixed(1)}s)`}>
-                      <Button
-                        type="button"
+
+                  {soundMode === 'mix' && (
+                    <Flex direction="column" gap="2">
+                      <Flex align="center" justify="between">
+                        <Text size="2" color="gray">
+                          Original Volume
+                        </Text>
+                        <Text size="1" color="gray" className="tabular-nums">
+                          {preferredMixVolumePct}%
+                        </Text>
+                      </Flex>
+                      <Slider
                         size="1"
-                        variant="soft"
-                        color="gray"
-                        aria-label={`Click if audio late (−${(AUDIO_SYNC_OFFSET_STEP_MS / 1000).toFixed(1)}s)`}
-                        disabled={audioSyncOffsetMs <= AUDIO_SYNC_OFFSET_MIN_MS}
-                        onClick={() => controller.adjustAudioSyncOffsetMs(-AUDIO_SYNC_OFFSET_STEP_MS)}
-                        style={{ cursor: 'pointer', minWidth: 28, padding: '0 6px' }}
-                      >
-                        <Minus size={13} strokeWidth={2} aria-hidden="true" />
-                      </Button>
-                    </Tooltip>
-                    <Button
-                      type="button"
-                      size="1"
-                      variant="soft"
-                      color="gray"
-                      disabled={audioSyncOffsetMs === 0}
-                      onClick={() => controller.resetAudioSyncOffset()}
-                      style={{ cursor: 'pointer' }}
-                    >
-                      Reset
-                    </Button>
-                    <Tooltip content={`Click if audio early (+${(AUDIO_SYNC_OFFSET_STEP_MS / 1000).toFixed(1)}s)`}>
-                      <Button
-                        type="button"
+                        min={10}
+                        max={100}
+                        step={1}
+                        aria-label="Original Volume"
+                        value={[preferredMixVolumePct]}
+                        onValueChange={([val]) => controller.setMixVolumePct(val, false)}
+                        onValueCommit={([val]) => controller.setMixVolumePct(val, true)}
+                      />
+                    </Flex>
+                  )}
+
+                  {soundMode === 'bgm' && (
+                    <Flex direction="column" gap="2">
+                      <Flex align="center" justify="between">
+                        <Text size="2" color="gray">
+                          BGM Volume
+                        </Text>
+                        <Text size="1" color="gray" className="tabular-nums">
+                          {preferredBgmVolumePct}%
+                        </Text>
+                      </Flex>
+                      <Slider
                         size="1"
-                        variant="soft"
-                        color="gray"
-                        aria-label={`Click if audio early (+${(AUDIO_SYNC_OFFSET_STEP_MS / 1000).toFixed(1)}s)`}
-                        disabled={audioSyncOffsetMs >= AUDIO_SYNC_OFFSET_MAX_MS}
-                        onClick={() => controller.adjustAudioSyncOffsetMs(AUDIO_SYNC_OFFSET_STEP_MS)}
-                        style={{ cursor: 'pointer', minWidth: 28, padding: '0 6px' }}
-                      >
-                        <Plus size={13} strokeWidth={2} aria-hidden="true" />
-                      </Button>
-                    </Tooltip>
-                  </Flex>
+                        min={10}
+                        max={100}
+                        step={1}
+                        aria-label="BGM Volume"
+                        value={[preferredBgmVolumePct]}
+                        onValueChange={([val]) => controller.setBgmVolumePct(val, false)}
+                        onValueCommit={([val]) => controller.setBgmVolumePct(val, true)}
+                      />
+                    </Flex>
+                  )}
+
+                  <Separator size="4" />
+
+                  {renderSwitchRow(
+                    'Voice Output',
+                    'Play translated speech',
+                    state?.playback.playTranslatedVoice !== false,
+                    (checked) => void controller.setPlayTranslatedVoice(checked)
+                  )}
+                  {state?.playback.playTranslatedVoice !== false && (
+                    <Flex direction="column" gap="2">
+                      <Flex align="center" justify="between">
+                        <Text size="2" color="gray">
+                          Translated Volume
+                        </Text>
+                        <Text size="1" color="gray" className="tabular-nums">
+                          {translatedVolumePct}%
+                        </Text>
+                      </Flex>
+                      <Slider
+                        size="1"
+                        min={10}
+                        max={100}
+                        step={1}
+                        aria-label="Translated Volume"
+                        value={[translatedVolumePct]}
+                        onValueChange={([val]) => controller.setTranslatedVolumePct(val)}
+                      />
+                    </Flex>
+                  )}
+
+                  {persistedMode !== 'room' && (
+                    <>
+                      <Separator size="4" />
+                      {renderVoiceSpeed(
+                        serverConnected ? 'Server Voice Speed' : 'Voice Speed'
+                      )}
+                    </>
+                  )}
+
+                  <Separator size="4" />
+
+                  {renderSwitchRow(
+                    'Multi-Speaker Voices',
+                    'Match voice pitch per speaker',
+                    state?.multiSpeakerVoices !== false,
+                    (checked) => void controller.setMultiSpeakerVoices(checked)
+                  )}
                 </Flex>
+              </Card>
+
+              <Card size="2" variant="surface">
+                <Flex direction="column" gap="4">
+                  <Text className="settings-eyebrow">Display</Text>
+
+                  <Flex align="center" justify="between" gap="4">
+                    <Tooltip content="Delayed video, floating overlay, or audio only">
+                      <Text size="2" weight="medium" style={{ cursor: 'default' }}>
+                        Display Mode
+                      </Text>
+                    </Tooltip>
+                    <SegmentedControl.Root
+                      size="1"
+                      value={viewMode}
+                      onValueChange={(val) => {
+                        if (val === 'cinema' || val === 'sticky' || val === 'audio') {
+                          if (val === 'sticky') onOpenChange(false);
+                          void controller.setViewMode(val);
+                        }
+                      }}
+                    >
+                      <SegmentedControl.Item value="cinema" style={{ cursor: 'pointer' }}>
+                        Cinema
+                      </SegmentedControl.Item>
+                      {state?.platform === 'darwin' && (
+                        <SegmentedControl.Item value="sticky" style={{ cursor: 'pointer' }}>
+                          Stick
+                        </SegmentedControl.Item>
+                      )}
+                      <SegmentedControl.Item value="audio" style={{ cursor: 'pointer' }}>
+                        Audio Only
+                      </SegmentedControl.Item>
+                    </SegmentedControl.Root>
+                  </Flex>
+
+                  {viewMode !== 'audio' && (
+                    <>
+                      <Separator size="4" />
+                      <Flex align="center" justify="between" gap="4">
+                        <Flex align="center" gap="2">
+                          <Tooltip content="Nudge audio vs. video">
+                            <Text size="2" weight="medium" style={{ cursor: 'default' }}>
+                              Audio Timing
+                            </Text>
+                          </Tooltip>
+                          <Badge
+                            size="1"
+                            variant="soft"
+                            color={audioSyncOffsetMs !== 0 ? 'teal' : 'gray'}
+                            className="tabular-nums"
+                          >
+                            {formatAudioSyncOffset(audioSyncOffsetMs)}
+                          </Badge>
+                        </Flex>
+                        <Flex align="center" gap="1">
+                          <Tooltip content={`Click if audio late (−${(AUDIO_SYNC_OFFSET_STEP_MS / 1000).toFixed(1)}s)`}>
+                            <Button
+                              type="button"
+                              size="1"
+                              variant="soft"
+                              color="gray"
+                              aria-label={`Click if audio late (−${(AUDIO_SYNC_OFFSET_STEP_MS / 1000).toFixed(1)}s)`}
+                              disabled={audioSyncOffsetMs <= AUDIO_SYNC_OFFSET_MIN_MS}
+                              onClick={() => controller.adjustAudioSyncOffsetMs(-AUDIO_SYNC_OFFSET_STEP_MS)}
+                              style={{ cursor: 'pointer', minWidth: 28, padding: '0 6px' }}
+                            >
+                              <Minus size={13} strokeWidth={2} aria-hidden="true" />
+                            </Button>
+                          </Tooltip>
+                          <Button
+                            type="button"
+                            size="1"
+                            variant="soft"
+                            color="gray"
+                            disabled={audioSyncOffsetMs === 0}
+                            onClick={() => controller.resetAudioSyncOffset()}
+                            style={{ cursor: 'pointer' }}
+                          >
+                            Reset
+                          </Button>
+                          <Tooltip content={`Click if audio early (+${(AUDIO_SYNC_OFFSET_STEP_MS / 1000).toFixed(1)}s)`}>
+                            <Button
+                              type="button"
+                              size="1"
+                              variant="soft"
+                              color="gray"
+                              aria-label={`Click if audio early (+${(AUDIO_SYNC_OFFSET_STEP_MS / 1000).toFixed(1)}s)`}
+                              disabled={audioSyncOffsetMs >= AUDIO_SYNC_OFFSET_MAX_MS}
+                              onClick={() => controller.adjustAudioSyncOffsetMs(AUDIO_SYNC_OFFSET_STEP_MS)}
+                              style={{ cursor: 'pointer', minWidth: 28, padding: '0 6px' }}
+                            >
+                              <Plus size={13} strokeWidth={2} aria-hidden="true" />
+                            </Button>
+                          </Tooltip>
+                        </Flex>
+                      </Flex>
+                    </>
+                  )}
+
+                  <Separator size="4" />
+
+                  {renderSwitchRow(
+                    'Live Captions',
+                    'Show subtitles on stage',
+                    captionsEnabled,
+                    (checked) => controller.setCaptionsEnabled(checked)
+                  )}
+
+                  <Separator size="4" />
+
+                  {renderSwitchRow(
+                    'Always on Top',
+                    'Float above other windows',
+                    Boolean(state?.pinned),
+                    () => void controller.togglePin()
+                  )}
+                </Flex>
+              </Card>
+
+              {permissions?.supported && (
+                <Card size="2" variant="surface">
+                  <Flex direction="column" gap="4">
+                    <Flex align="center" justify="between" gap="2">
+                      <Flex align="center" gap="2">
+                        {missingPermissionsCount > 0 ? (
+                          <ShieldAlert
+                            size={14}
+                            strokeWidth={1.85}
+                            color="var(--amber-10)"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <ShieldCheck
+                            size={14}
+                            strokeWidth={1.85}
+                            color="var(--teal-10)"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <Text className="settings-eyebrow">Permissions</Text>
+                      </Flex>
+                      <Flex align="center" gap="2">
+                        {missingPermissionsCount > 0 && (
+                          <Button
+                            type="button"
+                            size="1"
+                            variant="ghost"
+                            color="gray"
+                            onClick={() => void controller.openPermissionSettings('screenRecording')}
+                            style={{ cursor: 'pointer' }}
+                          >
+                            <span>System Settings</span>
+                            <ExternalLink size={11} strokeWidth={1.85} aria-hidden="true" />
+                          </Button>
+                        )}
+                        <Tooltip content="Re-check permissions">
+                          <IconButton
+                            type="button"
+                            size="1"
+                            variant="ghost"
+                            color="gray"
+                            aria-label="Re-check permissions"
+                            disabled={checkingPermissions}
+                            onClick={() => void handleRefreshPermissions()}
+                            style={{ cursor: checkingPermissions ? 'wait' : 'pointer' }}
+                          >
+                            {checkingPermissions ? (
+                              <Spinner size="1" />
+                            ) : (
+                              <RefreshCw size={13} strokeWidth={1.85} aria-hidden="true" />
+                            )}
+                          </IconButton>
+                        </Tooltip>
+                      </Flex>
+                    </Flex>
+
+                    {permissions.systemAudio !== 'unsupported' &&
+                      renderPermissionRow(
+                        'systemAudio',
+                        'System Audio Recording',
+                        'Capture app audio for live translation',
+                        permissions.systemAudio,
+                        <Volume2 size={14} strokeWidth={1.75} aria-hidden="true" />
+                      )}
+                    {permissions.systemAudio !== 'unsupported' &&
+                      permissions.screenRecording !== 'unsupported' && <Separator size="4" />}
+                    {permissions.screenRecording !== 'unsupported' &&
+                      renderPermissionRow(
+                        'screenRecording',
+                        'Screen Recording',
+                        'Capture app windows for lip-sync video',
+                        permissions.screenRecording,
+                        <Monitor size={14} strokeWidth={1.75} aria-hidden="true" />
+                      )}
+
+                    {missingPermissionsCount > 0 && (
+                      <Text size="1" color="gray">
+                        After enabling in System Settings, reopen the app if status does not update.
+                      </Text>
+                    )}
+                  </Flex>
+                </Card>
               )}
 
-              <Separator size="4" />
-
-              <Flex direction="column" gap="3">
-                {renderSwitchRow(
-                  'Live Captions',
-                  'Show subtitles on stage',
-                  captionsEnabled,
-                  (checked) => controller.setCaptionsEnabled(checked)
-                )}
-                {renderSwitchRow(
-                  'Voice Output',
-                  'Play translated speech',
-                  state?.playback.playTranslatedVoice !== false,
-                  (checked) => void controller.setPlayTranslatedVoice(checked)
-                )}
-                {state?.playback.playTranslatedVoice !== false && (
-                  <Flex direction="column" gap="2">
-                    <Flex align="center" justify="between">
-                      <Text size="2" color="gray">
-                        Voice Volume
-                      </Text>
-                      <Text size="1" color="gray" className="tabular-nums">
-                        {translatedVolumePct}%
-                      </Text>
-                    </Flex>
-                    <Slider
-                      size="1"
-                      min={10}
-                      max={100}
-                      step={1}
-                      value={[translatedVolumePct]}
-                      onValueChange={([val]) => controller.setTranslatedVolumePct(val)}
-                    />
-                  </Flex>
-                )}
-                {renderSwitchRow(
-                  'Multi-Speaker Voices',
-                  'Match voice pitch per speaker',
-                  state?.multiSpeakerVoices !== false,
-                  (checked) => void controller.setMultiSpeakerVoices(checked)
-                )}
-                {renderSwitchRow(
-                  'Always on Top',
-                  'Float above other windows',
-                  Boolean(state?.pinned),
-                  () => void controller.togglePin()
-                )}
-              </Flex>
-
-              <Separator size="4" />
-
-              <Flex align="center" gap="3" wrap="wrap">
+              <Flex align="center" gap="4" wrap="wrap" px="1">
                 <Text size="1" color="gray">
                   <Kbd size="1">⌘⇧T</Kbd> Start
                 </Text>
@@ -832,34 +1145,29 @@ const SettingsDialogContent: React.FC<SettingsDialogInnerProps> = ({
           {/* Tab 2: Engine & Keys */}
           <Tabs.Content value="engine">
             <form onSubmit={(e) => void handleSaveEngine(e)}>
-              <Flex direction="column" gap="3">
-                <Flex direction="column" gap="2">
-                  <Text size="2" weight="medium">
-                    Connection
-                  </Text>
-                  <SegmentedControl.Root
-                    size="1"
-                    aria-label="Translation connection source"
-                    value={engineSource}
-                    onValueChange={(val) => {
-                      setServerError('');
-                      setEngineSource(
-                        val === 'room' ? 'room' : val === 'server' ? 'server' : 'local'
-                      );
-                    }}
-                    style={{ width: '100%' }}
-                  >
-                    <SegmentedControl.Item value="room" style={{ cursor: 'pointer' }}>
-                      Shared Audio
-                    </SegmentedControl.Item>
-                    <SegmentedControl.Item value="server" style={{ cursor: 'pointer' }}>
-                      Translation Server
-                    </SegmentedControl.Item>
-                    <SegmentedControl.Item value="local" style={{ cursor: 'pointer' }}>
-                      Own API Keys
-                    </SegmentedControl.Item>
-                  </SegmentedControl.Root>
-                </Flex>
+              <Flex direction="column" gap="4">
+                <SegmentedControl.Root
+                  size="2"
+                  aria-label="Translation connection source"
+                  value={engineSource}
+                  onValueChange={(val) => {
+                    setServerError('');
+                    setEngineSource(
+                      val === 'room' ? 'room' : val === 'server' ? 'server' : 'local'
+                    );
+                  }}
+                  style={{ width: '100%' }}
+                >
+                  <SegmentedControl.Item value="room" style={{ cursor: 'pointer' }}>
+                    Shared Audio
+                  </SegmentedControl.Item>
+                  <SegmentedControl.Item value="server" style={{ cursor: 'pointer' }}>
+                    Translation Server
+                  </SegmentedControl.Item>
+                  <SegmentedControl.Item value="local" style={{ cursor: 'pointer' }}>
+                    Own API Keys
+                  </SegmentedControl.Item>
+                </SegmentedControl.Root>
 
                 {hostingConflict && (
                   <Callout.Root size="1" color="amber" variant="soft">
@@ -930,14 +1238,12 @@ const SettingsDialogContent: React.FC<SettingsDialogInnerProps> = ({
                         }
                       : null;
                   return (
-                    <Card size="1" variant="surface">
-                      <Flex direction="column" gap="3">
+                    <Card size="2" variant="surface">
+                      <Flex direction="column" gap="4">
                         <Flex align="center" justify="between" gap="2">
                           <Flex align="center" gap="2">
                             <Users size={14} strokeWidth={1.75} aria-hidden="true" />
-                            <Text size="2" weight="medium">
-                              Join Shared Audio
-                            </Text>
+                            <Text className="settings-eyebrow">Join Shared Audio</Text>
                           </Flex>
                           {state?.roomInviteConfigured && (
                             <Badge
@@ -950,7 +1256,7 @@ const SettingsDialogContent: React.FC<SettingsDialogInnerProps> = ({
                           )}
                         </Flex>
 
-                        <Flex direction="column" gap="1">
+                        <Flex direction="column" gap="2">
                           <Text as="label" size="1" color="gray" htmlFor="settings-room-invite">
                             Room invite link
                           </Text>
@@ -990,14 +1296,12 @@ const SettingsDialogContent: React.FC<SettingsDialogInnerProps> = ({
                     </Card>
                   );
                 })() : engineSource === 'server' ? (
-                  <Card size="1" variant="surface">
-                    <Flex direction="column" gap="3">
+                  <Card size="2" variant="surface">
+                    <Flex direction="column" gap="4">
                       <Flex align="center" justify="between" gap="2">
                         <Flex align="center" gap="2">
                           <Server size={14} strokeWidth={1.75} aria-hidden="true" />
-                          <Text size="2" weight="medium">
-                            Translation Server
-                          </Text>
+                          <Text className="settings-eyebrow">Server Credentials</Text>
                         </Flex>
                         {state?.serverOrigin && (
                           <Badge size="1" variant="soft" color={state.useServer ? 'teal' : 'gray'}>
@@ -1006,7 +1310,7 @@ const SettingsDialogContent: React.FC<SettingsDialogInnerProps> = ({
                         )}
                       </Flex>
 
-                      <Flex direction="column" gap="1">
+                      <Flex direction="column" gap="2">
                         <Text as="label" size="1" color="gray" htmlFor="settings-server-origin">
                           Server URL
                         </Text>
@@ -1024,7 +1328,7 @@ const SettingsDialogContent: React.FC<SettingsDialogInnerProps> = ({
                         />
                       </Flex>
 
-                      <Flex direction="column" gap="1">
+                      <Flex direction="column" gap="2">
                         <Text as="label" size="1" color="gray" htmlFor="settings-server-token">
                           Access token
                         </Text>
@@ -1047,13 +1351,11 @@ const SettingsDialogContent: React.FC<SettingsDialogInnerProps> = ({
                     </Flex>
                   </Card>
                 ) : (
-                  <Card size="1" variant="surface">
-                    <Flex direction="column" gap="3">
+                  <Card size="2" variant="surface">
+                    <Flex direction="column" gap="4">
                       <Flex align="center" justify="between" gap="2">
                         <Flex align="center" gap="2">
-                          <Text size="2" weight="medium">
-                            Soniox
-                          </Text>
+                          <Text className="settings-eyebrow">Soniox</Text>
                           <Badge size="1" variant="soft" color="gray">
                             {ttsProvider === 'inworld' ? 'stt-rt-v6' : 'stt-rt-v6 + tts-rt-v2'}
                           </Badge>
@@ -1065,7 +1367,7 @@ const SettingsDialogContent: React.FC<SettingsDialogInnerProps> = ({
                         )}
                       </Flex>
 
-                      <Flex direction="column" gap="1">
+                      <Flex direction="column" gap="2">
                         <Text as="label" size="1" color="gray" htmlFor="soniox-api-key">
                           API Key
                         </Text>
@@ -1172,130 +1474,119 @@ const SettingsDialogContent: React.FC<SettingsDialogInnerProps> = ({
                           </Flex>
                         </Flex>
                       )}
-
-                      {renderVoiceSpeed('Voice Speed')}
                     </Flex>
                   </Card>
                 )}
 
-                {engineSource === 'server' && (
-                  <>
-                    <Card size="1" variant="surface">
-                      {renderVoiceSpeed(serverConnected ? 'Server Voice Speed' : 'Preferred Server Voice Speed')}
-                    </Card>
-
-                    {state?.serverOrigin && (
-                      <Card size="1" variant="surface">
-                        <Flex direction="column" gap="3">
-                          <Flex align="center" justify="between" gap="2">
-                            <Flex align="center" gap="2">
-                              <Users size={14} strokeWidth={1.75} aria-hidden="true" />
-                              <Text size="2" weight="medium">
-                                Share Room
-                              </Text>
-                            </Flex>
-                            {roomState?.hasOwnedRoom && (
-                              <Badge size="1" variant="soft" color={roomState.hosting ? 'teal' : 'amber'}>
-                                {roomState.hosting ? 'Live' : 'Ready'}
-                              </Badge>
-                            )}
+                {engineSource === 'server' && state?.serverOrigin && (
+                  <Card size="2" variant="surface">
+                    {roomState?.hasOwnedRoom ? (
+                      <Flex direction="column" gap="3">
+                        <Flex align="center" justify="between" gap="2">
+                          <Flex align="center" gap="2">
+                            <Users size={14} strokeWidth={1.75} aria-hidden="true" />
+                            <Text className="settings-eyebrow">Share Room</Text>
                           </Flex>
-
-                          {roomState?.hasOwnedRoom ? (
-                            <Flex direction="column" gap="2">
-                              <Flex align="center" justify="between" gap="2" wrap="wrap">
-                                <Badge size="1" variant="soft" color="teal">
-                                  {LANG_DISPLAY_NAMES[roomState.ownedLanguage ?? state.targetLanguage]}
-                                </Badge>
-                                <Flex align="center" gap="2">
-                                  <Button
-                                    type="button"
-                                    size="1"
-                                    variant="soft"
-                                    color="teal"
-                                    disabled={roomActionBusy}
-                                    onClick={() => void controller.copyRoomLink()}
-                                    style={{ cursor: 'pointer' }}
-                                  >
-                                    <Copy size={12} strokeWidth={1.85} aria-hidden="true" />
-                                    Copy invite link
-                                  </Button>
-                                  <Button
-                                    type="button"
-                                    size="1"
-                                    variant="soft"
-                                    color="red"
-                                    disabled={roomActionBusy}
-                                    onClick={() => {
-                                      if (roomActionBusy) return;
-                                      setRoomActionBusy(true);
-                                      setServerError('');
-                                      void controller.endRoom()
-                                        .catch((err) => setServerError(err instanceof Error ? err.message : String(err)))
-                                        .finally(() => setRoomActionBusy(false));
-                                    }}
-                                    style={{ cursor: 'pointer' }}
-                                  >
-                                    End room
-                                  </Button>
-                                </Flex>
-                              </Flex>
-                              <Text size="1" color="gray">
-                                Click Start in the top bar to share your selected app with listeners.
-                              </Text>
-                              {roomState.notice && (
-                                <Callout.Root size="1" color="amber" variant="soft" role="status" className="selectable-text">
-                                  <Callout.Text>{roomState.notice}</Callout.Text>
-                                </Callout.Root>
-                              )}
-                            </Flex>
-                          ) : (
-                            <Flex direction="column" gap="2">
-                              <Flex align="center" justify="between" gap="2">
-                                <Select.Root
-                                  size="1"
-                                  value={shareRoomLang}
-                                  onValueChange={(val) => setShareRoomLang(val as SupportedLanguage)}
-                                  disabled={roomActionBusy || Boolean(state.running)}
-                                >
-                                  <Select.Trigger variant="soft" color="gray" aria-label="Room language" style={{ cursor: 'pointer' }} />
-                                  <Select.Content position="popper">
-                                    {ALL_LANGUAGES.map((code) => (
-                                      <Select.Item key={code} value={code}>
-                                        {LANG_DISPLAY_NAMES[code]}
-                                      </Select.Item>
-                                    ))}
-                                  </Select.Content>
-                                </Select.Root>
-                                <Button
-                                  type="button"
-                                  size="1"
-                                  variant="soft"
-                                  color="teal"
-                                  disabled={roomActionBusy || Boolean(state.running)}
-                                  onClick={() => {
-                                    if (roomActionBusy) return;
-                                    setRoomActionBusy(true);
-                                    setServerError('');
-                                    void controller.createRoom(shareRoomLang)
-                                      .catch((err) => setServerError(err instanceof Error ? err.message : String(err)))
-                                      .finally(() => setRoomActionBusy(false));
-                                  }}
-                                  style={{ cursor: 'pointer' }}
-                                >
-                                  {roomActionBusy ? <Spinner size="1" /> : null}
-                                  <span>{roomActionBusy ? 'Creating…' : 'Create Room'}</span>
-                                </Button>
-                              </Flex>
-                              <Text size="1" color="gray">
-                                Share one translation stream with teammates via an invite link.
-                              </Text>
-                            </Flex>
-                          )}
+                          <Badge size="1" variant="soft" color={roomState.hosting ? 'teal' : 'amber'}>
+                            {roomState.hosting ? 'Live' : 'Ready'}
+                          </Badge>
                         </Flex>
-                      </Card>
+                        <Flex align="center" justify="between" gap="2" wrap="wrap">
+                          <Badge size="1" variant="soft" color="teal">
+                            {LANG_DISPLAY_NAMES[roomState.ownedLanguage ?? state.targetLanguage]}
+                          </Badge>
+                          <Flex align="center" gap="2">
+                            <Button
+                              type="button"
+                              size="1"
+                              variant="soft"
+                              color="teal"
+                              disabled={roomActionBusy}
+                              onClick={() => void controller.copyRoomLink()}
+                              style={{ cursor: 'pointer' }}
+                            >
+                              <Copy size={12} strokeWidth={1.85} aria-hidden="true" />
+                              Copy invite link
+                            </Button>
+                            <Button
+                              type="button"
+                              size="1"
+                              variant="soft"
+                              color="red"
+                              disabled={roomActionBusy}
+                              onClick={() => {
+                                if (roomActionBusy) return;
+                                setRoomActionBusy(true);
+                                setServerError('');
+                                void controller.endRoom()
+                                  .catch((err) => setServerError(err instanceof Error ? err.message : String(err)))
+                                  .finally(() => setRoomActionBusy(false));
+                              }}
+                              style={{ cursor: 'pointer' }}
+                            >
+                              End room
+                            </Button>
+                          </Flex>
+                        </Flex>
+                        <Text size="1" color="gray">
+                          Click Start in the top bar to share your selected app with listeners.
+                        </Text>
+                        {roomState.notice && (
+                          <Callout.Root size="1" color="amber" variant="soft" role="status" className="selectable-text">
+                            <Callout.Text>{roomState.notice}</Callout.Text>
+                          </Callout.Root>
+                        )}
+                      </Flex>
+                    ) : (
+                      <Flex align="center" justify="between" gap="4" wrap="wrap">
+                        <Flex direction="column" gap="1" style={{ minWidth: 0, flex: '1 1 220px' }}>
+                          <Flex align="center" gap="2">
+                            <Users size={14} strokeWidth={1.75} aria-hidden="true" />
+                            <Text className="settings-eyebrow">Share Room</Text>
+                          </Flex>
+                          <Text size="1" color="gray">
+                            Share one translation stream with teammates via an invite link.
+                          </Text>
+                        </Flex>
+                        <Flex align="center" gap="2" style={{ flexShrink: 0 }}>
+                          <Select.Root
+                            size="2"
+                            value={shareRoomLang}
+                            onValueChange={(val) => setShareRoomLang(val as SupportedLanguage)}
+                            disabled={roomActionBusy || Boolean(state.running)}
+                          >
+                            <Select.Trigger variant="soft" color="gray" aria-label="Room language" style={{ cursor: 'pointer' }} />
+                            <Select.Content position="popper">
+                              {ALL_LANGUAGES.map((code) => (
+                                <Select.Item key={code} value={code}>
+                                  {LANG_DISPLAY_NAMES[code]}
+                                </Select.Item>
+                              ))}
+                            </Select.Content>
+                          </Select.Root>
+                          <Button
+                            type="button"
+                            size="2"
+                            variant="soft"
+                            color="teal"
+                            disabled={roomActionBusy || Boolean(state.running)}
+                            onClick={() => {
+                              if (roomActionBusy) return;
+                              setRoomActionBusy(true);
+                              setServerError('');
+                              void controller.createRoom(shareRoomLang)
+                                .catch((err) => setServerError(err instanceof Error ? err.message : String(err)))
+                                .finally(() => setRoomActionBusy(false));
+                            }}
+                            style={{ cursor: 'pointer' }}
+                          >
+                            {roomActionBusy ? <Spinner size="1" /> : null}
+                            <span>{roomActionBusy ? 'Creating…' : 'Create Room'}</span>
+                          </Button>
+                        </Flex>
+                      </Flex>
                     )}
-                  </>
+                  </Card>
                 )}
 
                 {serverError && (
@@ -1331,13 +1622,11 @@ const SettingsDialogContent: React.FC<SettingsDialogInnerProps> = ({
           <Tabs.Content value="glossary">
             {canEditGlossary ? (
               <form onSubmit={(e) => void handleSaveGlossary(e)}>
-                <Flex direction="column" gap="3">
+                <Flex direction="column" gap="4">
                   <Flex align="center" justify="between" gap="2">
                     <Flex align="center" gap="2">
                       <BookOpen size={14} strokeWidth={1.75} aria-hidden="true" />
-                      <Text size="2" weight="medium">
-                        Custom Terms
-                      </Text>
+                      <Text className="settings-eyebrow">Custom Terms</Text>
                       <Badge size="1" variant="soft" color="gray" className="tabular-nums">
                         {glossaryTerms.length} / {MAX_TRANSLATION_TERMS}
                       </Badge>
@@ -1410,9 +1699,9 @@ const SettingsDialogContent: React.FC<SettingsDialogInnerProps> = ({
                         </Button>
                       </Flex>
 
-                      <Card size="1" variant="surface">
+                      <Card size="2" variant="surface">
                         {glossaryTerms.length === 0 ? (
-                          <Flex direction="column" align="center" justify="center" gap="1" py="4">
+                          <Flex direction="column" align="center" justify="center" gap="2" py="5">
                             <Text size="2" color="gray">
                               No custom terms yet
                             </Text>
@@ -1424,7 +1713,7 @@ const SettingsDialogContent: React.FC<SettingsDialogInnerProps> = ({
                           <Flex
                             direction="column"
                             gap="1"
-                            style={{ maxHeight: '210px', overflowY: 'auto' }}
+                            style={{ maxHeight: '420px', overflowY: 'auto' }}
                           >
                             {glossaryTerms.map((term) => (
                               <Flex
@@ -1478,7 +1767,7 @@ const SettingsDialogContent: React.FC<SettingsDialogInnerProps> = ({
                       <TextArea
                         id="soniox-translation-terms"
                         size="2"
-                        rows={8}
+                        rows={16}
                         value={translationTermsText}
                         onChange={(e) => {
                           setGlossaryError('');
@@ -1570,13 +1859,14 @@ const SettingsDialogContent: React.FC<SettingsDialogInnerProps> = ({
           {/* Tab 4: Usage & Estimated Cost */}
           <Tabs.Content value="usage">
             <Flex direction="column" gap="4">
-              <Grid columns="3" gap="3">
+              <Text className="settings-eyebrow">Estimated Usage</Text>
+              <Grid columns="3" gap="4">
                 {[
                   { label: 'Session', bucket: usage?.session },
                   { label: 'Today', bucket: usage?.today },
                   { label: 'All-Time', bucket: usage?.allTime },
                 ].map(({ label, bucket }) => (
-                  <Card key={label} size="1" variant="surface">
+                  <Card key={label} size="2" variant="surface">
                     <Flex direction="column" gap="1">
                       <Text size="1" color="gray">
                         {label}
@@ -1646,6 +1936,12 @@ const SettingsDialogContent: React.FC<SettingsDialogInnerProps> = ({
               </Flex>
             </Flex>
           </Tabs.Content>
+
+          {/* Tab 5: App Updates */}
+          <Tabs.Content value="updates">
+            <DesktopUpdateSection />
+          </Tabs.Content>
+          </div>
         </Tabs.Root>
       </Dialog.Content>
     </Dialog.Root>

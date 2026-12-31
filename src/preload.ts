@@ -1,5 +1,5 @@
 import type { AppInfo } from './audio/appDiscovery';
-import type { PlaybackSettings } from './audio/playback';
+import type { PlaybackSettings, SoundMode } from './audio/playback';
 import type {
   InworldTtsModel,
   SupportedLanguage,
@@ -28,6 +28,14 @@ export interface ZoomWindowsSnapshot {
 
 export type ViewMode = 'cinema' | 'sticky' | 'audio';
 export type EngineMode = 'room' | 'server' | 'local';
+export type PermissionStatus = 'granted' | 'denied' | 'notDetermined' | 'unsupported';
+export type PermissionKind = 'systemAudio' | 'screenRecording';
+
+export interface PermissionsSnapshot {
+  supported: boolean;
+  systemAudio: PermissionStatus;
+  screenRecording: PermissionStatus;
+}
 
 export interface RoomInviteSummary {
   origin: string;
@@ -192,7 +200,7 @@ export interface TranslatorAPI {
   stopTranslation(): Promise<void>;
   setPaused(paused: boolean): Promise<boolean>;
   setTargetLanguage(targetLanguage: SupportedLanguage): Promise<SupportedLanguage>;
-  setSoundMode(mode: 'mute' | 'bgm', bgmVolume?: number): Promise<PlaybackSettings>;
+  setSoundMode(mode: SoundMode, bgmVolume?: number): Promise<PlaybackSettings>;
   setOriginalVolume(volume: number): Promise<PlaybackSettings>;
   setPlayTranslatedVoice(enabled: boolean): Promise<PlaybackSettings>;
   setMultiSpeakerVoices(enabled: boolean): Promise<boolean>;
@@ -210,6 +218,9 @@ export interface TranslatorAPI {
   getUsageSnapshot(): Promise<UsageSnapshot | null>;
   resetUsage(): Promise<UsageSnapshot | null>;
   openBillingPage(): Promise<void>;
+  getPermissions?(): Promise<PermissionsSnapshot>;
+  requestPermission?(kind: PermissionKind): Promise<PermissionsSnapshot>;
+  openPermissionSettings?(kind: PermissionKind): Promise<void>;
 
   onStateChanged(cb: (state: TranslatorStateSnapshot) => void): () => void;
   onUsageChanged(cb: (usage: UsageSnapshot) => void): () => void;
